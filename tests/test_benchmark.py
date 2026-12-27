@@ -768,3 +768,280 @@ def test_benchmark_metrics_duplicate_dates_do_not_fan_out_observations() -> None
     )
     assert math.isnan(boundary_dup_metrics["Beta"])
     assert boundary_dup_metrics["Benchmark Observations"] == 1
+
+
+@pytest.mark.parametrize(
+    "invalid_value", [None, float("nan"), float("inf"), float("-inf")]
+)
+def test_benchmark_metrics_cold_start_leading_invalid_return_syncs_span(
+    invalid_value: float | None,
+) -> None:
+    """Verify cold-start invalid row 1 advances benchmark span start."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(4)]
+    strategy_results = pl.DataFrame(
+        {
+            "Date": dates,
+            "strategy_returns": pl.Series(
+                [0.0, invalid_value, 0.02, -0.01], dtype=pl.Float64
+            ),
+        }
+    )
+    # Benchmark jumps +10% on invalid row 1, then matches strategy exactly.
+    benchmark_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": [100.0, 110.0, 112.2, 111.078],
+        }
+    )
+
+    metrics = calculate_benchmark_relative_metrics(strategy_results, benchmark_data)
+
+    expected_total = (1.02 * 0.99) - 1.0
+    assert metrics["Benchmark Observations"] == 2
+    assert metrics["Strategy Aligned Total Return"] == pytest.approx(expected_total)
+    assert metrics["Benchmark Total Return"] == pytest.approx(expected_total)
+    assert metrics["Excess Return"] == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize(
+    "second_invalid", [None, float("nan"), float("inf"), float("-inf")]
+)
+def test_benchmark_metrics_two_leading_invalid_returns_with_prior_date(
+    second_invalid: float | None,
+) -> None:
+    """Verify two consecutive leading invalid returns with prior_date sync span."""
+    prior_date = datetime.date(2020, 1, 1)
+    validation_dates = [
+        datetime.date(2020, 1, 2),
+        datetime.date(2020, 1, 3),
+        datetime.date(2020, 1, 4),
+        datetime.date(2020, 1, 5),
+    ]
+    strategy_results = pl.DataFrame(
+        {
+            "Date": validation_dates,
+            "strategy_returns": pl.Series(
+                [None, second_invalid, 0.02, -0.01], dtype=pl.Float64
+            ),
+        }
+    )
+    benchmark_data = pl.DataFrame(
+        {
+            "Date": [prior_date, *validation_dates],
+            "Close": [95.0, 100.0, 110.0, 112.2, 111.078],
+        }
+    )
+
+    metrics = calculate_benchmark_relative_metrics(
+        strategy_results,
+        benchmark_data,
+        prior_date=prior_date,
+    )
+
+    expected_total = (1.02 * 0.99) - 1.0
+    assert metrics["Benchmark Observations"] == 2
+    assert metrics["Strategy Aligned Total Return"] == pytest.approx(expected_total)
+    assert metrics["Benchmark Total Return"] == pytest.approx(expected_total)
+    assert metrics["Excess Return"] == pytest.approx(0.0)
+
+
+def test_benchmark_metrics_duplicate_dates_both_sides_match_unique_control() -> None:
+    """Verify repeated dates on both sides stay 1-to-1 with unique control."""
+    d1 = datetime.date(2020, 1, 1)
+    d2 = datetime.date(2020, 1, 2)
+    d3 = datetime.date(2020, 1, 3)
+
+    control = calculate_benchmark_relative_metrics(
+        pl.DataFrame({"Date": [d1, d2, d3], "strategy_returns": [0.0, 0.02, 0.04]}),
+        pl.DataFrame({"Date": [d1, d2, d3], "Close": [100.0, 101.0, 103.02]}),
+    )
+    duplicated = calculate_benchmark_relative_metrics(
+        pl.DataFrame(
+            {
+                "Date": [d1, d2, d2, d2, d3],
+                "strategy_returns": [0.0, 0.02, 0.005, -0.004, 0.04],
+            }
+        ),
+        pl.DataFrame(
+            {
+                "Date": [d1, d2, d2, d2, d3],
+                "Close": [100.0, 101.0, 101.5, 101.0, 103.02],
+            }
+        ),
+    )
+
+    assert duplicated["Benchmark Observations"] == 2.0
+    assert duplicated["Beta"] == pytest.approx(control["Beta"])
+    assert duplicated["Alpha"] == pytest.approx(control["Alpha"])
+    assert math.isfinite(duplicated["Information Ratio"])
+    assert duplicated["Information Ratio"] == pytest.approx(
+        control["Information Ratio"]
+    )
+
+
+def test_benchmark_metrics_four_identical_dates_both_sides_undefined_zero_obs() -> None:
+    """Verify four identical dates on both sides return undefined with 0 obs."""
+    same_dates = [datetime.date(2020, 1, 1)] * 4
+    metrics = calculate_benchmark_relative_metrics(
+        pl.DataFrame(
+            {
+                "Date": same_dates,
+                "strategy_returns": [0.0, 0.01, 0.02, 0.03],
+            }
+        ),
+        pl.DataFrame(
+            {
+                "Date": same_dates,
+                "Close": [100.0, 101.0, 102.0, 103.0],
+            }
+        ),
+    )
+
+    assert metrics["Benchmark Observations"] == 0.0
+    for key, value in metrics.items():
+        if key != "Benchmark Observations":
+            assert math.isnan(value)
+
+
+def test_benchmark_metrics_intraday_timestamps_same_day_do_not_multiply() -> None:
+    """Verify distinct intraday timestamps on the same day do not fan out."""
+    intraday_dts = [
+        datetime.datetime(2020, 1, 1, 9, 30, tzinfo=datetime.UTC),
+        datetime.datetime(2020, 1, 1, 16, 0, tzinfo=datetime.UTC),
+        datetime.datetime(2020, 1, 2, 9, 30, tzinfo=datetime.UTC),
+        datetime.datetime(2020, 1, 2, 16, 0, tzinfo=datetime.UTC),
+        datetime.datetime(2020, 1, 3, 9, 30, tzinfo=datetime.UTC),
+        datetime.datetime(2020, 1, 3, 16, 0, tzinfo=datetime.UTC),
+    ]
+    strategy_results = pl.DataFrame(
+        {
+            "Date": intraday_dts,
+            "strategy_returns": [0.0, 0.005, 0.02, -0.003, 0.03, 0.004],
+        }
+    )
+    benchmark_data = pl.DataFrame(
+        {
+            "Date": intraday_dts,
+            "Close": [99.0, 100.0, 101.0, 101.0, 103.02, 103.5],
+        }
+    )
+    control = calculate_benchmark_relative_metrics(
+        pl.DataFrame(
+            {
+                "Date": [
+                    datetime.date(2020, 1, 1),
+                    datetime.date(2020, 1, 2),
+                    datetime.date(2020, 1, 3),
+                ],
+                "strategy_returns": [0.0, 0.02, 0.03],
+            }
+        ),
+        pl.DataFrame(
+            {
+                "Date": [
+                    datetime.date(2020, 1, 1),
+                    datetime.date(2020, 1, 2),
+                    datetime.date(2020, 1, 3),
+                ],
+                "Close": [100.0, 101.0, 103.02],
+            }
+        ),
+    )
+
+    metrics = calculate_benchmark_relative_metrics(strategy_results, benchmark_data)
+
+    assert metrics["Benchmark Observations"] == 2.0
+    assert metrics["Beta"] == pytest.approx(control["Beta"])
+    assert metrics["Alpha"] == pytest.approx(control["Alpha"])
+
+
+def test_benchmark_metrics_duplicate_starting_dates_sync_cumulative_returns() -> None:
+    """Verify repeated starting dates use the final start close for benchmark."""
+    dates = [
+        datetime.date(2020, 1, 1),
+        datetime.date(2020, 1, 1),
+        datetime.date(2020, 1, 2),
+        datetime.date(2020, 1, 3),
+    ]
+    strategy_results = pl.DataFrame(
+        {
+            "Date": dates,
+            "strategy_returns": [0.0, 0.10, 0.02, -0.01],
+        }
+    )
+    benchmark_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": [100.0, 110.0, 112.2, 111.078],
+        }
+    )
+
+    metrics = calculate_benchmark_relative_metrics(strategy_results, benchmark_data)
+
+    expected_total = (1.02 * 0.99) - 1.0
+    assert metrics["Benchmark Observations"] == 2.0
+    assert metrics["Strategy Aligned Total Return"] == pytest.approx(expected_total)
+    assert metrics["Benchmark Total Return"] == pytest.approx(expected_total)
+    assert metrics["Excess Return"] == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize("null_date_dtype", [pl.Date, pl.Null])
+def test_benchmark_metrics_all_null_dates_return_undefined_zero_obs(
+    null_date_dtype: pl.DataType,
+) -> None:
+    """Verify entirely null Date columns return undefined metrics with 0 obs."""
+    valid_dates = [
+        datetime.date(2020, 1, 1),
+        datetime.date(2020, 1, 2),
+        datetime.date(2020, 1, 3),
+    ]
+    null_dates = pl.Series("Date", [None, None, None], dtype=null_date_dtype)
+
+    null_strategy_metrics = calculate_benchmark_relative_metrics(
+        pl.DataFrame({"Date": null_dates, "strategy_returns": [0.0, 0.01, 0.02]}),
+        pl.DataFrame({"Date": valid_dates, "Close": [100.0, 101.0, 103.02]}),
+    )
+    null_benchmark_metrics = calculate_benchmark_relative_metrics(
+        pl.DataFrame({"Date": valid_dates, "strategy_returns": [0.0, 0.01, 0.02]}),
+        pl.DataFrame({"Date": null_dates, "Close": [100.0, 101.0, 103.02]}),
+    )
+
+    for metrics in (null_strategy_metrics, null_benchmark_metrics):
+        assert metrics["Benchmark Observations"] == 0.0
+        for key, value in metrics.items():
+            if key != "Benchmark Observations":
+                assert math.isnan(value)
+
+
+def test_benchmark_metrics_iso_date_strings_join_against_pl_date() -> None:
+    """Verify ISO date string columns cast cleanly to pl.Date for joins."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(4)]
+    iso_dates = [d.isoformat() for d in dates]
+    strategy_returns = [0.0, 0.02, -0.01, 0.03]
+    benchmark_closes = [100.0, 101.0, 101.0, 103.02]
+
+    baseline = calculate_benchmark_relative_metrics(
+        pl.DataFrame({"Date": dates, "strategy_returns": strategy_returns}),
+        pl.DataFrame({"Date": dates, "Close": benchmark_closes}),
+    )
+    str_strategy_vs_date_benchmark = calculate_benchmark_relative_metrics(
+        pl.DataFrame({"Date": iso_dates, "strategy_returns": strategy_returns}),
+        pl.DataFrame({"Date": dates, "Close": benchmark_closes}),
+    )
+    date_strategy_vs_str_benchmark = calculate_benchmark_relative_metrics(
+        pl.DataFrame({"Date": dates, "strategy_returns": strategy_returns}),
+        pl.DataFrame({"Date": iso_dates, "Close": benchmark_closes}),
+    )
+
+    expected_strategy_total = (1.02 * 0.99 * 1.03) - 1.0
+    expected_benchmark_total = 103.02 / 100.0 - 1.0
+    for variant in (str_strategy_vs_date_benchmark, date_strategy_vs_str_benchmark):
+        assert variant["Benchmark Observations"] == 3.0
+        assert variant["Strategy Aligned Total Return"] == pytest.approx(
+            expected_strategy_total
+        )
+        assert variant["Benchmark Total Return"] == pytest.approx(
+            expected_benchmark_total
+        )
+        for key, expected in baseline.items():
+            assert variant[key] == pytest.approx(expected)

@@ -57,27 +57,11 @@ def calculate_benchmark_relative_metrics(
         )
 
     strategy_returns_data = (
-        strategy_results.select(
-            [
-                _normalise_date_column(strategy_results["Date"].dtype),
-                pl.col("strategy_returns").cast(pl.Float64),
-            ]
-        )
-        .drop_nulls(["Date"])
-        .sort("Date")
+        _prepare_sorted_frame(strategy_results, "strategy_returns")
         .with_row_index("_row_id")
         .with_columns(strategy_previous_date.alias("strategy_previous_date"))
     )
-    benchmark_prices = (
-        benchmark_data.select(
-            [
-                _normalise_date_column(benchmark_data["Date"].dtype),
-                pl.col("Close").cast(pl.Float64),
-            ]
-        )
-        .drop_nulls(["Date"])
-        .sort("Date")
-    )
+    benchmark_prices = _prepare_sorted_frame(benchmark_data, "Close")
     if strategy_returns_data.is_empty() or benchmark_prices.is_empty():
         return _undefined_metrics(0)
 
@@ -100,12 +84,19 @@ def calculate_benchmark_relative_metrics(
         ]
     ).select(["Date", "benchmark_previous_date", "benchmark_returns"])
 
+    # Keep only strictly increasing daily intervals before joining on Date so
+    # repeated dates on both sides stay 1-to-1 with zero Cartesian fan-out.
+    daily_strategy_returns = strategy_returns_data.filter(
+        pl.col("strategy_previous_date").is_not_null()
+        & (pl.col("strategy_previous_date") < pl.col("Date"))
+    )
+    daily_benchmark_returns = benchmark_returns.filter(
+        pl.col("benchmark_previous_date").is_not_null()
+        & (pl.col("benchmark_previous_date") < pl.col("Date"))
+    )
     aligned_returns = (
-        strategy_returns_data.join(benchmark_returns, on="Date", how="inner")
-        .filter(
-            pl.col("strategy_previous_date").is_not_null()
-            & (pl.col("strategy_previous_date") == pl.col("benchmark_previous_date"))
-        )
+        daily_strategy_returns.join(daily_benchmark_returns, on="Date", how="inner")
+        .filter(pl.col("strategy_previous_date") == pl.col("benchmark_previous_date"))
         .drop_nulls(["strategy_returns", "benchmark_returns"])
         .filter(
             pl.col("strategy_returns").is_finite()
@@ -160,6 +151,18 @@ def calculate_benchmark_relative_metrics(
         & pl.col("strategy_returns").is_not_null()
         & pl.col("strategy_returns").is_finite()
     )
+    if not span_strategy_df.is_empty():
+        first_valid_prev_date: datetime.date | None = span_strategy_df[
+            "strategy_previous_date"
+        ][0]
+        if (
+            first_valid_prev_date is not None
+            and span_start_date < first_valid_prev_date < last_shared_date
+            and valid_benchmark.filter(pl.col("Date") == first_valid_prev_date).height
+            > 0
+        ):
+            span_start_date = first_valid_prev_date
+            span_strategy_df = span_strategy_df.filter(pl.col("Date") > span_start_date)
     if span_strategy_df.is_empty():
         return _undefined_metrics(aligned_returns.height)
 
@@ -179,7 +182,7 @@ def calculate_benchmark_relative_metrics(
 
     strategy_total_return = float(span_strategy_growth[-1] - 1.0)
     start_benchmark_close = float(
-        valid_benchmark.filter(pl.col("Date") == span_start_date)["Close"][0]
+        valid_benchmark.filter(pl.col("Date") == span_start_date)["Close"][-1]
     )
     end_benchmark_close = float(
         valid_benchmark.filter(pl.col("Date") == last_shared_date)["Close"][-1]
@@ -232,12 +235,41 @@ def calculate_benchmark_relative_metrics(
     }
 
 
+def _prepare_sorted_frame(data: pl.DataFrame, value_column: str) -> pl.DataFrame:
+    """Extract, chronologically sort, and normalise Date to pl.Date."""
+    date_dtype = data["Date"].dtype
+    if isinstance(date_dtype, pl.Datetime):
+        return (
+            data.select(
+                [
+                    pl.col("Date"),
+                    pl.col(value_column).cast(pl.Float64),
+                ]
+            )
+            .drop_nulls(["Date"])
+            .sort("Date", maintain_order=True)
+            .with_columns(_normalise_date_column(date_dtype))
+        )
+    return (
+        data.select(
+            [
+                _normalise_date_column(date_dtype),
+                pl.col(value_column).cast(pl.Float64),
+            ]
+        )
+        .drop_nulls(["Date"])
+        .sort("Date", maintain_order=True)
+    )
+
+
 def _normalise_date_column(date_dtype: pl.DataType) -> pl.Expr:
     """Return an expression that normalises the Date column to pl.Date."""
     if date_dtype == pl.Date:
         return pl.col("Date")
     if isinstance(date_dtype, pl.Datetime):
         return pl.col("Date").dt.date().alias("Date")
+    if date_dtype == pl.String:
+        return pl.col("Date").str.to_date().alias("Date")
     return pl.col("Date").cast(pl.Date).alias("Date")
 
 
