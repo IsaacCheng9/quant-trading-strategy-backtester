@@ -276,7 +276,8 @@ def _align_benchmark_overlay(
         return None
 
     benchmark_clean = (
-        benchmark_data.select(
+        benchmark_data.sort("Date")
+        .select(
             [
                 _normalise_date_expr(benchmark_data["Date"].dtype).alias("_norm_date"),
                 pl.col("Close").cast(pl.Float64).alias("Close"),
@@ -305,7 +306,9 @@ def _align_benchmark_overlay(
         .filter(pl.col("_norm_date").is_not_null())
         .unique(subset=["_norm_date"], keep="last", maintain_order=True)
     )
-    aligned = results_dates.join(benchmark_clean, on="_norm_date", how="inner")
+    aligned = results_dates.join(benchmark_clean, on="_norm_date", how="inner").sort(
+        "_norm_date"
+    )
     if aligned.height < 2:
         return None
 
@@ -573,29 +576,29 @@ def plot_parameter_sensitivity_heatmap(
     fixed_values: dict[str, Any] = {}
     filtered_rows = list(grid_results)
     if slice_params:
-        best_row = max(
-            grid_results,
-            key=lambda row: (
-                float(row[metric])
-                if row.get(metric) is not None and math.isfinite(float(row[metric]))
-                else float("-inf")
-            ),
-        )
         for key in slice_params:
-            if best_params is not None and key in best_params:
-                candidate_val = best_params[key]
-                if any(row.get(key) == candidate_val for row in filtered_rows):
-                    fixed_values[key] = candidate_val
-                else:
-                    fixed_values[key] = best_row[key]
+            if (
+                best_params is not None
+                and key in best_params
+                and any(row.get(key) == best_params[key] for row in filtered_rows)
+            ):
+                fixed_values[key] = best_params[key]
             else:
-                fixed_values[key] = best_row[key]
+                best_row = max(
+                    filtered_rows,
+                    key=lambda row: (
+                        float(row[metric])
+                        if row.get(metric) is not None
+                        and math.isfinite(float(row[metric]))
+                        else float("-inf")
+                    ),
+                )
+                fixed_values[key] = best_row.get(key)
             filtered_rows = [
                 row for row in filtered_rows if row.get(key) == fixed_values[key]
             ]
-
-    if not filtered_rows:
-        return None
+            if not filtered_rows:
+                return None
 
     x_vals = sorted({row[x_param] for row in filtered_rows if x_param in row})
     y_vals = sorted({row[y_param] for row in filtered_rows if y_param in row})

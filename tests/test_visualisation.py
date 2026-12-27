@@ -717,3 +717,129 @@ def test_display_trade_analytics_formats_inf_and_nan(
         "Average Loss": "N/A",
         "Median Holding Period (Bars)": "3.5",
     }
+
+
+def test_align_benchmark_overlay_sorts_shuffled_dates_and_intraday_timestamps() -> None:
+    """Verify benchmark alignment sorts shuffled dates and intraday closes."""
+    d1 = datetime.date(2024, 1, 1)
+    d2 = datetime.date(2024, 1, 2)
+    d3 = datetime.date(2024, 1, 3)
+
+    # Shuffled results and benchmark dates must sort chronologically and anchor
+    # to the earliest shared trading date.
+    shuffled_results = pl.DataFrame(
+        {
+            "Date": [d3, d1, d2],
+            "equity_curve": [10_200.0, 10_000.0, 10_100.0],
+        }
+    )
+    shuffled_bench = pl.DataFrame(
+        {
+            "Date": [d2, d3, d1],
+            "Close": [110.0, 120.0, 100.0],
+        }
+    )
+    overlay = visualisation._align_benchmark_overlay(
+        shuffled_results, shuffled_bench, base_capital=10_000.0, percentage_mode=False
+    )
+    assert overlay is not None
+    bench_dates, bench_values = overlay
+    assert bench_dates == [d1, d2, d3]
+    assert bench_values == pytest.approx([10_000.0, 11_000.0, 12_000.0])
+
+    # Unsorted intraday timestamps on the same day must select the latest
+    # timestamp's close (16:00), not whichever row appeared last in input order.
+    unsorted_intraday_bench = pl.DataFrame(
+        {
+            "Date": [
+                datetime.datetime(2024, 1, 2, 16, 0, tzinfo=datetime.UTC),
+                datetime.datetime(2024, 1, 1, 16, 0, tzinfo=datetime.UTC),
+                datetime.datetime(2024, 1, 1, 9, 30, tzinfo=datetime.UTC),
+                datetime.datetime(2024, 1, 2, 9, 30, tzinfo=datetime.UTC),
+                datetime.datetime(2024, 1, 3, 16, 0, tzinfo=datetime.UTC),
+                datetime.datetime(2024, 1, 3, 9, 30, tzinfo=datetime.UTC),
+            ],
+            "Close": [110.0, 100.0, 95.0, 105.0, 120.0, 115.0],
+        }
+    )
+    intraday_overlay = visualisation._align_benchmark_overlay(
+        shuffled_results,
+        unsorted_intraday_bench,
+        base_capital=10_000.0,
+        percentage_mode=True,
+    )
+    assert intraday_overlay is not None
+    intraday_dates, intraday_values = intraday_overlay
+    assert intraday_dates == [d1, d2, d3]
+    assert intraday_values == pytest.approx([0.0, 10.0, 20.0])
+
+
+def test_plot_parameter_sensitivity_heatmap_4d_recomputes_slice_fallback() -> None:
+    """Verify 4D slicing recomputes fallback best_row over filtered_rows."""
+    # Global best row is at window=20, lookback=100 (Sharpe 2.5), while
+    # window=40 only has lookback=200 (best Sharpe 1.7) and lookback=300 (1.1).
+    grid_4d = [
+        {
+            "window": 20,
+            "lookback": 100,
+            "entry_z_score": 1.5,
+            "exit_z_score": 0.5,
+            "Sharpe Ratio": 2.5,
+        },
+        {
+            "window": 20,
+            "lookback": 100,
+            "entry_z_score": 2.0,
+            "exit_z_score": 1.0,
+            "Sharpe Ratio": 2.2,
+        },
+        {
+            "window": 40,
+            "lookback": 200,
+            "entry_z_score": 1.5,
+            "exit_z_score": 0.5,
+            "Sharpe Ratio": 1.4,
+        },
+        {
+            "window": 40,
+            "lookback": 200,
+            "entry_z_score": 2.0,
+            "exit_z_score": 0.5,
+            "Sharpe Ratio": 1.7,
+        },
+        {
+            "window": 40,
+            "lookback": 200,
+            "entry_z_score": 2.0,
+            "exit_z_score": 1.0,
+            "Sharpe Ratio": 1.3,
+        },
+        {
+            "window": 40,
+            "lookback": 300,
+            "entry_z_score": 1.5,
+            "exit_z_score": 0.5,
+            "Sharpe Ratio": 1.1,
+        },
+    ]
+
+    # best_params hits on slice key 1 (window=40) and misses on slice key 2
+    # (lookback=999). Fallback must pick lookback=200 from window=40 rows
+    # instead of global best_row's lookback=100 (which would yield empty rows).
+    fig = visualisation.plot_parameter_sensitivity_heatmap(
+        grid_4d,
+        "Pairs Trading",
+        best_params={"window": 40, "lookback": 999},
+    )
+    assert fig is not None
+    fig_dict = fig.to_dict()
+    title = fig_dict["layout"]["title"]["text"]
+    assert "Window = 40" in title
+    assert "Lookback = 200" in title
+    heatmap = fig_dict["data"][0]
+    assert list(heatmap["x"]) == [1.5, 2.0]
+    assert list(heatmap["y"]) == [0.5, 1.0]
+    z_rows = [list(row) for row in heatmap["z"]]
+    assert z_rows[0] == pytest.approx([1.4, 1.7])
+    assert math.isnan(z_rows[1][0])
+    assert z_rows[1][1] == pytest.approx(1.3)

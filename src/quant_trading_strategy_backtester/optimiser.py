@@ -2570,6 +2570,9 @@ def optimise_pairs_trading_tickers(
         cutoff_callback: Optional keyword-only callback invoked with the
             shared calendar cutoff date (first validation date, inclusive)
             once computed.
+        grid_results_callback: Optional keyword-only callback invoked once
+            with the winning pair's strictly in-sample parameter grid
+            evaluation records when ``optimise=True``.
 
     Returns:
         A tuple containing the best ticker pair, best parameters, and best
@@ -2904,6 +2907,9 @@ def walk_forward_optimise(
         initial_capital: Starting capital for the backtest and equity curve.
         transaction_cost_bps: Transaction cost per trade in basis points.
         slippage_bps: Slippage per trade in basis points.
+        grid_results_callback: Optional keyword-only callback invoked once
+            with the final fold's strictly in-sample parameter grid
+            evaluation records.
 
     Returns:
         A tuple containing:

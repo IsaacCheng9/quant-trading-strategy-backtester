@@ -4087,3 +4087,31 @@ def test_round_trip_trade_analytics_pairs_trading_strategy() -> None:
     assert stats["Win Rate"] == pytest.approx(1.0)
     assert math.isinf(stats["Profit Factor"])
     assert stats["Median Holding Period (Bars)"] == pytest.approx(1.0)
+
+
+def test_round_trip_trade_analytics_partial_position_reduction() -> None:
+    """Verify partial position reduction stays in one open round-trip trade."""
+    dates = [datetime.date(2024, 1, d) for d in range(1, 5)]
+    # Bar 0: flat at 100
+    # Bar 1: enter long 1.0 at 100
+    # Bar 2: reduce to 0.5 at 110 (+10% on 1.0 weight -> equity 11_000)
+    # Bar 3: exit to flat 0.0 at 121 (+10% on 0.5 weight -> equity 11_550)
+    df = pl.DataFrame({"Date": dates, "Close": [100.0, 100.0, 110.0, 121.0]})
+    bt = Backtester(
+        df,
+        MockHoldingStrategy({"signals": [0.0, 1.0, 0.5, 0.0]}),
+        initial_capital=10_000.0,
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    bt.run()
+    stats = bt.get_trade_analytics()
+    assert stats is not None
+    assert stats["Closed Trades"] == 1.0
+    assert stats["Win Rate"] == pytest.approx(1.0)
+    assert math.isinf(stats["Profit Factor"])
+    assert stats["Average Win"] == pytest.approx(0.155)
+    assert math.isnan(stats["Average Loss"])
+    # Entry on bar 1, partial reduction on bar 2, exit on bar 3 -> 2 holding
+    # intervals across the 3 active/closing bars (close_idx - open_idx == 2).
+    assert stats["Median Holding Period (Bars)"] == pytest.approx(2.0)
