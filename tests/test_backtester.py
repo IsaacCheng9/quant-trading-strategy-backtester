@@ -7,6 +7,7 @@ import math
 from itertools import pairwise
 from typing import Any
 
+import numpy as np
 import polars as pl
 import pytest
 from conftest import MockHoldingStrategy
@@ -17,9 +18,11 @@ from quant_trading_strategy_backtester.backtester import (
     _calculate_calmar_ratio,
     _can_use_vectorised_long_only,
     build_trade_ledger,
+    freeze_post_bankruptcy_results,
     precompute_pairs_asset_returns,
     precompute_single_asset_returns,
     score_binary_long_only_signals,
+    score_optimisation_returns,
     score_pairs_signals,
     score_single_asset_signals,
     simulate_pairs_positions,
@@ -3478,21 +3481,62 @@ def test_fast_signal_scorers_handle_none_warmup_entries_with_backtester_parity()
                 ]
             )
 
+    def _assert_metrics_match(
+        actual: dict[str, float], expected: dict[str, float] | None
+    ) -> None:
+        assert expected is not None
+        assert actual["Total Return"] == pytest.approx(
+            expected["Total Return"], nan_ok=True
+        )
+        if math.isnan(expected["Sharpe Ratio"]):
+            assert math.isnan(actual["Sharpe Ratio"])
+        else:
+            assert actual["Sharpe Ratio"] == pytest.approx(expected["Sharpe Ratio"])
+
     dates = [datetime.date(2021, 5, 1) + datetime.timedelta(days=i) for i in range(6)]
     cost_bps = 10.0
     slip_bps = 5.0
     cost_rate = (cost_bps + slip_bps) / 10_000
+
+    # 4-bar WarmupSingleAssetStrategy shape: [None, 1.0, 1.0, 1.0] with
+    # two-bar None warm-up on position_change ([None, None, 0.0, 0.0]).
+    warmup_4_df = pl.DataFrame(
+        {"Date": dates[:4], "Close": [90.0, 100.0, 110.0, 121.0]}
+    )
+    warmup_4_sigs: list[float | None] = [None, 1.0, 1.0, 1.0]
+    warmup_4_chgs: list[float | None] = [None, None, 0.0, 0.0]
+    warmup_4_bt = Backtester(
+        warmup_4_df,
+        NullWarmupSingleStrategy({"signals": warmup_4_sigs, "changes": warmup_4_chgs}),
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    warmup_4_bt.run()
+    warmup_4_expected = warmup_4_bt.get_performance_metrics()
+    warmup_4_actual = score_single_asset_signals(
+        warmup_4_sigs,
+        warmup_4_chgs,
+        precompute_single_asset_returns(warmup_4_df),
+        0.0,
+    )
+    assert warmup_4_actual["Total Return"] == pytest.approx(0.21)
+    _assert_metrics_match(warmup_4_actual, warmup_4_expected)
 
     single_df = pl.DataFrame(
         {"Date": dates, "Close": [90.0, 100.0, 110.0, 105.0, 115.0, 120.0]}
     )
     pre_single = precompute_single_asset_returns(single_df)
 
-    # Both single-bar None on signal+change and multi-bar None warm-up on signal.
-    for sigs, chgs in (
+    # Single-bar None, multi-bar None warm-up on signal/changes, and mid-series
+    # None change bar while holding a position all match Backtester exactly.
+    single_cases: tuple[tuple[list[float | None], list[float | None]], ...] = (
         ([None, 1.0, 1.0, 1.0, 0.0, 0.0], [None, 0.0, 0.0, 0.0, -1.0, 0.0]),
+        ([None, 1.0, 1.0, 1.0, 0.0, 0.0], [None, None, 0.0, 0.0, -1.0, 0.0]),
         ([None, None, -1.0, -1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
-    ):
+        ([None, None, -1.0, -1.0, 0.0, 0.0], [None, None, 0.0, 0.0, 1.0, 0.0]),
+        ([0.0, 1.0, 1.0, 1.0, 1.0, 0.0], [0.0, 1.0, 0.0, None, 0.0, -1.0]),
+    )
+    for sigs, chgs in single_cases:
         strat = NullWarmupSingleStrategy({"signals": sigs, "changes": chgs})
         bt = Backtester(
             single_df,
@@ -3503,9 +3547,7 @@ def test_fast_signal_scorers_handle_none_warmup_entries_with_backtester_parity()
         bt.run()
         expected = bt.get_performance_metrics()
         actual = score_single_asset_signals(sigs, chgs, pre_single, cost_rate)
-        assert expected is not None
-        assert actual["Total Return"] == pytest.approx(expected["Total Return"])
-        assert actual["Sharpe Ratio"] == pytest.approx(expected["Sharpe Ratio"])
+        _assert_metrics_match(actual, expected)
 
     pair_df = pl.DataFrame(
         {
@@ -3516,8 +3558,17 @@ def test_fast_signal_scorers_handle_none_warmup_entries_with_backtester_parity()
     )
     pre_pairs = precompute_pairs_asset_returns(pair_df)
 
-    # Both full-leg None warm-up and partial-leg None warm-up match Backtester.
-    for w1, w2, dw1, dw2 in (
+    # Full-leg None warm-up, partial-leg None warm-up, 2-row None change
+    # warm-up, and mid-series None change while holding a pair position.
+    pair_cases: tuple[
+        tuple[
+            list[float | None],
+            list[float | None],
+            list[float | None],
+            list[float | None],
+        ],
+        ...,
+    ] = (
         (
             [None, 0.5, 0.5, 0.5, 0.0, 0.0],
             [None, -0.5, -0.5, -0.5, 0.0, 0.0],
@@ -3525,12 +3576,25 @@ def test_fast_signal_scorers_handle_none_warmup_entries_with_backtester_parity()
             [None, 0.0, 0.0, 0.0, 0.5, 0.0],
         ),
         (
+            [None, 0.5, 0.5, 0.5, 0.0, 0.0],
+            [None, -0.5, -0.5, -0.5, 0.0, 0.0],
+            [None, None, 0.0, 0.0, -0.5, 0.0],
+            [None, None, 0.0, 0.0, 0.5, 0.0],
+        ),
+        (
             [0.5, 0.5, 0.5, 0.5, 0.0, 0.0],
             [None, -0.5, -0.5, -0.5, 0.0, 0.0],
             [None, 0.0, 0.0, 0.0, -0.5, 0.0],
             [None, 0.0, 0.0, 0.0, 0.5, 0.0],
         ),
-    ):
+        (
+            [0.0, 0.5, 0.5, 0.5, 0.5, 0.0],
+            [0.0, -0.5, -0.5, -0.5, -0.5, 0.0],
+            [0.0, 0.5, 0.0, None, 0.0, -0.5],
+            [0.0, -0.5, 0.0, 0.0, 0.0, 0.5],
+        ),
+    )
+    for w1, w2, dw1, dw2 in pair_cases:
         p_strat = NullWarmupPairsStrategy(
             {
                 "signals": [None, 1.0, 1.0, 1.0, 0.0, 0.0],
@@ -3549,6 +3613,101 @@ def test_fast_signal_scorers_handle_none_warmup_entries_with_backtester_parity()
         p_bt.run()
         p_expected = p_bt.get_performance_metrics()
         p_actual = score_pairs_signals(w1, w2, dw1, dw2, pre_pairs, cost_rate)
-        assert p_expected is not None
-        assert p_actual["Total Return"] == pytest.approx(p_expected["Total Return"])
-        assert p_actual["Sharpe Ratio"] == pytest.approx(p_expected["Sharpe Ratio"])
+        _assert_metrics_match(p_actual, p_expected)
+
+    # Post-bankruptcy trailing None change bar stays frozen at Total Return = -1.0
+    # (not NaN) on single-asset, pairs, and direct score_optimisation_returns.
+    bankrupt_single_df = pl.DataFrame(
+        {"Date": dates, "Close": [100.0, 100.0, 110.0, 250.0, 240.0, 230.0]}
+    )
+    bankrupt_sigs: list[float | None] = [None, -1.0, -1.0, -1.0, -1.0, -1.0]
+    bankrupt_chgs: list[float | None] = [None, None, 0.0, 0.0, 0.0, None]
+    bankrupt_bt = Backtester(
+        bankrupt_single_df,
+        NullWarmupSingleStrategy({"signals": bankrupt_sigs, "changes": bankrupt_chgs}),
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    bankrupt_bt.run()
+    bankrupt_expected = bankrupt_bt.get_performance_metrics()
+    bankrupt_actual = score_single_asset_signals(
+        bankrupt_sigs,
+        bankrupt_chgs,
+        precompute_single_asset_returns(bankrupt_single_df),
+        0.0,
+    )
+    assert bankrupt_actual["Total Return"] == pytest.approx(-1.0)
+    _assert_metrics_match(bankrupt_actual, bankrupt_expected)
+
+    bankrupt_pair_df = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close_1": [100.0, 100.0, 105.0, 105.0, 110.0, 115.0],
+            "Close_2": [100.0, 100.0, 100.0, 400.0, 350.0, 300.0],
+        }
+    )
+    bp_w1: list[float | None] = [None, 0.5, 0.5, 0.5, 0.5, 0.5]
+    bp_w2: list[float | None] = [None, -0.5, -0.5, -0.5, -0.5, -0.5]
+    bp_dw1: list[float | None] = [None, None, 0.0, 0.0, 0.0, None]
+    bp_dw2: list[float | None] = [None, None, 0.0, 0.0, 0.0, None]
+    bp_bt = Backtester(
+        bankrupt_pair_df,
+        NullWarmupPairsStrategy(
+            {
+                "signals": [None, 1.0, 1.0, 1.0, 1.0, 1.0],
+                "w1": bp_w1,
+                "w2": bp_w2,
+                "dw1": bp_dw1,
+                "dw2": bp_dw2,
+            }
+        ),
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    bp_bt.run()
+    bp_expected = bp_bt.get_performance_metrics()
+    bp_actual = score_pairs_signals(
+        bp_w1,
+        bp_w2,
+        bp_dw1,
+        bp_dw2,
+        precompute_pairs_asset_returns(bankrupt_pair_df),
+        0.0,
+    )
+    assert bp_actual["Total Return"] == pytest.approx(-1.0)
+    _assert_metrics_match(bp_actual, bp_expected)
+
+    # Direct score_optimisation_returns parity when strategy_returns contains
+    # NaN-encoded nulls before and after a bankruptcy bar or at the tail.
+    raw_bankrupt_returns = [None, 0.05, -1.0, None]
+    frozen_frame = freeze_post_bankruptcy_results(
+        pl.DataFrame(
+            {
+                "Date": dates[:4],
+                "gross_strategy_returns": [0.0, 0.05, -1.0, 0.0],
+                "strategy_returns": pl.Series(raw_bankrupt_returns, dtype=pl.Float64),
+                "trade_turnover": [0.0, 0.0, 0.0, 0.0],
+                "transaction_costs": [0.0, 0.0, 0.0, 0.0],
+            }
+        ),
+        10_000.0,
+    )
+    direct_bt = Backtester(warmup_4_df, BuyAndHoldStrategy({}))
+    direct_bt.results = frozen_frame
+    direct_expected = direct_bt.get_performance_metrics()
+    direct_actual = score_optimisation_returns(
+        np.array([float("nan"), 0.05, -1.0, float("nan")], dtype=np.float64)
+    )
+    assert direct_actual["Total Return"] == pytest.approx(-1.0)
+    _assert_metrics_match(direct_actual, direct_expected)
+
+    trailing_null_alive = score_optimisation_returns(
+        np.array([0.0, 0.10, float("nan")], dtype=np.float64)
+    )
+    assert math.isnan(trailing_null_alive["Total Return"])
+    assert math.isnan(trailing_null_alive["Sharpe Ratio"])
+
+    terminal_wipeout_after_null = score_optimisation_returns(
+        np.array([float("nan"), 0.10, -1.0], dtype=np.float64)
+    )
+    assert terminal_wipeout_after_null["Total Return"] == pytest.approx(-1.0)

@@ -682,12 +682,28 @@ def score_optimisation_returns(
         return {"Total Return": float("nan"), "Sharpe Ratio": float("nan")}
 
     if cumulative_returns is None:
+        null_mask = np.isnan(strategy_returns)
         growth = np.maximum(1.0 + strategy_returns, 0.0)
-        cum_arr = np.cumprod(growth)
+        if not null_mask.any():
+            cum_arr = np.cumprod(growth)
+            total_return = float(cum_arr[-1]) - 1.0
+            dead_now = cum_arr <= 0.0
+        else:
+            cum_arr = np.cumprod(np.where(null_mask, 1.0, growth))
+            dead_now = (cum_arr <= 0.0) & ~null_mask
+            dead_before = np.empty(n_rows, dtype=np.bool_)
+            dead_before[0] = False
+            dead_before[1:] = np.maximum.accumulate(dead_now[:-1])
+            if bool(dead_before[-1]) or bool(dead_now[-1]):
+                total_return = -1.0
+            elif bool(null_mask[-1]):
+                total_return = float("nan")
+            else:
+                total_return = float(cum_arr[-1]) - 1.0
     else:
         cum_arr = cumulative_returns
-    total_return = float(cum_arr[-1]) - 1.0
-    dead_now = cum_arr <= 0.0
+        total_return = float(cum_arr[-1]) - 1.0
+        dead_now = cum_arr <= 0.0
 
     eff = np.maximum(strategy_returns, -1.0)
     if dead_now.any():
@@ -810,27 +826,28 @@ def _simulate_single_asset_net_returns(
         else:
             pre_weight = prev_weight
 
-        pos_change_val = (
-            pos_change_raw
-            if pos_change_raw is not None and isfinite(pos_change_raw)
-            else 0.0
-        )
-        if pos_change_val != 0.0:
-            is_trade = True
-            turnover = abs(target_weight - pre_weight)
-            tx_cost = max(1.0 + gross_ret, 0.0) * turnover * cost_rate
-            net_ret = gross_ret - tx_cost
-            post_equity = equity * (1.0 + net_ret)
-            if not pre_bankrupt and 0.0 < post_equity <= bankruptcy_tol:
-                post_equity = 0.0
-                net_ret = -1.0
-            is_bankrupt_now = (
-                pre_bankrupt or post_equity <= 0.0 or not isfinite(post_equity)
-            )
-        else:
+        if pos_change_raw is None:
             is_trade = False
-            net_ret = gross_ret
+            net_ret = float("nan")
             is_bankrupt_now = pre_bankrupt
+        else:
+            pos_change_val = pos_change_raw if isfinite(pos_change_raw) else 0.0
+            if pos_change_val != 0.0:
+                is_trade = True
+                turnover = abs(target_weight - pre_weight)
+                tx_cost = max(1.0 + gross_ret, 0.0) * turnover * cost_rate
+                net_ret = gross_ret - tx_cost
+                post_equity = equity * (1.0 + net_ret)
+                if not pre_bankrupt and 0.0 < post_equity <= bankruptcy_tol:
+                    post_equity = 0.0
+                    net_ret = -1.0
+                is_bankrupt_now = (
+                    pre_bankrupt or post_equity <= 0.0 or not isfinite(post_equity)
+                )
+            else:
+                is_trade = False
+                net_ret = gross_ret
+                is_bankrupt_now = pre_bankrupt
 
         if is_bankrupt_now:
             bankrupt = True
@@ -966,24 +983,29 @@ def _simulate_pairs_net_returns(
 
         raw_chg_1 = leg_1_weight_changes[idx]
         raw_chg_2 = leg_2_weight_changes[idx]
-        chg_1 = raw_chg_1 if raw_chg_1 is not None and isfinite(raw_chg_1) else 0.0
-        chg_2 = raw_chg_2 if raw_chg_2 is not None and isfinite(raw_chg_2) else 0.0
-        if chg_1 != 0.0 or chg_2 != 0.0:
-            is_trade = True
-            turnover = abs(target_w1 - pre_w1) + abs(target_w2 - pre_w2)
-            tx_cost = max(1.0 + gross_ret, 0.0) * turnover * cost_rate
-            net_ret = gross_ret - tx_cost
-            post_equity = equity * (1.0 + net_ret)
-            if not pre_bankrupt and 0.0 < post_equity <= bankruptcy_tol:
-                post_equity = 0.0
-                net_ret = -1.0
-            is_bankrupt_now = (
-                pre_bankrupt or post_equity <= 0.0 or not isfinite(post_equity)
-            )
-        else:
+        if raw_chg_1 is None or raw_chg_2 is None:
             is_trade = False
-            net_ret = gross_ret
+            net_ret = float("nan")
             is_bankrupt_now = pre_bankrupt
+        else:
+            chg_1 = raw_chg_1 if isfinite(raw_chg_1) else 0.0
+            chg_2 = raw_chg_2 if isfinite(raw_chg_2) else 0.0
+            if chg_1 != 0.0 or chg_2 != 0.0:
+                is_trade = True
+                turnover = abs(target_w1 - pre_w1) + abs(target_w2 - pre_w2)
+                tx_cost = max(1.0 + gross_ret, 0.0) * turnover * cost_rate
+                net_ret = gross_ret - tx_cost
+                post_equity = equity * (1.0 + net_ret)
+                if not pre_bankrupt and 0.0 < post_equity <= bankruptcy_tol:
+                    post_equity = 0.0
+                    net_ret = -1.0
+                is_bankrupt_now = (
+                    pre_bankrupt or post_equity <= 0.0 or not isfinite(post_equity)
+                )
+            else:
+                is_trade = False
+                net_ret = gross_ret
+                is_bankrupt_now = pre_bankrupt
 
         if is_bankrupt_now:
             bankrupt = True
