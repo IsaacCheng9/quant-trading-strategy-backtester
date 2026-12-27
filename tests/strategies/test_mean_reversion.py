@@ -223,3 +223,41 @@ def test_mean_reversion_flips_directly_short_to_long_on_band_gap() -> None:
         -1.0,
         2.0,
     ]
+
+
+def test_mean_reversion_seeds_initial_state_at_boundary_index() -> None:
+    """Verify seeding overrides hypothetical prior state inside hold bands."""
+    start_date = date(2023, 1, 1)
+    # Row 5 enters LONG (80 < lower_band); rows 6-7 stay inside the LONG hold
+    # band (lower_band < price < mean); row 8 crosses mean and exits.
+    prices = [100.0, 100.0, 100.0, 100.0, 100.0, 80.0, 85.0, 90.0, 95.0]
+    dates = [start_date + timedelta(days=i) for i in range(len(prices))]
+    data = pl.DataFrame({"Date": dates, "Close": prices})
+
+    strategy = MeanReversionStrategy({"window": 5, "std_dev": 1.0})
+
+    # Seed FLAT (0.0) at index 6 so the hold band drops row 5's LONG.
+    seeded_flat = strategy.generate_signals(
+        data, initial_state=0.0, state_start_index=6
+    )
+    assert seeded_flat["signal"][6:].to_list() == [0.0, 0.0, 0.0]
+    assert seeded_flat["position_change"][6:].to_list() == [0.0, 0.0, 0.0]
+
+    # Seed SHORT (-1.0) at index 6: close=85 is below mean so SHORT exits to 0.
+    seeded_short = strategy.generate_signals(
+        data, initial_state=-1.0, state_start_index=6
+    )
+    assert seeded_short["signal"][6:].to_list() == [0.0, 0.0, 0.0]
+    assert seeded_short["position_change"][6:].to_list() == [1.0, 0.0, 0.0]
+
+    # Seed LONG (1.0) at index 6: matches unseeded carry through mean cross.
+    seeded_long = strategy.generate_signals(
+        data, initial_state=1.0, state_start_index=6
+    )
+    assert seeded_long["signal"][6:].to_list() == [1.0, 1.0, 0.0]
+    assert seeded_long["position_change"][6:].to_list() == [0.0, 0.0, -1.0]
+
+    with pytest.raises(ValueError, match="non-negative"):
+        strategy.generate_signals(data, initial_state=0.0, state_start_index=-1)
+    with pytest.raises(ValueError, match="finite"):
+        strategy.generate_signals(data, initial_state=float("nan"))
