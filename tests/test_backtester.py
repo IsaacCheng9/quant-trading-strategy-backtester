@@ -3011,6 +3011,14 @@ def test_fast_signal_scorers_match_backtester_performance_metrics() -> None:
     assert mr_full is not None
     assert mr_fast["Total Return"] == pytest.approx(mr_full["Total Return"])
     assert mr_fast["Sharpe Ratio"] == pytest.approx(mr_full["Sharpe Ratio"])
+    mr_clamped = score_single_asset_signals(
+        mr_sig, mr_chg, pre_single, cost_rate, end=len(mr_sig) + 5
+    )
+    assert mr_clamped["Total Return"] == pytest.approx(mr_full["Total Return"])
+    assert mr_clamped["Sharpe Ratio"] == pytest.approx(mr_full["Sharpe Ratio"])
+    mr_empty = score_single_asset_signals(mr_sig, mr_chg, pre_single, cost_rate, end=0)
+    assert math.isnan(mr_empty["Total Return"])
+    assert math.isnan(mr_empty["Sharpe Ratio"])
 
     # Pairs trading fast scorer.
     close_2 = [80.0 + 0.5 * i for i in range(len(dates))]
@@ -3041,6 +3049,14 @@ def test_fast_signal_scorers_match_backtester_performance_metrics() -> None:
     assert pair_full is not None
     assert pair_fast["Total Return"] == pytest.approx(pair_full["Total Return"])
     assert pair_fast["Sharpe Ratio"] == pytest.approx(pair_full["Sharpe Ratio"])
+    pair_clamped = score_pairs_signals(
+        w1, w2, dw1, dw2, pre_pairs, cost_rate, end=len(w1) + 5
+    )
+    assert pair_clamped["Total Return"] == pytest.approx(pair_full["Total Return"])
+    assert pair_clamped["Sharpe Ratio"] == pytest.approx(pair_full["Sharpe Ratio"])
+    pair_empty = score_pairs_signals(w1, w2, dw1, dw2, pre_pairs, cost_rate, end=0)
+    assert math.isnan(pair_empty["Total Return"])
+    assert math.isnan(pair_empty["Sharpe Ratio"])
 
 
 def test_score_binary_long_only_signals_prefix_slicing() -> None:
@@ -3108,7 +3124,19 @@ def test_score_binary_long_only_signals_prefix_slicing() -> None:
         else:
             assert actual["Sharpe Ratio"] == pytest.approx(expected["Sharpe Ratio"])
 
-    # end=0 returns NaN metrics cleanly.
+    # end > len clamps cleanly to full length; end=0 returns NaN metrics.
+    clamped_metrics = score_binary_long_only_signals(
+        full_sig, full_chg, pre_normal, cost_rate, end=full_sig.size + 5
+    )
+    full_metrics = score_binary_long_only_signals(
+        full_sig, full_chg, pre_normal, cost_rate
+    )
+    assert clamped_metrics["Total Return"] == pytest.approx(
+        full_metrics["Total Return"]
+    )
+    assert clamped_metrics["Sharpe Ratio"] == pytest.approx(
+        full_metrics["Sharpe Ratio"]
+    )
     empty_metrics = score_binary_long_only_signals(
         full_sig, full_chg, pre_normal, cost_rate, end=0
     )

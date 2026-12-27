@@ -488,7 +488,7 @@ class PairsTradingStrategy(BaseStrategy):
             leg_1_weight_changes, leg_2_weight_changes)`` matching
             ``generate_signals(data[:end])``.
         """
-        n_rows = cache.n_rows if end is None else end
+        n_rows = cache.n_rows if end is None else min(end, cache.n_rows)
         if n_rows <= 0:
             return [], [], [], [], []
 

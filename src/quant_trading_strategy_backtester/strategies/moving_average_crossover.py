@@ -197,7 +197,7 @@ class MovingAverageCrossoverStrategy(BaseStrategy):
             A tuple ``(signals, position_changes)`` of float64 NumPy arrays
             matching ``generate_signals(data[:end])``.
         """
-        n_rows = cache.n_rows if end is None else end
+        n_rows = cache.n_rows if end is None else min(end, cache.n_rows)
         if n_rows <= 0:
             return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
 

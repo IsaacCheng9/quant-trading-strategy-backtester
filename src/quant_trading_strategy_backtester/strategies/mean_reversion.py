@@ -265,7 +265,7 @@ class MeanReversionStrategy(BaseStrategy):
             A tuple ``(signals, position_changes)`` matching
             ``generate_signals(data[:end])``.
         """
-        n_rows = cache.n_rows if end is None else end
+        n_rows = cache.n_rows if end is None else min(end, cache.n_rows)
         if n_rows <= 0:
             return [], []
 

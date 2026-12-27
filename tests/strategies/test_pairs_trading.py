@@ -828,7 +828,7 @@ def test_pairs_trading_indicator_cache_parity_and_causal_slicing() -> None:
             assert dw1 == pytest.approx(uncached["leg_1_weight_change"].to_list())
             assert dw2 == pytest.approx(uncached["leg_2_weight_change"].to_list())
 
-            for prefix_len in (30, 58, 82):
+            for prefix_len in (0, 30, 58, 82, cache.n_rows + 5):
                 prefix_uncached = strategy.generate_signals(data[:prefix_len])
                 p_sig, p_w1, p_w2, p_dw1, p_dw2 = strategy.generate_signals_from_cache(
                     cache, end=prefix_len

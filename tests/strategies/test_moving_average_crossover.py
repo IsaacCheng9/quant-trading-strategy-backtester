@@ -146,7 +146,7 @@ def test_moving_average_crossover_indicator_cache_parity_and_causal_slicing() ->
         assert full_chg.tolist() == full_uncached["position_change"].to_list()
 
         # Prefix slicing full-series cache must match computing directly on data[:k].
-        for prefix_len in (15, 36, 60):
+        for prefix_len in (0, 15, 36, 60, cache.n_rows + 5):
             prefix_uncached = strategy.generate_signals(data[:prefix_len])
             prefix_sig, prefix_chg = strategy.generate_signals_from_cache(
                 cache, end=prefix_len

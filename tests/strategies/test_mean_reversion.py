@@ -311,7 +311,7 @@ def test_mean_reversion_indicator_cache_parity_and_causal_slicing() -> None:
             assert cached_sig == uncached["signal"].to_list()
             assert cached_chg == uncached["position_change"].to_list()
 
-            for prefix_len in (10, 18, 25):
+            for prefix_len in (0, 10, 18, 25, cache.n_rows + 5):
                 prefix_uncached = strategy.generate_signals(data[:prefix_len])
                 prefix_sig, prefix_chg = strategy.generate_signals_from_cache(
                     cache, end=prefix_len

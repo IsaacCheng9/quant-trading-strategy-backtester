@@ -1106,7 +1106,7 @@ def score_single_asset_signals(
     Returns:
         A dictionary containing ``Total Return`` and ``Sharpe Ratio``.
     """
-    n_rows = len(signals) if end is None else end
+    n_rows = len(signals) if end is None else min(end, len(signals))
     if n_rows <= 0:
         return {"Total Return": float("nan"), "Sharpe Ratio": float("nan")}
     net_list = _simulate_single_asset_net_returns(
@@ -1143,7 +1143,7 @@ def score_pairs_signals(
     Returns:
         A dictionary containing ``Total Return`` and ``Sharpe Ratio``.
     """
-    n_rows = len(leg_1_weights) if end is None else end
+    n_rows = len(leg_1_weights) if end is None else min(end, len(leg_1_weights))
     if n_rows <= 0:
         return {"Total Return": float("nan"), "Sharpe Ratio": float("nan")}
     net_list = _simulate_pairs_net_returns(
