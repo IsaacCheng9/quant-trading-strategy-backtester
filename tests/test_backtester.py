@@ -3842,6 +3842,68 @@ def test_round_trip_trade_analytics_single_trade_and_cost_inclusion() -> None:
         assert stats["Median Holding Period (Bars)"] == 2.0
 
 
+def test_round_trip_trade_analytics_null_warmup_and_mid_series_gap() -> None:
+    """Verify entry costs survive null warm-up bars and mid-series equity gaps."""
+    dates = [datetime.date(2024, 1, d) for d in range(1, 6)]
+    flat_price_df = pl.DataFrame({"Date": dates, "Close": [100.0] * 5})
+
+    class NullWarmupStrategy(BaseStrategy):
+        def __init__(self, params: dict[str, Any]) -> None:
+            super().__init__(params)
+
+        def generate_signals(self, data: pl.DataFrame) -> pl.DataFrame:
+            return data.select(
+                [
+                    pl.col("Date"),
+                    pl.Series("signal", [None, None, 1.0, 1.0, 0.0], dtype=pl.Float64),
+                    pl.Series(
+                        "position_change",
+                        [None, None, 1.0, 0.0, -1.0],
+                        dtype=pl.Float64,
+                    ),
+                ]
+            )
+
+    bt = Backtester(
+        flat_price_df,
+        NullWarmupStrategy({}),
+        initial_capital=10_000.0,
+        transaction_cost_bps=10.0,
+        slippage_bps=0.0,
+    )
+    res = bt.run()
+    expected_return = (1.0 - 0.001) * (1.0 - 0.001) - 1.0
+
+    stats_bt = bt.get_trade_analytics()
+    stats_inferred = calculate_round_trip_trade_analytics(res)
+    stats_from_cum = calculate_round_trip_trade_analytics(
+        res.select(["signal", "equity_curve", "cumulative_returns"])
+    )
+    for stats in (stats_bt, stats_inferred, stats_from_cum):
+        assert stats is not None
+        assert stats["Closed Trades"] == 1.0
+        assert stats["Win Rate"] == 0.0
+        assert stats["Profit Factor"] == 0.0
+        assert stats["Average Loss"] == pytest.approx(expected_return)
+        assert stats["Median Holding Period (Bars)"] == 2.0
+
+    # A mid-series null equity bar before opening trade 2 falls back to
+    # last_valid_equity (not initial_capital or post-cost bar equity).
+    mid_gap_results = pl.DataFrame(
+        {
+            "signal": [0.0, 1.0, 0.0, 0.0, 1.0, 0.0],
+            "equity_curve": [10_000.0, 10_000.0, 12_000.0, None, 11_988.0, 11_976.012],
+            "cumulative_returns": [1.0, 1.0, 1.2, None, 1.1988, 1.1976012],
+        }
+    )
+    gap_stats = calculate_round_trip_trade_analytics(
+        mid_gap_results, initial_capital=10_000.0
+    )
+    assert gap_stats["Closed Trades"] == 2.0
+    assert gap_stats["Average Win"] == pytest.approx(0.20)
+    assert gap_stats["Average Loss"] == pytest.approx(expected_return)
+
+
 def test_round_trip_trade_analytics_direction_flip_and_open_trailing_trade() -> None:
     """Verify direction flips close/reopen trades and open trailing trades skip."""
     dates = [datetime.date(2024, 1, d) for d in range(1, 9)]

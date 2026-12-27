@@ -1286,8 +1286,9 @@ def _resolve_initial_bar_entry_equity(
     cum_returns: Sequence[Any],
     strategy_returns: Sequence[Any] | None,
     initial_capital: float | None,
+    open_idx: int = 0,
 ) -> float | None:
-    """Resolve pre-cost entry equity when a round-trip opens on bar 0."""
+    """Resolve pre-cost entry equity when no prior bar equity is available."""
     if (
         initial_capital is not None
         and math.isfinite(initial_capital)
@@ -1295,24 +1296,24 @@ def _resolve_initial_bar_entry_equity(
     ):
         return float(initial_capital)
 
-    eq0 = _optional_finite_float(equities[0])
-    if eq0 is None or eq0 <= 0.0:
+    eq_open = _optional_finite_float(equities[open_idx])
+    if eq_open is None or eq_open <= 0.0:
         return None
 
     if strategy_returns is not None:
-        ret0 = _optional_finite_float(strategy_returns[0])
-        if ret0 is not None and (1.0 + ret0) > 0.0:
-            candidate = eq0 / (1.0 + ret0)
+        ret_open = _optional_finite_float(strategy_returns[open_idx])
+        if ret_open is not None and (1.0 + ret_open) > 0.0:
+            candidate = eq_open / (1.0 + ret_open)
             if math.isfinite(candidate) and candidate > 0.0:
                 return candidate
 
-    cum0 = _optional_finite_float(cum_returns[0])
-    if cum0 is not None and cum0 > 0.0:
-        candidate = eq0 / cum0
+    cum_open = _optional_finite_float(cum_returns[open_idx])
+    if cum_open is not None and cum_open > 0.0:
+        candidate = eq_open / cum_open
         if math.isfinite(candidate) and candidate > 0.0:
             return candidate
 
-    return eq0
+    return eq_open
 
 
 def calculate_round_trip_trade_analytics(
@@ -1376,6 +1377,7 @@ def calculate_round_trip_trade_analytics(
     open_idx: int | None = None
     open_sign = 0
     entry_equity: float | None = None
+    last_valid_equity: float | None = None
     trade_returns: list[float] = []
     holding_periods: list[int] = []
 
@@ -1400,17 +1402,18 @@ def calculate_round_trip_trade_analytics(
             if curr_sign != 0:
                 open_idx = idx
                 open_sign = curr_sign
-                if idx > 0:
-                    prev_eq = _optional_finite_float(equities[idx - 1])
-                    entry_equity = (
-                        prev_eq if prev_eq is not None and prev_eq > 0.0 else eq_val
-                    )
+                prev_eq = _optional_finite_float(equities[idx - 1]) if idx > 0 else None
+                if prev_eq is not None and prev_eq > 0.0:
+                    entry_equity = prev_eq
+                elif last_valid_equity is not None:
+                    entry_equity = last_valid_equity
                 else:
                     entry_equity = _resolve_initial_bar_entry_equity(
                         equities,
                         cum_returns,
                         strategy_returns,
                         initial_capital,
+                        open_idx=idx,
                     )
         elif curr_sign == 0:
             if entry_equity is not None and entry_equity > 0.0 and eq_val is not None:
@@ -1426,6 +1429,9 @@ def calculate_round_trip_trade_analytics(
             open_idx = idx
             open_sign = curr_sign
             entry_equity = eq_val if eq_val is not None and eq_val > 0.0 else None
+
+        if eq_val is not None and eq_val > 0.0:
+            last_valid_equity = eq_val
 
     n_closed = len(trade_returns)
     if n_closed == 0:

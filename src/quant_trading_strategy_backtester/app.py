@@ -1213,13 +1213,12 @@ def _compute_deflated_sharpe_from_results(
         return None
 
     strat_returns = results["strategy_returns"].cast(pl.Float64)
+    is_bankrupt = False
     if "cumulative_returns" in results.columns:
-        dead = (
-            (results["cumulative_returns"].cast(pl.Float64) <= 0.0)
-            .fill_null(False)
-            .cum_max()
-            .shift(1, fill_value=False)
-        )
+        cum_series = results["cumulative_returns"].cast(pl.Float64)
+        bankrupt_mask = (cum_series.is_finite() & (cum_series <= 0.0)).fill_null(False)
+        is_bankrupt = bankrupt_mask.any()
+        dead = bankrupt_mask.cum_max().shift(1, fill_value=False)
         effective_df = pl.DataFrame({"ret": strat_returns, "dead": dead}).select(
             pl.when(~pl.col("dead"))
             .then(pl.col("ret").clip(lower_bound=-1.0))
@@ -1234,6 +1233,13 @@ def _compute_deflated_sharpe_from_results(
     returns_array = (
         period_returns.fill_null(float("nan")).to_numpy().astype(np.float64, copy=False)
     )
+    if is_bankrupt:
+        finite_returns = returns_array[np.isfinite(returns_array)]
+        if finite_returns.size > 0:
+            with np.errstate(over="ignore", invalid="ignore"):
+                mean_return = float(np.mean(finite_returns))
+            if math.isfinite(mean_return) and mean_return >= 0.0:
+                return float("nan")
 
     finite_grid_sharpes = [
         float(row["Sharpe Ratio"])

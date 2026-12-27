@@ -45,6 +45,7 @@ from quant_trading_strategy_backtester.optimiser import (
     optimise_strategy_params,
     run_backtest,
     run_optimisation,
+    run_walk_forward_optimisation,
     split_data_by_cutoff_date,
     stitch_walk_forward_oos_results,
     walk_forward_optimise,
@@ -6532,3 +6533,170 @@ def test_run_optimisation_forwards_grid_results_callback() -> None:
     )
     assert len(wf_captures) == 1
     assert len(wf_captures[0]) == 4
+
+
+def test_optimise_pairs_trading_tickers_grid_results_callback_cached_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify pairs optimisation emits only the winning pair's IS grid once."""
+    n_rows = 120
+    dates = [
+        datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(n_rows)
+    ]
+    base = [80.0 + 0.25 * i + 2.5 * math.sin(i / 8.0) for i in range(n_rows)]
+    batch_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "AAA": [
+                10.0 + 1.5 * base[i] + 8.0 * math.sin(i / 4.0) for i in range(n_rows)
+            ],
+            "BBB": base,
+            "CCC": [
+                20.0 + 1.2 * base[i] + 6.0 * math.cos(i / 3.0) + 0.05 * i
+                for i in range(n_rows)
+            ],
+        }
+    )
+    top_companies = [("AAA", 3.0), ("BBB", 2.0), ("CCC", 1.0)]
+    param_ranges: dict[str, Any] = {
+        "window": [10, 15],
+        "entry_z_score": [1.5, 2.0],
+        "exit_z_score": [0.5],
+    }
+
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.evaluate_cointegration",
+        lambda *_args, **_kwargs: _cointegration_result(True),
+    )
+
+    cached_captures: list[list[dict[str, Any]]] = []
+    cached_cutoffs: list[datetime.date] = []
+    cached_pair, cached_params, cached_metrics = optimise_pairs_trading_tickers(
+        top_companies,
+        dates[0],
+        dates[-1],
+        param_ranges,
+        optimise=True,
+        load_many_tickers=lambda *_args, **_kwargs: batch_data,
+        same_company_check=lambda *_args: False,
+        transaction_cost_bps=8.0,
+        slippage_bps=2.0,
+        cutoff_callback=cached_cutoffs.append,
+        grid_results_callback=cached_captures.append,
+    )
+
+    real_optimise_strategy_params = optimise_strategy_params
+
+    def fallback_optimise_wrapper(*args: Any, **kwargs: Any) -> Any:
+        return real_optimise_strategy_params(*args, **kwargs)
+
+    fallback_captures: list[list[dict[str, Any]]] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "quant_trading_strategy_backtester.optimiser.optimise_strategy_params",
+            fallback_optimise_wrapper,
+        )
+        fallback_pair, fallback_params, fallback_metrics = (
+            optimise_pairs_trading_tickers(
+                top_companies,
+                dates[0],
+                dates[-1],
+                param_ranges,
+                optimise=True,
+                load_many_tickers=lambda *_args, **_kwargs: batch_data,
+                same_company_check=lambda *_args: False,
+                transaction_cost_bps=8.0,
+                slippage_bps=2.0,
+                grid_results_callback=fallback_captures.append,
+            )
+        )
+
+    assert cached_pair == fallback_pair
+    assert cached_params == fallback_params
+    assert cached_metrics == pytest.approx(fallback_metrics, nan_ok=True)
+    assert len(cached_captures) == 1
+    assert len(fallback_captures) == 1
+    assert len(cached_captures[0]) == 4
+    assert len(fallback_captures[0]) == 4
+    assert len(cached_cutoffs) == 1
+
+    # Confirm the emitted grid matches strictly in-sample training backtests
+    # for the winning pair only (no out-of-sample leakage).
+    winning_pair_data = extract_pair_close_data(
+        batch_data, cached_pair[0], cached_pair[1]
+    )
+    assert winning_pair_data is not None
+    winning_train, _ = split_data_by_cutoff_date(winning_pair_data, cached_cutoffs[0])
+
+    for cached_row, fallback_row in zip(
+        cached_captures[0], fallback_captures[0], strict=True
+    ):
+        assert cached_row["window"] == fallback_row["window"]
+        assert cached_row["entry_z_score"] == fallback_row["entry_z_score"]
+        assert cached_row["exit_z_score"] == fallback_row["exit_z_score"]
+        assert cached_row["Total Return"] == pytest.approx(
+            fallback_row["Total Return"], nan_ok=True
+        )
+        assert cached_row["Sharpe Ratio"] == pytest.approx(
+            fallback_row["Sharpe Ratio"], nan_ok=True
+        )
+        _, direct_train_metrics = run_backtest(
+            winning_train,
+            "Pairs Trading",
+            {
+                "window": cached_row["window"],
+                "entry_z_score": cached_row["entry_z_score"],
+                "exit_z_score": cached_row["exit_z_score"],
+            },
+            list(cached_pair),
+            transaction_cost_bps=8.0,
+            slippage_bps=2.0,
+        )
+        assert cached_row["Total Return"] == pytest.approx(
+            direct_train_metrics["Total Return"], nan_ok=True
+        )
+        assert cached_row["Sharpe Ratio"] == pytest.approx(
+            direct_train_metrics["Sharpe Ratio"], nan_ok=True
+        )
+
+
+def test_run_walk_forward_optimisation_forwards_grid_results_callback() -> None:
+    """Verify run_walk_forward_optimisation emits final-fold IS grid once."""
+    frame = _make_parity_single_frame(140)
+    param_ranges: dict[str, Any] = {
+        "window": [5, 10],
+        "std_dev": [1.0, 1.5],
+    }
+    n_folds = 3
+    captures: list[list[dict[str, Any]]] = []
+
+    run_walk_forward_optimisation(
+        frame,
+        "Mean Reversion",
+        param_ranges,
+        "SYN",
+        n_folds=n_folds,
+        transaction_cost_bps=8.0,
+        slippage_bps=2.0,
+        grid_results_callback=captures.append,
+    )
+
+    assert len(captures) == 1
+    assert len(captures[0]) == 4
+    segment_size = len(frame) // (n_folds + 1)
+    final_train = frame[: segment_size * n_folds]
+    for row in captures[0]:
+        _, direct_train_metrics = run_backtest(
+            final_train,
+            "Mean Reversion",
+            {"window": row["window"], "std_dev": row["std_dev"]},
+            "SYN",
+            transaction_cost_bps=8.0,
+            slippage_bps=2.0,
+        )
+        assert row["Total Return"] == pytest.approx(
+            direct_train_metrics["Total Return"], nan_ok=True
+        )
+        assert row["Sharpe Ratio"] == pytest.approx(
+            direct_train_metrics["Sharpe Ratio"], nan_ok=True
+        )

@@ -5411,3 +5411,63 @@ def test_app_main_renders_analytics_overlay_drawdown_heatmap_dsr_csv_and_replays
     )
     assert metrics_recorded["Deflated Sharpe Ratio"] == "N/A"
     assert metrics_recorded["Evaluated Parameter Trials"] == "2"
+
+
+def test_compute_deflated_sharpe_invalidates_bankrupt_non_negative_mean() -> None:
+    """Verify bankrupt runs with non-negative excess mean yield NaN DSR."""
+    grid_results = [
+        {
+            "short_window": 3,
+            "long_window": 10,
+            "Sharpe Ratio": 0.5,
+            "Total Return": 0.1,
+        },
+        {
+            "short_window": 3,
+            "long_window": 15,
+            "Sharpe Ratio": 0.8,
+            "Total Return": 0.2,
+        },
+        {
+            "short_window": 5,
+            "long_window": 10,
+            "Sharpe Ratio": 1.1,
+            "Total Return": 0.3,
+        },
+        {
+            "short_window": 5,
+            "long_window": 15,
+            "Sharpe Ratio": 1.4,
+            "Total Return": 0.4,
+        },
+    ]
+    windfall_then_wipeout = pl.DataFrame(
+        {
+            "strategy_returns": [0.0, 5.0, -1.0, 0.0, 0.0, 0.0],
+            "cumulative_returns": [1.0, 6.0, 0.0, 0.0, 0.0, 0.0],
+        }
+    )
+    dsr = app._compute_deflated_sharpe_from_results(
+        windfall_then_wipeout,
+        grid_results,
+        include_initial_period=False,
+    )
+    assert dsr is not None
+    assert math.isnan(dsr)
+
+    # A bankrupt run with a negative finite excess mean still produces a valid
+    # low DSR probability rather than NaN.
+    negative_bankrupt = pl.DataFrame(
+        {
+            "strategy_returns": [0.0, -0.5, -1.0, 0.0, 0.0, 0.0],
+            "cumulative_returns": [1.0, 0.5, 0.0, 0.0, 0.0, 0.0],
+        }
+    )
+    dsr_neg = app._compute_deflated_sharpe_from_results(
+        negative_bankrupt,
+        grid_results,
+        include_initial_period=False,
+    )
+    assert dsr_neg is not None
+    assert math.isfinite(dsr_neg)
+    assert 0.0 <= dsr_neg < 0.5

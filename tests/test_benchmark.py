@@ -1314,8 +1314,9 @@ def test_calculate_deflated_sharpe_ratio_single_trial_matches_psr() -> None:
 
     mean_r = float(np.mean(returns))
     std_r = float(np.std(returns, ddof=1))
+    std_pop = float(np.std(returns, ddof=0))
     sr_hat = mean_r / std_r
-    z_vals = (returns - mean_r) / std_r
+    z_vals = (returns - mean_r) / std_pop
     g3 = float(np.mean(z_vals**3))
     g4 = float(np.mean(z_vals**4))
     denom = math.sqrt(1.0 - g3 * sr_hat + ((g4 - 1.0) / 4.0) * sr_hat**2)
@@ -1324,6 +1325,13 @@ def test_calculate_deflated_sharpe_ratio_single_trial_matches_psr() -> None:
 
     assert dsr == pytest.approx(expected_psr)
     assert dsr_with_var == pytest.approx(expected_psr)
+
+    # Small-N bimodal series preserves Pearson's inequality (gamma_4 >= 1).
+    bimodal_dsr = calculate_deflated_sharpe_ratio(
+        np.array([0.1, 0.11, 0.1, 0.11]), n_trials=1
+    )
+    assert math.isfinite(bimodal_dsr)
+    assert bimodal_dsr == pytest.approx(1.0)
 
 
 def test_calculate_deflated_sharpe_ratio_degenerate_and_invalid_inputs() -> None:

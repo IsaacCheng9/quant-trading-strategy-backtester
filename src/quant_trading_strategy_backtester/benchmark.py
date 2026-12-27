@@ -485,12 +485,18 @@ def calculate_deflated_sharpe_ratio(
     with np.errstate(over="ignore", invalid="ignore"):
         mean_excess = float(np.mean(excess))
         std_excess = float(np.std(excess, ddof=1))
+        std_pop = float(np.std(excess, ddof=0))
 
-    if not math.isfinite(std_excess) or math.isclose(std_excess, 0.0, abs_tol=1e-12):
+    if (
+        not math.isfinite(std_excess)
+        or math.isclose(std_excess, 0.0, abs_tol=1e-12)
+        or not math.isfinite(std_pop)
+        or std_pop <= 0.0
+    ):
         return float("nan")
 
     sr_hat = mean_excess / std_excess
-    standardised = (excess - mean_excess) / std_excess
+    standardised = (excess - mean_excess) / std_pop
     with np.errstate(over="ignore", invalid="ignore"):
         gamma_3 = float(np.mean(standardised**3))
         gamma_4 = float(np.mean(standardised**4))
