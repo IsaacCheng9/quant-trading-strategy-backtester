@@ -1101,3 +1101,589 @@ def test_bankrupt_strategy_cannot_score_positive_sharpe_or_sortino() -> None:
     assert metrics["Total Return"] == pytest.approx(-1.0)
     assert metrics["Sharpe Ratio"] < 0.0
     assert metrics["Sortino Ratio"] < 0.0
+
+
+def test_single_asset_zero_close_does_not_poison_returns_with_nan() -> None:
+    """Verify 0.0 * inf after a zero Close bar never poisons equity with NaN."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(5)]
+    # Day 1 has Close == 0.0 while flat, so day 2's asset return is inf and
+    # 0.0 * inf produces NaN before sanitisation.
+    data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": [100.0, 0.0, 100.0, 110.0, 121.0],
+        }
+    )
+    strategy = MockHoldingStrategy({"signals": [0.0, 0.0, 1.0, 1.0, 1.0]})
+    backtester = Backtester(data, strategy, transaction_cost_bps=0.0, slippage_bps=0.0)
+
+    results = backtester.run()
+    metrics = backtester.get_performance_metrics()
+    assert metrics is not None
+
+    assert all(
+        math.isfinite(float(val)) for val in results["gross_strategy_returns"].to_list()
+    )
+    assert all(
+        math.isfinite(float(val)) for val in results["cumulative_returns"].to_list()
+    )
+    assert all(math.isfinite(float(val)) for val in results["equity_curve"].to_list())
+    assert results["gross_strategy_returns"].to_list() == pytest.approx(
+        [0.0, 0.0, 0.0, 0.1, 0.1]
+    )
+    assert metrics["Total Return"] == pytest.approx(0.21)
+
+
+def test_pairs_zero_close_does_not_poison_returns_with_nan() -> None:
+    """Verify 0.0 * inf after a zero pair leg Close never poisons equity."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(5)]
+    data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close_1": [100.0, 0.0, 100.0, 110.0, 121.0],
+            "Close_2": [50.0, 50.0, 50.0, 50.0, 50.0],
+        }
+    )
+    strategy = MockPairsWeightedStrategy(
+        {
+            "signals": [0.0, 0.0, 1.0, 1.0, 1.0],
+            "leg_1_weights": [0.0, 0.0, 0.5, 0.5, 0.5],
+            "leg_2_weights": [0.0, 0.0, -0.5, -0.5, -0.5],
+        }
+    )
+    backtester = Backtester(data, strategy, transaction_cost_bps=0.0, slippage_bps=0.0)
+
+    results = backtester.run()
+    metrics = backtester.get_performance_metrics()
+    assert metrics is not None
+
+    assert all(
+        math.isfinite(float(val)) for val in results["gross_strategy_returns"].to_list()
+    )
+    assert all(math.isfinite(float(val)) for val in results["equity_curve"].to_list())
+    assert results["gross_strategy_returns"].to_list() == pytest.approx(
+        [0.0, 0.0, 0.0, 0.05, 0.05]
+    )
+    assert metrics["Total Return"] == pytest.approx(1.05 * 1.05 - 1.0)
+
+
+def test_post_bankruptcy_zeroes_zombie_trades_turnover_and_costs_single_asset() -> None:
+    """Verify post-bankruptcy bars record zero activity, costs, and ledger rows."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(6)]
+    # Day 1 enters short; day 2 jumps +150% (wipeout); days 3-5 flip signals
+    # repeatedly, which must all be frozen at zero.
+    data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": [100.0, 100.0, 250.0, 200.0, 240.0, 180.0],
+        }
+    )
+    strategy = MockHoldingStrategy({"signals": [0.0, -1.0, -1.0, 1.0, 0.0, 1.0]})
+    backtester = Backtester(
+        data,
+        strategy,
+        initial_capital=100_000.0,
+        transaction_cost_bps=10.0,
+        slippage_bps=5.0,
+    )
+
+    results = backtester.run()
+    metrics = backtester.get_performance_metrics()
+    assert metrics is not None
+
+    cost_rate = 15.0 / 10_000
+    assert results["signal"].to_list() == [0.0, -1.0, -1.0, 0.0, 0.0, 0.0]
+    assert results["position_change"].to_list() == [0.0, -1.0, 0.0, 0.0, 0.0, 0.0]
+    assert results["trade_turnover"].to_list() == pytest.approx(
+        [0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    )
+    assert results["transaction_costs"].to_list() == pytest.approx(
+        [0.0, cost_rate, 0.0, 0.0, 0.0, 0.0]
+    )
+    assert results["cumulative_transaction_costs"].to_list() == pytest.approx(
+        [0.0, cost_rate, cost_rate, cost_rate, cost_rate, cost_rate]
+    )
+    assert results["gross_strategy_returns"].to_list() == pytest.approx(
+        [0.0, 0.0, -1.5, 0.0, 0.0, 0.0]
+    )
+    assert results["strategy_returns"].to_list() == pytest.approx(
+        [0.0, -cost_rate, -1.5, 0.0, 0.0, 0.0]
+    )
+    assert results["equity_curve"].to_list() == pytest.approx(
+        [100_000.0, 100_000.0 * (1.0 - cost_rate), 0.0, 0.0, 0.0, 0.0]
+    )
+    assert metrics["Trade Events"] == 1.0
+    assert metrics["Total Turnover"] == pytest.approx(1.0)
+    assert metrics["Total Costs"] == pytest.approx(cost_rate)
+
+    ledger = build_trade_ledger(results)
+    assert ledger.height == 1
+    assert ledger["Date"].to_list() == [datetime.date(2020, 1, 2)]
+    assert ledger["Action"].to_list() == ["Enter Short"]
+
+
+def test_post_bankruptcy_zeroes_zombie_trades_turnover_and_costs_pairs() -> None:
+    """Verify post-bankruptcy pairs bars freeze leg weights, turnover, and costs."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(5)]
+    # Day 1 enters short leg 1 (-0.5) / long leg 2 (0.5). Day 2 Close_1 jumps
+    # +300% (-150% gross return -> bankrupt). Days 3-4 try to flip and exit.
+    data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close_1": [100.0, 100.0, 400.0, 300.0, 350.0],
+            "Close_2": [100.0, 100.0, 100.0, 100.0, 100.0],
+        }
+    )
+    strategy = MockPairsWeightedStrategy(
+        {
+            "signals": [0.0, -1.0, -1.0, 1.0, 0.0],
+            "leg_1_weights": [0.0, -0.5, -0.5, 0.5, 0.0],
+            "leg_2_weights": [0.0, 0.5, 0.5, -0.5, 0.0],
+        }
+    )
+    backtester = Backtester(
+        data,
+        strategy,
+        initial_capital=100_000.0,
+        transaction_cost_bps=10.0,
+        slippage_bps=5.0,
+    )
+
+    results = backtester.run()
+    metrics = backtester.get_performance_metrics()
+    assert metrics is not None
+
+    cost_rate = 15.0 / 10_000
+    assert results["signal"].to_list() == [0.0, -1.0, -1.0, 0.0, 0.0]
+    assert results["position_change"].to_list() == [0.0, -1.0, 0.0, 0.0, 0.0]
+    assert results["leg_1_weight"].to_list() == pytest.approx(
+        [0.0, -0.5, -0.5, 0.0, 0.0]
+    )
+    assert results["leg_2_weight"].to_list() == pytest.approx([0.0, 0.5, 0.5, 0.0, 0.0])
+    assert results["trade_turnover"].to_list() == pytest.approx(
+        [0.0, 1.0, 0.0, 0.0, 0.0]
+    )
+    assert results["pair_turnover"].to_list() == pytest.approx(
+        [0.0, 1.0, 0.0, 0.0, 0.0]
+    )
+    assert results["transaction_costs"].to_list() == pytest.approx(
+        [0.0, cost_rate, 0.0, 0.0, 0.0]
+    )
+    assert results["cumulative_transaction_costs"].to_list() == pytest.approx(
+        [0.0, cost_rate, cost_rate, cost_rate, cost_rate]
+    )
+    assert metrics["Trade Events"] == 1.0
+    assert metrics["Total Turnover"] == pytest.approx(1.0)
+    assert metrics["Total Costs"] == pytest.approx(cost_rate)
+
+    ledger = build_trade_ledger(results)
+    assert ledger.height == 1
+    assert ledger["Date"].to_list() == [datetime.date(2020, 1, 2)]
+
+
+def test_sharpe_ratio_returns_nan_for_constant_nonzero_daily_returns() -> None:
+    """Verify near-zero return std does not explode Sharpe to ~9e+16."""
+    n_days = 30
+    dates = [
+        datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(n_days)
+    ]
+    # Exact geometric +1% daily compounding produces floating-point std ~1e-18.
+    closes = [100.0 * (1.01**i) for i in range(n_days)]
+    data = pl.DataFrame({"Date": dates, "Close": closes})
+    backtester = Backtester(
+        data,
+        BuyAndHoldStrategy({}),
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+
+    backtester.run()
+    metrics = backtester.get_performance_metrics()
+    assert metrics is not None
+    assert math.isnan(metrics["Sharpe Ratio"])
+
+
+def test_build_strategy_record_and_save_results_support_initial_period_and_extras(
+    sqlite_store,
+) -> None:
+    """Verify include_initial_period and extra_parameters on record persistence."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(5)]
+    data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": [100.0, 110.0, 99.0, 108.9, 103.455],
+        }
+    )
+    strategy = BuyAndHoldStrategy({})
+    backtester = Backtester(
+        data,
+        strategy,
+        initial_capital=100_000.0,
+        transaction_cost_bps=50.0,
+        slippage_bps=0.0,
+        tickers="AAPL",
+    )
+    backtester.run()
+
+    cold_metrics = backtester.get_performance_metrics(include_initial_period=False)
+    validation_metrics = backtester.get_performance_metrics(include_initial_period=True)
+    assert cold_metrics is not None
+    assert validation_metrics is not None
+
+    extra_params: dict[str, Any] = {
+        "evaluation_mode": "walk_forward",
+        "folds": [1, 2, 3],
+    }
+    default_record = backtester.build_strategy_record()
+    validation_record = backtester.build_strategy_record(
+        include_initial_period=True,
+        extra_parameters=extra_params,
+    )
+
+    assert default_record.sharpe_ratio == pytest.approx(cold_metrics["Sharpe Ratio"])
+    assert validation_record.sharpe_ratio == pytest.approx(
+        validation_metrics["Sharpe Ratio"]
+    )
+    assert validation_record.sharpe_ratio != pytest.approx(default_record.sharpe_ratio)
+    assert "evaluation_mode" not in default_record.parameters
+    assert validation_record.parameters["evaluation_mode"] == "walk_forward"
+    assert validation_record.parameters["folds"] == [1, 2, 3]
+    assert strategy.get_parameters() == {}
+
+    # Mutating caller dict after record creation must not mutate the record.
+    extra_params["evaluation_mode"] = "mutated"
+    extra_params["folds"].append(4)
+    assert validation_record.parameters["evaluation_mode"] == "walk_forward"
+    assert validation_record.parameters["folds"] == [1, 2, 3]
+
+    # save_results forwards both keyword-only options cleanly.
+    memory_store = InMemoryStrategyStore()
+    for store in (sqlite_store, memory_store):
+        assert backtester.save_results(store=store) is True
+        assert (
+            backtester.save_results(
+                store=store,
+                include_initial_period=True,
+                extra_parameters={"evaluation_mode": "walk_forward"},
+            )
+            is True
+        )
+        assert (
+            backtester.save_results(
+                store=store,
+                include_initial_period=True,
+                extra_parameters={"evaluation_mode": "walk_forward"},
+            )
+            is False
+        )
+        records = store.list_recent()
+        assert len(records) == 2
+        wf_records = [
+            rec
+            for rec in records
+            if rec.parameters.get("evaluation_mode") == "walk_forward"
+        ]
+        assert len(wf_records) == 1
+        assert wf_records[0].sharpe_ratio == pytest.approx(
+            validation_metrics["Sharpe Ratio"]
+        )
+
+
+@pytest.mark.parametrize(
+    ("initial_capital", "transaction_cost_bps", "slippage_bps", "error_match"),
+    [
+        (0.0, 5.0, 3.0, "initial_capital"),
+        (-1000.0, 5.0, 3.0, "initial_capital"),
+        (float("nan"), 5.0, 3.0, "initial_capital"),
+        (float("inf"), 5.0, 3.0, "initial_capital"),
+        (100_000.0, -0.1, 3.0, "transaction_cost_bps"),
+        (100_000.0, float("nan"), 3.0, "transaction_cost_bps"),
+        (100_000.0, float("inf"), 3.0, "transaction_cost_bps"),
+        (100_000.0, 5.0, -1.0, "slippage_bps"),
+        (100_000.0, 5.0, float("nan"), "slippage_bps"),
+        (100_000.0, 5.0, float("-inf"), "slippage_bps"),
+    ],
+)
+def test_backtester_init_rejects_invalid_capital_and_cost_assumptions(
+    initial_capital: float,
+    transaction_cost_bps: float,
+    slippage_bps: float,
+    error_match: str,
+) -> None:
+    """Verify Backtester.__init__ rejects non-positive capital or bad costs."""
+    data = pl.DataFrame(
+        {
+            "Date": [datetime.date(2020, 1, 1), datetime.date(2020, 1, 2)],
+            "Close": [100.0, 101.0],
+        }
+    )
+    with pytest.raises(ValueError, match=error_match):
+        Backtester(
+            data,
+            BuyAndHoldStrategy({}),
+            initial_capital=initial_capital,
+            transaction_cost_bps=transaction_cost_bps,
+            slippage_bps=slippage_bps,
+        )
+
+
+def test_backtester_run_rejects_unsorted_and_reverse_chronological_dates() -> None:
+    """Verify Backtester.run() requires monotonically non-decreasing dates."""
+    reverse_data = pl.DataFrame(
+        {
+            "Date": [
+                datetime.date(2020, 1, 3),
+                datetime.date(2020, 1, 2),
+                datetime.date(2020, 1, 1),
+            ],
+            "Close": [103.0, 102.0, 101.0],
+        }
+    )
+    with pytest.raises(ValueError, match="ascending chronological order"):
+        Backtester(reverse_data, BuyAndHoldStrategy({})).run()
+
+    unsorted_data = pl.DataFrame(
+        {
+            "Date": [
+                datetime.date(2020, 1, 1),
+                datetime.date(2020, 1, 3),
+                datetime.date(2020, 1, 2),
+            ],
+            "Close": [100.0, 103.0, 102.0],
+        }
+    )
+    with pytest.raises(ValueError, match="ascending chronological order"):
+        Backtester(unsorted_data, BuyAndHoldStrategy({})).run()
+
+    # Monotonically non-decreasing dates (including equal timestamps) succeed.
+    non_decreasing_data = pl.DataFrame(
+        {
+            "Date": [
+                datetime.date(2020, 1, 1),
+                datetime.date(2020, 1, 1),
+                datetime.date(2020, 1, 2),
+            ],
+            "Close": [100.0, 100.0, 102.0],
+        }
+    )
+    results = Backtester(non_decreasing_data, BuyAndHoldStrategy({})).run()
+    assert results.height == 3
+
+
+def test_build_trade_ledger_records_bankruptcy_bar_trade_and_stops() -> None:
+    """Verify a trade on the exact wipeout bar is recorded and later bars stop."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(5)]
+    # Day 1 enters short; day 2 jumps +150% (wipeout) while exiting to flat;
+    # days 3-4 try to re-enter and exit.
+    data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": [100.0, 100.0, 250.0, 200.0, 180.0],
+        }
+    )
+    strategy = MockHoldingStrategy({"signals": [0.0, -1.0, 0.0, 1.0, 0.0]})
+    backtester = Backtester(
+        data,
+        strategy,
+        initial_capital=100_000.0,
+        transaction_cost_bps=10.0,
+        slippage_bps=5.0,
+    )
+    results = backtester.run()
+
+    ledger = build_trade_ledger(results)
+    assert ledger["Date"].to_list() == [
+        datetime.date(2020, 1, 2),
+        datetime.date(2020, 1, 3),
+    ]
+    assert ledger["Action"].to_list() == ["Enter Short", "Exit Short"]
+    assert ledger["Equity"].to_list()[1] == pytest.approx(0.0)
+
+    # Even with un-frozen post-bankruptcy rows after the wipeout-bar trade,
+    # build_trade_ledger must stop immediately after the bankruptcy bar.
+    unfrozen_results = backtester.run(freeze_post_bankruptcy=False)
+    assert unfrozen_results["trade_turnover"][3] == pytest.approx(1.0)
+    unfrozen_ledger = build_trade_ledger(unfrozen_results)
+    assert unfrozen_ledger["Date"].to_list() == [
+        datetime.date(2020, 1, 2),
+        datetime.date(2020, 1, 3),
+    ]
+    assert unfrozen_ledger["Action"].to_list() == ["Enter Short", "Exit Short"]
+    assert unfrozen_ledger["Equity"].to_list()[1] == pytest.approx(0.0)
+
+
+def test_unfrozen_post_bankruptcy_results_ignored_by_ledger_and_metrics() -> None:
+    """Verify ledger and metrics ignore un-frozen zombie rows after bankruptcy."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(5)]
+    cost_rate = 0.001
+    unfrozen_results = pl.DataFrame(
+        {
+            "Date": dates,
+            "signal": [-1.0, -1.0, 1.0, 0.0, 1.0],
+            "position_change": [-1.0, 0.0, 2.0, -1.0, 1.0],
+            "trade_turnover": [1.0, 0.0, 2.0, 1.0, 1.0],
+            "gross_strategy_returns": [0.0, -1.5, 0.25, 0.20, 0.30],
+            "transaction_costs": [
+                cost_rate,
+                0.0,
+                2.0 * cost_rate,
+                cost_rate,
+                cost_rate,
+            ],
+            "strategy_returns": [
+                -cost_rate,
+                -1.5,
+                0.25 - 2.0 * cost_rate,
+                0.20 - cost_rate,
+                0.30 - cost_rate,
+            ],
+            "gross_cumulative_returns": [1.0, 0.0, 0.0, 0.0, 0.0],
+            "cumulative_returns": [1.0 - cost_rate, 0.0, 0.0, 0.0, 0.0],
+            "cumulative_transaction_costs": [
+                cost_rate,
+                cost_rate,
+                3.0 * cost_rate,
+                4.0 * cost_rate,
+                5.0 * cost_rate,
+            ],
+            "equity_curve": [100_000.0 * (1.0 - cost_rate), 0.0, 0.0, 0.0, 0.0],
+        }
+    )
+
+    ledger = build_trade_ledger(unfrozen_results)
+    assert ledger.height == 1
+    assert ledger["Date"].to_list() == [datetime.date(2020, 1, 1)]
+    assert ledger["Action"].to_list() == ["Enter Short"]
+
+    backtester = Backtester(
+        pl.DataFrame({"Date": dates, "Close": [100.0] * 5}),
+        BuyAndHoldStrategy({}),
+        initial_capital=100_000.0,
+        transaction_cost_bps=10.0,
+        slippage_bps=0.0,
+    )
+    backtester.results = unfrozen_results
+    metrics = backtester.get_performance_metrics(include_initial_period=True)
+    assert metrics is not None
+
+    assert metrics["Total Return"] == pytest.approx(-1.0)
+    assert metrics["Total Costs"] == pytest.approx(cost_rate)
+    assert metrics["Total Turnover"] == pytest.approx(1.0)
+    assert metrics["Trade Events"] == 1.0
+    assert metrics["Sharpe Ratio"] < 0.0
+    assert metrics["Sortino Ratio"] < 0.0
+
+
+def test_null_row_zero_position_change_is_not_treated_as_bankruptcy() -> None:
+    """Verify unfilled signal.diff() null on row 0 does not freeze row 1."""
+
+    class UnfilledDiffStrategy(BaseStrategy):
+        """Custom strategy leaving row-0 position_change as null."""
+
+        def __init__(self, params: dict[str, Any]) -> None:
+            super().__init__(params)
+
+        def generate_signals(self, data: pl.DataFrame) -> pl.DataFrame:
+            signals = pl.Series("signal", self.params["signals"], dtype=pl.Float64)
+            return data.select([pl.col("Date"), pl.col("Close")]).with_columns(
+                [
+                    signals,
+                    signals.diff().alias("position_change"),
+                ]
+            )
+
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(6)]
+    # Row 0 leaves position_change=None -> cumulative_returns[0]=None.
+    # Row 1 enters long; row 2 gains +10%; row 3 flips short; row 4 jumps
+    # +150% (wipeout); row 5 attempts a zombie signal that must freeze.
+    data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": [100.0, 100.0, 110.0, 110.0, 275.0, 200.0],
+        }
+    )
+    strategy = UnfilledDiffStrategy({"signals": [0.0, 1.0, 1.0, -1.0, -1.0, 1.0]})
+    backtester = Backtester(
+        data,
+        strategy,
+        initial_capital=100_000.0,
+        transaction_cost_bps=10.0,
+        slippage_bps=0.0,
+    )
+
+    results = backtester.run()
+    metrics = backtester.get_performance_metrics()
+    assert metrics is not None
+
+    cost_rate = 10.0 / 10_000
+    assert results["position_change"][0] is None
+    assert results["cumulative_returns"][0] is None
+    # Row 1 must remain active (not frozen due to null prior cumulative return).
+    assert results["signal"].to_list() == [0.0, 1.0, 1.0, -1.0, -1.0, 0.0]
+    assert results["position_change"].to_list()[1:] == pytest.approx(
+        [1.0, 0.0, -2.0, 0.0, 0.0]
+    )
+    assert results["trade_turnover"].to_list()[1:] == pytest.approx(
+        [1.0, 0.0, 2.0, 0.0, 0.0]
+    )
+    assert results["transaction_costs"].to_list()[1:] == pytest.approx(
+        [cost_rate, 0.0, 2.0 * cost_rate, 0.0, 0.0]
+    )
+    assert results["gross_strategy_returns"].to_list() == pytest.approx(
+        [0.0, 0.0, 0.1, 0.0, -1.5, 0.0]
+    )
+    assert results["equity_curve"].to_list()[1] == pytest.approx(
+        100_000.0 * (1.0 - cost_rate)
+    )
+    assert results["equity_curve"].to_list()[4:] == pytest.approx([0.0, 0.0])
+    assert metrics["Trade Events"] == 2.0
+    assert metrics["Total Turnover"] == pytest.approx(3.0)
+    assert metrics["Total Costs"] == pytest.approx(3.0 * cost_rate)
+    assert metrics["Total Return"] == pytest.approx(-1.0)
+
+
+def test_pairs_post_bankruptcy_zeroes_weighted_asset_returns_keeps_leg_returns() -> (
+    None
+):
+    """Verify frozen pairs rows zero weighted asset_returns but keep raw leg returns."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(8)]
+    close_1 = [100.0, 101.0, 105.0, 500.0, 460.0, 480.0, 490.0, 485.0]
+    close_2 = [100.0, 101.0, 102.0, 103.0, 104.0, 105.0, 106.0, 107.0]
+    data = pl.DataFrame({"Date": dates, "Close_1": close_1, "Close_2": close_2})
+    strategy = PairsTradingStrategy(
+        {"window": 3, "entry_z_score": 0.3, "exit_z_score": 0.1}
+    )
+
+    backtester = Backtester(data, strategy, transaction_cost_bps=0.0, slippage_bps=0.0)
+    results = backtester.run()
+
+    bankruptcy_indices = [
+        idx for idx, eq in enumerate(results["equity_curve"].to_list()) if eq <= 0.0
+    ]
+    assert bankruptcy_indices, "Expected pairs strategy to reach bankruptcy"
+    wipeout_idx = bankruptcy_indices[0]
+    post_wipeout = results.slice(wipeout_idx + 1)
+    assert not post_wipeout.is_empty()
+
+    assert post_wipeout["leg_1_weight"].to_list() == pytest.approx(
+        [0.0] * post_wipeout.height
+    )
+    assert post_wipeout["leg_2_weight"].to_list() == pytest.approx(
+        [0.0] * post_wipeout.height
+    )
+    assert post_wipeout["asset_returns"].to_list() == pytest.approx(
+        [0.0] * post_wipeout.height
+    )
+
+    expected_a1 = [
+        (close_1[i] - close_1[i - 1]) / close_1[i - 1]
+        for i in range(wipeout_idx + 1, len(close_1))
+    ]
+    expected_a2 = [
+        (close_2[i] - close_2[i - 1]) / close_2[i - 1]
+        for i in range(wipeout_idx + 1, len(close_2))
+    ]
+    assert post_wipeout["asset_1_returns"].to_list() == pytest.approx(expected_a1)
+    assert post_wipeout["asset_2_returns"].to_list() == pytest.approx(expected_a2)
+    assert all(abs(ret) > 0.0 for ret in expected_a1)
+    assert all(abs(ret) > 0.0 for ret in expected_a2)

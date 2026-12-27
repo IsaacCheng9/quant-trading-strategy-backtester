@@ -103,7 +103,7 @@ def test_pairs_trading_strategy_with_invalid_data() -> None:
             "Close_3": [100, 101, 102],  # Invalid column name
         }
     )
-    params = {"window": 2, "entry_z_score": 2.0, "exit_z_score": 0.5}
+    params = {"window": 3, "entry_z_score": 2.0, "exit_z_score": 0.5}
     strategy = PairsTradingStrategy(params)
     with pytest.raises(
         ValueError, match="Data must contain 'Close_1' and 'Close_2' columns"

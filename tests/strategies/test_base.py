@@ -17,6 +17,10 @@ from quant_trading_strategy_backtester.strategies.moving_average_crossover impor
 from quant_trading_strategy_backtester.strategies.pairs_trading import (
     PairsTradingStrategy,
 )
+from quant_trading_strategy_backtester.strategy_params import (
+    is_valid_strategy_params,
+    validate_strategy_params,
+)
 
 
 @pytest.mark.parametrize(
@@ -46,4 +50,48 @@ def test_strategy_with_empty_data(
     assert "signal" in signals.columns
     assert "position_change" in signals.columns
     assert signals.is_empty()
-    assert signals.is_empty()
+
+
+@pytest.mark.parametrize(
+    ("strategy_type", "params", "error_match"),
+    [
+        ("Mean Reversion", {"window": 1, "std_dev": 2.0}, "at least 2"),
+        (
+            "Pairs Trading",
+            {"window": 1, "entry_z_score": 2.0, "exit_z_score": 0.5},
+            "at least 3",
+        ),
+        (
+            "Pairs Trading",
+            {"window": 2, "entry_z_score": 2.0, "exit_z_score": 0.5},
+            "at least 3",
+        ),
+        ("Mean Reversion", {"window": 5, "std_dev": float("nan")}, "finite"),
+        (
+            "Pairs Trading",
+            {"window": 5, "entry_z_score": float("inf"), "exit_z_score": 0.5},
+            "finite",
+        ),
+    ],
+)
+def test_validate_strategy_params_rejects_degenerate_windows_and_non_finite(
+    strategy_type: str, params: dict[str, Any], error_match: str
+) -> None:
+    """Verify minimum window bounds and finite numeric checks are enforced."""
+    with pytest.raises(ValueError, match=error_match):
+        validate_strategy_params(strategy_type, params)
+    assert is_valid_strategy_params(strategy_type, params) is False
+
+
+def test_validate_strategy_params_accepts_minimum_valid_windows() -> None:
+    """Verify window=2 for Mean Reversion and window=3 for Pairs Trading pass."""
+    validate_strategy_params("Mean Reversion", {"window": 2, "std_dev": 1.5})
+    validate_strategy_params(
+        "Pairs Trading",
+        {"window": 3, "entry_z_score": 2.0, "exit_z_score": 0.5},
+    )
+    assert is_valid_strategy_params("Mean Reversion", {"window": 2, "std_dev": 1.5})
+    assert is_valid_strategy_params(
+        "Pairs Trading",
+        {"window": 3, "entry_z_score": 2.0, "exit_z_score": 0.5},
+    )

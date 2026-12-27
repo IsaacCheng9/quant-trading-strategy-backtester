@@ -2,6 +2,7 @@
 Validate trading strategy parameter dictionaries.
 """
 
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -26,10 +27,14 @@ def validate_strategy_params(strategy_type: str, params: Mapping[str, Any]) -> N
             if short_window >= long_window:
                 raise ValueError("short_window must be less than long_window")
         case "Mean Reversion":
-            _require_positive_int(params, "window")
+            window = _require_positive_int(params, "window")
+            if window < 2:
+                raise ValueError("window must be at least 2")
             _require_positive_float(params, "std_dev")
         case "Pairs Trading":
-            _require_positive_int(params, "window")
+            window = _require_positive_int(params, "window")
+            if window < 3:
+                raise ValueError("window must be at least 3")
             entry_z_score = _require_positive_float(params, "entry_z_score")
             exit_z_score = _require_positive_float(params, "exit_z_score")
             if exit_z_score >= entry_z_score:
@@ -87,5 +92,7 @@ def _require_number(params: Mapping[str, Any], name: str) -> int | float:
     if isinstance(value, bool) or not isinstance(value, int | float):
         # Keep all strategy parameter validation under one public exception type.
         raise ValueError(f"{name} must be numeric")  # noqa: TRY004
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be finite")
 
     return value

@@ -30,7 +30,10 @@ def calculate_benchmark_relative_metrics(
             strategy_results (used to align validation-boundary returns).
 
     Returns:
-        Benchmark-relative metrics aligned on common trading dates.
+        Benchmark-relative metrics dictionary. Strategy Aligned Total Return,
+        Benchmark Total Return, and Excess Return compound over the shared
+        calendar span, whereas Beta, Alpha (annualised alpha), Information
+        Ratio, and Benchmark Observations use matched daily return intervals.
 
     Raises:
         ValueError: If required columns are missing.
@@ -41,72 +44,163 @@ def calculate_benchmark_relative_metrics(
     if strategy_results.is_empty() or benchmark_data.is_empty():
         return _undefined_metrics(0)
 
+    normalised_prior_date = (
+        _normalise_prior_date(prior_date) if prior_date is not None else None
+    )
+
     strategy_previous_date = pl.col("Date").shift(1)
-    if prior_date is not None:
-        prior_date_expr = _normalise_prior_date(
-            prior_date, strategy_results["Date"].dtype
-        )
+    if normalised_prior_date is not None:
         strategy_previous_date = (
             pl.when(pl.int_range(pl.len()) == 0)
-            .then(prior_date_expr)
+            .then(pl.lit(normalised_prior_date, dtype=pl.Date))
             .otherwise(strategy_previous_date)
         )
 
     strategy_returns_data = (
-        strategy_results.select(["Date", "strategy_returns"])
-        .sort("Date")
+        _prepare_sorted_frame(strategy_results, "strategy_returns")
+        .with_row_index("_row_id")
         .with_columns(strategy_previous_date.alias("strategy_previous_date"))
     )
-    benchmark_returns = (
-        benchmark_data.select(["Date", "Close"])
-        .sort("Date")
-        .with_columns(
-            [
-                pl.col("Date").shift(1).alias("benchmark_previous_date"),
-                ((pl.col("Close") / pl.col("Close").shift(1)) - 1)
-                .fill_null(0)
-                .alias("benchmark_returns"),
-            ]
-        )
-        .select(["Date", "benchmark_previous_date", "benchmark_returns"])
+    benchmark_prices = _prepare_sorted_frame(benchmark_data, "Close")
+    if strategy_returns_data.is_empty() or benchmark_prices.is_empty():
+        return _undefined_metrics(0)
+
+    prev_close = pl.col("Close").shift(1)
+    valid_benchmark_return = (
+        pl.col("Close").is_not_null()
+        & pl.col("Close").is_finite()
+        & (pl.col("Close") > 0.0)
+        & prev_close.is_not_null()
+        & prev_close.is_finite()
+        & (prev_close > 0.0)
+    )
+    benchmark_returns = benchmark_prices.with_columns(
+        [
+            pl.col("Date").shift(1).alias("benchmark_previous_date"),
+            pl.when(valid_benchmark_return)
+            .then((pl.col("Close") / prev_close) - 1)
+            .otherwise(None)
+            .alias("benchmark_returns"),
+        ]
+    ).select(["Date", "benchmark_previous_date", "benchmark_returns"])
+
+    # Keep only strictly increasing daily intervals before joining on Date so
+    # repeated dates on both sides stay 1-to-1 with zero Cartesian fan-out.
+    daily_strategy_returns = strategy_returns_data.filter(
+        pl.col("strategy_previous_date").is_not_null()
+        & (pl.col("strategy_previous_date") < pl.col("Date"))
+    )
+    daily_benchmark_returns = benchmark_returns.filter(
+        pl.col("benchmark_previous_date").is_not_null()
+        & (pl.col("benchmark_previous_date") < pl.col("Date"))
     )
     aligned_returns = (
-        strategy_returns_data.join(benchmark_returns, on="Date", how="inner")
-        .filter(
-            pl.col("strategy_previous_date").is_not_null()
-            & (pl.col("strategy_previous_date") == pl.col("benchmark_previous_date"))
-        )
+        daily_strategy_returns.join(daily_benchmark_returns, on="Date", how="inner")
+        .filter(pl.col("strategy_previous_date") == pl.col("benchmark_previous_date"))
         .drop_nulls(["strategy_returns", "benchmark_returns"])
+        .filter(
+            pl.col("strategy_returns").is_finite()
+            & pl.col("benchmark_returns").is_finite()
+        )
         .sort("Date")
     )
 
     if aligned_returns.height < 2:
         return _undefined_metrics(aligned_returns.height)
 
-    strategy_returns = aligned_returns["strategy_returns"].cast(pl.Float64).to_numpy()
-    benchmark_returns_array = (
-        aligned_returns["benchmark_returns"].cast(pl.Float64).to_numpy()
+    valid_benchmark = benchmark_prices.filter(
+        pl.col("Close").is_not_null()
+        & pl.col("Close").is_finite()
+        & (pl.col("Close") > 0.0)
     )
-    finite_mask = np.isfinite(strategy_returns) & np.isfinite(benchmark_returns_array)
-    strategy_returns = strategy_returns[finite_mask]
-    benchmark_returns_array = benchmark_returns_array[finite_mask]
-
-    if len(strategy_returns) < 2:
-        return _undefined_metrics(len(strategy_returns))
-
-    # Absorb bankruptcy at 0 equity so wipeout returns cannot flip sign or
-    # accrue phantom post-bankruptcy gains in aligned metrics.
-    strategy_growth = np.cumprod(np.maximum(1.0 + strategy_returns, 0.0))
-    prior_alive = np.concatenate(([True], strategy_growth[:-1] > 0.0))
-    effective_strategy_returns = np.where(
-        prior_alive, np.maximum(strategy_returns, -1.0), 0.0
+    valid_benchmark_dates = valid_benchmark.select("Date").unique()
+    shared_dates = (
+        strategy_returns_data.select("Date")
+        .unique()
+        .join(valid_benchmark_dates, on="Date", how="semi")
+        .sort("Date")
+    )
+    valid_shared_dates = (
+        strategy_returns_data.filter(
+            pl.col("strategy_returns").is_not_null()
+            & pl.col("strategy_returns").is_finite()
+        )
+        .select("Date")
+        .unique()
+        .join(valid_benchmark_dates, on="Date", how="semi")
+        .sort("Date")
     )
 
-    strategy_total_return = float(strategy_growth[-1] - 1.0)
-    benchmark_total_return = float(
-        np.prod(np.maximum(1.0 + benchmark_returns_array, 0.0)) - 1.0
+    first_shared_date: datetime.date = shared_dates["Date"][0]
+    last_shared_date: datetime.date = valid_shared_dates["Date"][-1]
+    first_strategy_date: datetime.date = strategy_returns_data["Date"][0]
+    first_strategy_return = strategy_returns_data["strategy_returns"][0]
+    has_valid_first_strategy_return = first_strategy_return is not None and (
+        math.isfinite(float(first_strategy_return))
     )
+    if (
+        normalised_prior_date is not None
+        and has_valid_first_strategy_return
+        and normalised_prior_date < first_strategy_date
+        and valid_benchmark.filter(pl.col("Date") == normalised_prior_date).height > 0
+    ):
+        span_start_date = normalised_prior_date
+    else:
+        span_start_date = first_shared_date
+
+    span_strategy_df = strategy_returns_data.filter(
+        (pl.col("Date") > span_start_date)
+        & (pl.col("Date") <= last_shared_date)
+        & pl.col("strategy_returns").is_not_null()
+        & pl.col("strategy_returns").is_finite()
+    )
+    # aligned_returns.height >= 2 guarantees at least two matched rows lie
+    # strictly after span_start_date, so span_strategy_df and any leading-gap
+    # candidate benchmark start dates are always non-empty.
+    first_valid_prev_date: datetime.date = span_strategy_df["strategy_previous_date"][0]
+    if span_start_date < first_valid_prev_date < last_shared_date:
+        span_start_date = valid_benchmark.filter(
+            (pl.col("Date") >= first_valid_prev_date)
+            & (pl.col("Date") < last_shared_date)
+        )["Date"][0]
+        span_strategy_df = span_strategy_df.filter(pl.col("Date") > span_start_date)
+
+    span_strategy_returns = span_strategy_df["strategy_returns"].to_numpy()
+    # Absorb bankruptcy at 0 equity across the full shared span so wipeout
+    # returns cannot flip sign or accrue phantom post-bankruptcy gains.
+    span_strategy_growth = np.cumprod(np.maximum(1.0 + span_strategy_returns, 0.0))
+    span_prior_alive = np.concatenate(([True], span_strategy_growth[:-1] > 0.0))
+    span_effective_df = pl.DataFrame(
+        {
+            "_row_id": span_strategy_df["_row_id"],
+            "effective_strategy_returns": np.where(
+                span_prior_alive, np.maximum(span_strategy_returns, -1.0), 0.0
+            ),
+        }
+    )
+
+    strategy_total_return = float(span_strategy_growth[-1] - 1.0)
+    start_benchmark_close = float(
+        valid_benchmark.filter(pl.col("Date") == span_start_date)["Close"][-1]
+    )
+    end_benchmark_close = _select_end_benchmark_close(
+        valid_benchmark.filter(pl.col("Date") == last_shared_date),
+        span_strategy_df["_raw_ts"][-1],
+        int(span_strategy_df["_date_seq"][-1]),
+    )
+    benchmark_total_return = end_benchmark_close / start_benchmark_close - 1.0
     excess_return = strategy_total_return - benchmark_total_return
+
+    aligned_effective = aligned_returns.join(
+        span_effective_df.select(["_row_id", "effective_strategy_returns"]),
+        on="_row_id",
+        how="inner",
+    ).sort(["Date", "_row_id"])
+
+    effective_strategy_returns = aligned_effective[
+        "effective_strategy_returns"
+    ].to_numpy()
+    benchmark_returns_array = aligned_effective["benchmark_returns"].to_numpy()
 
     periods = TRADING_DAYS_PER_YEAR
     rf_daily = (1 + risk_free_return_rate_annual) ** (1 / periods) - 1
@@ -136,41 +230,84 @@ def calculate_benchmark_relative_metrics(
         "Beta": beta,
         "Alpha": alpha,
         "Information Ratio": information_ratio,
-        "Benchmark Observations": float(len(strategy_returns)),
+        "Benchmark Observations": float(len(effective_strategy_returns)),
     }
+
+
+def _select_end_benchmark_close(
+    valid_end_rows: pl.DataFrame,
+    last_valid_strategy_ts: datetime.datetime | None,
+    last_valid_strategy_date_seq: int,
+) -> float:
+    """Select the benchmark close on last_shared_date matching strategy end."""
+    if valid_end_rows.height == 1:
+        return float(valid_end_rows["Close"][0])
+
+    if last_valid_strategy_ts is not None and valid_end_rows["_raw_ts"][0] is not None:
+        eligible_end_rows = valid_end_rows.filter(
+            pl.col("_raw_ts") <= last_valid_strategy_ts
+        )
+        selected_end_rows = (
+            eligible_end_rows if not eligible_end_rows.is_empty() else valid_end_rows
+        )
+        return float(selected_end_rows["Close"][-1])
+
+    end_index = min(last_valid_strategy_date_seq, valid_end_rows.height - 1)
+    return float(valid_end_rows["Close"][end_index])
+
+
+def _prepare_sorted_frame(data: pl.DataFrame, value_column: str) -> pl.DataFrame:
+    """Extract, chronologically sort, and normalise Date to pl.Date."""
+    date_dtype = data["Date"].dtype
+    if isinstance(date_dtype, pl.Datetime):
+        raw_ts = pl.col("Date")
+        if date_dtype.time_zone is not None:
+            raw_ts = raw_ts.dt.convert_time_zone("UTC").dt.replace_time_zone(None)
+        prepared = (
+            data.select(
+                [
+                    pl.col("Date"),
+                    raw_ts.dt.cast_time_unit("us").alias("_raw_ts"),
+                    pl.col(value_column).cast(pl.Float64),
+                ]
+            )
+            .drop_nulls(["Date"])
+            .sort("Date", maintain_order=True)
+            .with_columns(_normalise_date_column(date_dtype))
+        )
+    else:
+        prepared = (
+            data.select(
+                [
+                    _normalise_date_column(date_dtype),
+                    pl.lit(None, dtype=pl.Datetime("us")).alias("_raw_ts"),
+                    pl.col(value_column).cast(pl.Float64),
+                ]
+            )
+            .drop_nulls(["Date"])
+            .sort("Date", maintain_order=True)
+        )
+    return prepared.with_columns(pl.int_range(pl.len()).over("Date").alias("_date_seq"))
+
+
+def _normalise_date_column(date_dtype: pl.DataType) -> pl.Expr:
+    """Return an expression that normalises the Date column to pl.Date."""
+    if date_dtype == pl.Date:
+        return pl.col("Date")
+    if isinstance(date_dtype, pl.Datetime):
+        return pl.col("Date").dt.date().alias("Date")
+    if date_dtype == pl.String:
+        return pl.col("Date").str.to_date().alias("Date")
+    return pl.col("Date").cast(pl.Date).alias("Date")
 
 
 def _normalise_prior_date(
     prior_date: datetime.date | datetime.datetime,
-    date_dtype: pl.DataType,
-) -> pl.Expr:
-    """Convert a prior date scalar into an expression matching date_dtype."""
-    if date_dtype == pl.Date:
-        normalised_date = (
-            prior_date.date()
-            if isinstance(prior_date, datetime.datetime)
-            else prior_date
-        )
-        return pl.lit(normalised_date, dtype=pl.Date)
-
-    if isinstance(date_dtype, pl.Datetime):
-        time_unit = date_dtype.time_unit or "us"
-        if isinstance(prior_date, datetime.datetime):
-            expr = pl.lit(prior_date)
-            if prior_date.tzinfo is None and date_dtype.time_zone is not None:
-                return expr.cast(pl.Datetime(time_unit)).dt.replace_time_zone(
-                    date_dtype.time_zone
-                )
-            if prior_date.tzinfo is not None and date_dtype.time_zone is None:
-                return expr.dt.replace_time_zone(None).cast(date_dtype)
-            return expr.cast(date_dtype)
-
-        expr = pl.lit(prior_date, dtype=pl.Date).cast(pl.Datetime(time_unit))
-        if date_dtype.time_zone is not None:
-            return expr.dt.replace_time_zone(date_dtype.time_zone)
-        return expr
-
-    return pl.lit(prior_date).cast(date_dtype)
+) -> datetime.date:
+    """Convert a prior date or datetime scalar to a plain datetime.date."""
+    if isinstance(prior_date, datetime.datetime):
+        return prior_date.date()
+    return prior_date
 
 
 def _validate_columns(

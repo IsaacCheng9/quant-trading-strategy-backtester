@@ -337,3 +337,890 @@ def test_calculate_benchmark_relative_metrics_clamps_bankrupt_compounding() -> N
     assert metrics["Strategy Aligned Total Return"] == pytest.approx(-1.0)
     assert metrics["Benchmark Total Return"] == pytest.approx(expected_benchmark)
     assert metrics["Excess Return"] == pytest.approx(-1.0 - expected_benchmark)
+
+
+def test_calculate_benchmark_relative_metrics_normalises_mixed_date_dtypes() -> None:
+    """Verify mixed pl.Date, Datetime('ns'), and tz-aware Datetime join cleanly."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(4)]
+    ns_datetimes = pl.Series("Date", dates).cast(pl.Datetime("ns"))
+    utc_datetimes = pl.Series(
+        "Date",
+        [
+            datetime.datetime(d.year, d.month, d.day, 0, 0, tzinfo=datetime.UTC)
+            for d in dates
+        ],
+    )
+    strategy_returns = [0.0, 0.02, -0.01, 0.03]
+    benchmark_closes = [100.0, 101.0, 101.0, 103.02]
+
+    baseline = calculate_benchmark_relative_metrics(
+        pl.DataFrame({"Date": dates, "strategy_returns": strategy_returns}),
+        pl.DataFrame({"Date": dates, "Close": benchmark_closes}),
+    )
+    mixed_ns_vs_date = calculate_benchmark_relative_metrics(
+        pl.DataFrame({"Date": ns_datetimes, "strategy_returns": strategy_returns}),
+        pl.DataFrame({"Date": dates, "Close": benchmark_closes}),
+    )
+    mixed_date_vs_utc = calculate_benchmark_relative_metrics(
+        pl.DataFrame({"Date": dates, "strategy_returns": strategy_returns}),
+        pl.DataFrame({"Date": utc_datetimes, "Close": benchmark_closes}),
+    )
+    mixed_ns_vs_utc = calculate_benchmark_relative_metrics(
+        pl.DataFrame({"Date": ns_datetimes, "strategy_returns": strategy_returns}),
+        pl.DataFrame({"Date": utc_datetimes, "Close": benchmark_closes}),
+    )
+
+    for variant in (mixed_ns_vs_date, mixed_date_vs_utc, mixed_ns_vs_utc):
+        for key, expected in baseline.items():
+            assert variant[key] == pytest.approx(expected)
+
+
+def test_benchmark_metrics_exclude_interior_null_benchmark_close() -> None:
+    """Verify interior null benchmark Close values are excluded, not zero-filled."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(6)]
+    strategy_results = pl.DataFrame(
+        {
+            "Date": dates,
+            "strategy_returns": [0.0, 0.02, 0.05, 0.03, 0.01, -0.02],
+        }
+    )
+    # Day 2 Close is null, so day 2 (null / 102) and day 3 (105 / null) must
+    # both be excluded from daily observations instead of becoming synthetic 0%.
+    benchmark_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": pl.Series(
+                [100.0, 102.0, None, 105.0, 107.1, 106.029], dtype=pl.Float64
+            ),
+        }
+    )
+
+    metrics = calculate_benchmark_relative_metrics(strategy_results, benchmark_data)
+
+    # Valid matched daily intervals are days 1, 4, and 5 (3 observations).
+    matched_strategy = np.array([0.02, 0.01, -0.02])
+    matched_benchmark = np.array(
+        [
+            102.0 / 100.0 - 1.0,
+            107.1 / 105.0 - 1.0,
+            106.029 / 107.1 - 1.0,
+        ]
+    )
+    expected_beta = float(np.cov(matched_strategy, matched_benchmark)[0, 1]) / float(
+        np.var(matched_benchmark, ddof=1)
+    )
+    expected_strategy_total = float(
+        np.prod(1.0 + np.array([0.02, 0.05, 0.03, 0.01, -0.02])) - 1.0
+    )
+    expected_benchmark_total = 106.029 / 100.0 - 1.0
+
+    assert metrics["Benchmark Observations"] == 3
+    assert metrics["Beta"] == pytest.approx(expected_beta)
+    assert metrics["Strategy Aligned Total Return"] == pytest.approx(
+        expected_strategy_total
+    )
+    assert metrics["Benchmark Total Return"] == pytest.approx(expected_benchmark_total)
+    assert metrics["Excess Return"] == pytest.approx(
+        expected_strategy_total - expected_benchmark_total
+    )
+
+
+def test_calculate_benchmark_relative_metrics_cross_calendar_crypto_vs_spy() -> None:
+    """Verify 7-day crypto vs 5-day SPY preserves full shared span returns."""
+    # Mon 2020-01-06 through Tue 2020-01-14 (includes Sat 1/11 and Sun 1/12).
+    crypto_dates = [
+        datetime.date(2020, 1, 6) + datetime.timedelta(days=i) for i in range(9)
+    ]
+    crypto_returns = [0.0, 0.02, -0.01, 0.03, 0.01, 0.10, -0.05, 0.04, 0.02]
+    strategy_results = pl.DataFrame(
+        {"Date": crypto_dates, "strategy_returns": crypto_returns}
+    )
+
+    # SPY trades Mon-Fri only (no Sat 1/11 or Sun 1/12); Mon 1/13 jumps +5%.
+    spy_dates = [
+        datetime.date(2020, 1, 6),
+        datetime.date(2020, 1, 7),
+        datetime.date(2020, 1, 8),
+        datetime.date(2020, 1, 9),
+        datetime.date(2020, 1, 10),
+        datetime.date(2020, 1, 13),
+        datetime.date(2020, 1, 14),
+    ]
+    spy_closes = [100.0, 101.0, 100.0, 102.0, 103.0, 108.15, 109.2315]
+    benchmark_data = pl.DataFrame({"Date": spy_dates, "Close": spy_closes})
+
+    metrics = calculate_benchmark_relative_metrics(strategy_results, benchmark_data)
+
+    # Matched daily intervals exclude Mon 1/13 (prev Sun 1/12 != prev Fri 1/10):
+    # Tue 1/7, Wed 1/8, Thu 1/9, Fri 1/10, Tue 1/14 -> 5 observations.
+    matched_strategy = np.array([0.02, -0.01, 0.03, 0.01, 0.02])
+    matched_benchmark = np.array(
+        [
+            101.0 / 100.0 - 1.0,
+            100.0 / 101.0 - 1.0,
+            102.0 / 100.0 - 1.0,
+            103.0 / 102.0 - 1.0,
+            109.2315 / 108.15 - 1.0,
+        ]
+    )
+    expected_beta = float(np.cov(matched_strategy, matched_benchmark)[0, 1]) / float(
+        np.var(matched_benchmark, ddof=1)
+    )
+    expected_alpha = float(
+        (np.mean(matched_strategy) - expected_beta * np.mean(matched_benchmark))
+        * TRADING_DAYS_PER_YEAR
+    )
+    active = matched_strategy - matched_benchmark
+    expected_ir = float(
+        (TRADING_DAYS_PER_YEAR**0.5)
+        * float(np.mean(active))
+        / float(np.std(active, ddof=1))
+    )
+
+    # Cumulative returns span full [Mon 1/6, Tue 1/14], including weekend + Mon.
+    expected_strategy_total = float(np.prod(1.0 + np.array(crypto_returns[1:])) - 1.0)
+    expected_benchmark_total = 109.2315 / 100.0 - 1.0
+
+    assert metrics["Benchmark Observations"] == 5
+    assert metrics["Beta"] == pytest.approx(expected_beta)
+    assert metrics["Alpha"] == pytest.approx(expected_alpha)
+    assert metrics["Information Ratio"] == pytest.approx(expected_ir)
+    assert metrics["Strategy Aligned Total Return"] == pytest.approx(
+        expected_strategy_total
+    )
+    assert metrics["Benchmark Total Return"] == pytest.approx(expected_benchmark_total)
+    assert metrics["Excess Return"] == pytest.approx(
+        expected_strategy_total - expected_benchmark_total
+    )
+
+
+def test_benchmark_metrics_cross_calendar_with_prior_date_and_bankruptcy() -> None:
+    """Verify cross-calendar span respects prior_date and absorbs weekend wipeout."""
+    prior_date = datetime.date(2020, 1, 6)
+    crypto_dates = [
+        datetime.date(2020, 1, 7) + datetime.timedelta(days=i) for i in range(8)
+    ]
+    # Saturday (index 4, 2020-01-11) triggers bankruptcy (-1.5), followed by
+    # synthetic positive returns that must be absorbed at zero.
+    crypto_returns = [0.02, -0.01, 0.03, 0.01, -1.5, 0.5, 0.2, 0.1]
+    spy_dates = [
+        datetime.date(2020, 1, 6),
+        datetime.date(2020, 1, 7),
+        datetime.date(2020, 1, 8),
+        datetime.date(2020, 1, 9),
+        datetime.date(2020, 1, 10),
+        datetime.date(2020, 1, 13),
+        datetime.date(2020, 1, 14),
+    ]
+    spy_closes = [100.0, 101.0, 100.0, 102.0, 103.0, 105.0, 106.05]
+
+    metrics = calculate_benchmark_relative_metrics(
+        pl.DataFrame({"Date": crypto_dates, "strategy_returns": crypto_returns}),
+        pl.DataFrame({"Date": spy_dates, "Close": spy_closes}),
+        prior_date=prior_date,
+    )
+
+    expected_benchmark_total = 106.05 / 100.0 - 1.0
+    matched_strategy = np.array([0.02, -0.01, 0.03, 0.01, 0.0])
+    matched_benchmark = np.array(
+        [
+            101.0 / 100.0 - 1.0,
+            100.0 / 101.0 - 1.0,
+            102.0 / 100.0 - 1.0,
+            103.0 / 102.0 - 1.0,
+            106.05 / 105.0 - 1.0,
+        ]
+    )
+    expected_beta = float(np.cov(matched_strategy, matched_benchmark)[0, 1]) / float(
+        np.var(matched_benchmark, ddof=1)
+    )
+    expected_alpha = float(
+        (np.mean(matched_strategy) - expected_beta * np.mean(matched_benchmark))
+        * TRADING_DAYS_PER_YEAR
+    )
+    active = matched_strategy - matched_benchmark
+    expected_ir = float(
+        (TRADING_DAYS_PER_YEAR**0.5)
+        * float(np.mean(active))
+        / float(np.std(active, ddof=1))
+    )
+    unabsorbed_strategy = np.array([0.02, -0.01, 0.03, 0.01, 0.1])
+    unabsorbed_beta = float(
+        np.cov(unabsorbed_strategy, matched_benchmark)[0, 1]
+    ) / float(np.var(matched_benchmark, ddof=1))
+
+    assert metrics["Benchmark Observations"] == 5
+    assert metrics["Strategy Aligned Total Return"] == pytest.approx(-1.0)
+    assert metrics["Benchmark Total Return"] == pytest.approx(expected_benchmark_total)
+    assert metrics["Excess Return"] == pytest.approx(-1.0 - expected_benchmark_total)
+    assert metrics["Beta"] == pytest.approx(expected_beta)
+    assert metrics["Beta"] != pytest.approx(unabsorbed_beta)
+    assert metrics["Alpha"] == pytest.approx(expected_alpha)
+    assert metrics["Information Ratio"] == pytest.approx(expected_ir)
+
+
+def test_benchmark_metrics_cross_calendar_exchange_holidays() -> None:
+    """Verify LSE vs US holiday divergence preserves full shared span returns."""
+    # LSE trades on Fri 2020-07-03 while US markets are closed for
+    # Independence Day.
+    lse_dates = [
+        datetime.date(2020, 7, 1),  # Wed
+        datetime.date(2020, 7, 2),  # Thu
+        datetime.date(2020, 7, 3),  # Fri (US closed for Independence Day)
+        datetime.date(2020, 7, 6),  # Mon
+        datetime.date(2020, 7, 7),  # Tue
+    ]
+    lse_returns = [0.0, 0.01, 0.04, -0.02, 0.03]
+    spy_dates = [
+        datetime.date(2020, 7, 1),  # Wed
+        datetime.date(2020, 7, 2),  # Thu
+        datetime.date(2020, 7, 6),  # Mon (prev Thu != LSE prev Fri)
+        datetime.date(2020, 7, 7),  # Tue
+    ]
+    spy_closes = [100.0, 101.0, 104.03, 105.0703]
+
+    metrics = calculate_benchmark_relative_metrics(
+        pl.DataFrame({"Date": lse_dates, "strategy_returns": lse_returns}),
+        pl.DataFrame({"Date": spy_dates, "Close": spy_closes}),
+    )
+
+    # Matched daily intervals: Thu 7/2 and Tue 7/7 (2 observations).
+    expected_strategy_total = float(np.prod(1.0 + np.array(lse_returns[1:])) - 1.0)
+    expected_benchmark_total = 105.0703 / 100.0 - 1.0
+
+    assert metrics["Benchmark Observations"] == 2
+    assert metrics["Strategy Aligned Total Return"] == pytest.approx(
+        expected_strategy_total
+    )
+    assert metrics["Benchmark Total Return"] == pytest.approx(expected_benchmark_total)
+    assert metrics["Excess Return"] == pytest.approx(
+        expected_strategy_total - expected_benchmark_total
+    )
+
+
+@pytest.mark.parametrize("trailing_value", [None, float("nan"), float("inf")])
+def test_benchmark_metrics_trailing_invalid_strategy_returns_sync_horizon(
+    trailing_value: float | None,
+) -> None:
+    """Verify trailing null/NaN/inf strategy returns cap the benchmark horizon."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(5)]
+    strategy_results = pl.DataFrame(
+        {
+            "Date": dates,
+            "strategy_returns": pl.Series(
+                [0.0, 0.02, -0.01, 0.03, trailing_value], dtype=pl.Float64
+            ),
+        }
+    )
+    # Large benchmark jump on the invalid final day must not enter the span.
+    benchmark_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": [100.0, 101.0, 101.0, 103.02, 130.0],
+        }
+    )
+
+    metrics = calculate_benchmark_relative_metrics(strategy_results, benchmark_data)
+
+    expected_strategy_total = (1.02 * 0.99 * 1.03) - 1.0
+    expected_benchmark_total = 103.02 / 100.0 - 1.0
+    assert metrics["Benchmark Observations"] == 3
+    assert metrics["Strategy Aligned Total Return"] == pytest.approx(
+        expected_strategy_total
+    )
+    assert metrics["Benchmark Total Return"] == pytest.approx(expected_benchmark_total)
+    assert metrics["Excess Return"] == pytest.approx(
+        expected_strategy_total - expected_benchmark_total
+    )
+
+
+@pytest.mark.parametrize("leading_value", [None, float("nan"), float("inf")])
+def test_benchmark_metrics_leading_invalid_strategy_return_with_prior_date(
+    leading_value: float | None,
+) -> None:
+    """Verify invalid row-0 return with prior_date does not widen benchmark span."""
+    prior_date = datetime.date(2020, 1, 1)
+    validation_dates = [
+        datetime.date(2020, 1, 2),
+        datetime.date(2020, 1, 3),
+        datetime.date(2020, 1, 4),
+    ]
+    strategy_results = pl.DataFrame(
+        {
+            "Date": validation_dates,
+            "strategy_returns": pl.Series(
+                [leading_value, 0.02, -0.01], dtype=pl.Float64
+            ),
+        }
+    )
+    # Benchmark jumps +10% between prior_date and validation day 0, then
+    # matches strategy returns exactly on days 1 and 2.
+    benchmark_data = pl.DataFrame(
+        {
+            "Date": [prior_date, *validation_dates],
+            "Close": [100.0, 110.0, 112.2, 111.078],
+        }
+    )
+
+    metrics = calculate_benchmark_relative_metrics(
+        strategy_results,
+        benchmark_data,
+        prior_date=prior_date,
+    )
+
+    expected_total = (1.02 * 0.99) - 1.0
+    assert metrics["Benchmark Observations"] == 2
+    assert metrics["Strategy Aligned Total Return"] == pytest.approx(expected_total)
+    assert metrics["Benchmark Total Return"] == pytest.approx(expected_total)
+    assert metrics["Excess Return"] == pytest.approx(0.0)
+
+
+def test_benchmark_metrics_duplicate_dates_do_not_fan_out_observations() -> None:
+    """Verify joining effective span returns by _row_id prevents date fan-out."""
+    strategy_results = pl.DataFrame(
+        {
+            "Date": [
+                datetime.date(2020, 1, 1),
+                datetime.date(2020, 1, 2),
+                datetime.date(2020, 1, 2),
+                datetime.date(2020, 1, 3),
+            ],
+            "strategy_returns": [0.0, 0.02, 0.01, 0.03],
+        }
+    )
+    benchmark_data = pl.DataFrame(
+        {
+            "Date": [
+                datetime.date(2020, 1, 1),
+                datetime.date(2020, 1, 2),
+                datetime.date(2020, 1, 3),
+            ],
+            "Close": [100.0, 101.0, 103.02],
+        }
+    )
+
+    metrics = calculate_benchmark_relative_metrics(strategy_results, benchmark_data)
+
+    # Matched daily intervals are row 1 (1/2, prev 1/1) and row 3 (1/3, prev 1/2).
+    # Row 2 (1/2, prev 1/2) must not fan out row 1 during the effective join.
+    matched_strategy = np.array([0.02, 0.03])
+    matched_benchmark = np.array([0.01, 0.02])
+    expected_beta = float(np.cov(matched_strategy, matched_benchmark)[0, 1]) / float(
+        np.var(matched_benchmark, ddof=1)
+    )
+    expected_alpha = float(
+        (np.mean(matched_strategy) - expected_beta * np.mean(matched_benchmark))
+        * TRADING_DAYS_PER_YEAR
+    )
+    expected_strategy_total = (1.02 * 1.01 * 1.03) - 1.0
+    expected_benchmark_total = 103.02 / 100.0 - 1.0
+
+    assert metrics["Benchmark Observations"] == 2
+    assert metrics["Beta"] == pytest.approx(expected_beta)
+    assert metrics["Alpha"] == pytest.approx(expected_alpha)
+    assert metrics["Strategy Aligned Total Return"] == pytest.approx(
+        expected_strategy_total
+    )
+    assert metrics["Benchmark Total Return"] == pytest.approx(expected_benchmark_total)
+    assert metrics["Excess Return"] == pytest.approx(
+        expected_strategy_total - expected_benchmark_total
+    )
+
+    # Degenerate duplicate-date inputs still return undefined metrics cleanly.
+    single_date_metrics = calculate_benchmark_relative_metrics(
+        pl.DataFrame(
+            {
+                "Date": [datetime.date(2020, 1, 1)] * 3,
+                "strategy_returns": [0.0, 0.01, 0.02],
+            }
+        ),
+        pl.DataFrame(
+            {
+                "Date": [datetime.date(2020, 1, 1)] * 2,
+                "Close": [100.0, 101.0],
+            }
+        ),
+    )
+    assert math.isnan(single_date_metrics["Strategy Aligned Total Return"])
+    assert math.isnan(single_date_metrics["Beta"])
+    assert single_date_metrics["Benchmark Observations"] == 0
+
+    boundary_dup_metrics = calculate_benchmark_relative_metrics(
+        pl.DataFrame(
+            {
+                "Date": [
+                    datetime.date(2020, 1, 1),
+                    datetime.date(2020, 1, 1),
+                    datetime.date(2020, 1, 2),
+                ],
+                "strategy_returns": [0.0, 0.01, 0.02],
+            }
+        ),
+        pl.DataFrame(
+            {
+                "Date": [
+                    datetime.date(2020, 1, 1),
+                    datetime.date(2020, 1, 1),
+                    datetime.date(2020, 1, 2),
+                ],
+                "Close": [100.0, 101.0, 103.02],
+            }
+        ),
+    )
+    assert math.isnan(boundary_dup_metrics["Beta"])
+    assert boundary_dup_metrics["Benchmark Observations"] == 1
+
+
+@pytest.mark.parametrize(
+    "invalid_value", [None, float("nan"), float("inf"), float("-inf")]
+)
+def test_benchmark_metrics_cold_start_leading_invalid_return_syncs_span(
+    invalid_value: float | None,
+) -> None:
+    """Verify cold-start invalid row 1 advances benchmark span start."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(4)]
+    strategy_results = pl.DataFrame(
+        {
+            "Date": dates,
+            "strategy_returns": pl.Series(
+                [0.0, invalid_value, 0.02, -0.01], dtype=pl.Float64
+            ),
+        }
+    )
+    # Benchmark jumps +10% on invalid row 1, then matches strategy exactly.
+    benchmark_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": [100.0, 110.0, 112.2, 111.078],
+        }
+    )
+
+    metrics = calculate_benchmark_relative_metrics(strategy_results, benchmark_data)
+
+    expected_total = (1.02 * 0.99) - 1.0
+    assert metrics["Benchmark Observations"] == 2
+    assert metrics["Strategy Aligned Total Return"] == pytest.approx(expected_total)
+    assert metrics["Benchmark Total Return"] == pytest.approx(expected_total)
+    assert metrics["Excess Return"] == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize(
+    "second_invalid", [None, float("nan"), float("inf"), float("-inf")]
+)
+def test_benchmark_metrics_two_leading_invalid_returns_with_prior_date(
+    second_invalid: float | None,
+) -> None:
+    """Verify two consecutive leading invalid returns with prior_date sync span."""
+    prior_date = datetime.date(2020, 1, 1)
+    validation_dates = [
+        datetime.date(2020, 1, 2),
+        datetime.date(2020, 1, 3),
+        datetime.date(2020, 1, 4),
+        datetime.date(2020, 1, 5),
+    ]
+    strategy_results = pl.DataFrame(
+        {
+            "Date": validation_dates,
+            "strategy_returns": pl.Series(
+                [None, second_invalid, 0.02, -0.01], dtype=pl.Float64
+            ),
+        }
+    )
+    benchmark_data = pl.DataFrame(
+        {
+            "Date": [prior_date, *validation_dates],
+            "Close": [95.0, 100.0, 110.0, 112.2, 111.078],
+        }
+    )
+
+    metrics = calculate_benchmark_relative_metrics(
+        strategy_results,
+        benchmark_data,
+        prior_date=prior_date,
+    )
+
+    expected_total = (1.02 * 0.99) - 1.0
+    assert metrics["Benchmark Observations"] == 2
+    assert metrics["Strategy Aligned Total Return"] == pytest.approx(expected_total)
+    assert metrics["Benchmark Total Return"] == pytest.approx(expected_total)
+    assert metrics["Excess Return"] == pytest.approx(0.0)
+
+
+def test_benchmark_metrics_duplicate_dates_both_sides_match_unique_control() -> None:
+    """Verify repeated dates on both sides stay 1-to-1 with unique control."""
+    d1 = datetime.date(2020, 1, 1)
+    d2 = datetime.date(2020, 1, 2)
+    d3 = datetime.date(2020, 1, 3)
+
+    control = calculate_benchmark_relative_metrics(
+        pl.DataFrame({"Date": [d1, d2, d3], "strategy_returns": [0.0, 0.02, 0.04]}),
+        pl.DataFrame({"Date": [d1, d2, d3], "Close": [100.0, 101.0, 103.02]}),
+    )
+    duplicated = calculate_benchmark_relative_metrics(
+        pl.DataFrame(
+            {
+                "Date": [d1, d2, d2, d2, d3],
+                "strategy_returns": [0.0, 0.02, 0.005, -0.004, 0.04],
+            }
+        ),
+        pl.DataFrame(
+            {
+                "Date": [d1, d2, d2, d2, d3],
+                "Close": [100.0, 101.0, 101.5, 101.0, 103.02],
+            }
+        ),
+    )
+
+    assert duplicated["Benchmark Observations"] == 2.0
+    assert duplicated["Beta"] == pytest.approx(control["Beta"])
+    assert duplicated["Alpha"] == pytest.approx(control["Alpha"])
+    assert math.isfinite(duplicated["Information Ratio"])
+    assert duplicated["Information Ratio"] == pytest.approx(
+        control["Information Ratio"]
+    )
+
+
+def test_benchmark_metrics_four_identical_dates_both_sides_undefined_zero_obs() -> None:
+    """Verify four identical dates on both sides return undefined with 0 obs."""
+    same_dates = [datetime.date(2020, 1, 1)] * 4
+    metrics = calculate_benchmark_relative_metrics(
+        pl.DataFrame(
+            {
+                "Date": same_dates,
+                "strategy_returns": [0.0, 0.01, 0.02, 0.03],
+            }
+        ),
+        pl.DataFrame(
+            {
+                "Date": same_dates,
+                "Close": [100.0, 101.0, 102.0, 103.0],
+            }
+        ),
+    )
+
+    assert metrics["Benchmark Observations"] == 0.0
+    for key, value in metrics.items():
+        if key != "Benchmark Observations":
+            assert math.isnan(value)
+
+
+def test_benchmark_metrics_intraday_timestamps_same_day_do_not_multiply() -> None:
+    """Verify distinct intraday timestamps on the same day do not fan out."""
+    intraday_dts = [
+        datetime.datetime(2020, 1, 1, 9, 30, tzinfo=datetime.UTC),
+        datetime.datetime(2020, 1, 1, 16, 0, tzinfo=datetime.UTC),
+        datetime.datetime(2020, 1, 2, 9, 30, tzinfo=datetime.UTC),
+        datetime.datetime(2020, 1, 2, 16, 0, tzinfo=datetime.UTC),
+        datetime.datetime(2020, 1, 3, 9, 30, tzinfo=datetime.UTC),
+        datetime.datetime(2020, 1, 3, 16, 0, tzinfo=datetime.UTC),
+    ]
+    strategy_results = pl.DataFrame(
+        {
+            "Date": intraday_dts,
+            "strategy_returns": [0.0, 0.005, 0.02, -0.003, 0.03, 0.004],
+        }
+    )
+    benchmark_data = pl.DataFrame(
+        {
+            "Date": intraday_dts,
+            "Close": [99.0, 100.0, 101.0, 101.0, 103.02, 103.5],
+        }
+    )
+    control = calculate_benchmark_relative_metrics(
+        pl.DataFrame(
+            {
+                "Date": [
+                    datetime.date(2020, 1, 1),
+                    datetime.date(2020, 1, 2),
+                    datetime.date(2020, 1, 3),
+                ],
+                "strategy_returns": [0.0, 0.02, 0.03],
+            }
+        ),
+        pl.DataFrame(
+            {
+                "Date": [
+                    datetime.date(2020, 1, 1),
+                    datetime.date(2020, 1, 2),
+                    datetime.date(2020, 1, 3),
+                ],
+                "Close": [100.0, 101.0, 103.02],
+            }
+        ),
+    )
+
+    metrics = calculate_benchmark_relative_metrics(strategy_results, benchmark_data)
+
+    assert metrics["Benchmark Observations"] == 2.0
+    assert metrics["Beta"] == pytest.approx(control["Beta"])
+    assert metrics["Alpha"] == pytest.approx(control["Alpha"])
+
+
+def test_benchmark_metrics_duplicate_starting_dates_sync_cumulative_returns() -> None:
+    """Verify repeated starting dates use the final start close for benchmark."""
+    dates = [
+        datetime.date(2020, 1, 1),
+        datetime.date(2020, 1, 1),
+        datetime.date(2020, 1, 2),
+        datetime.date(2020, 1, 3),
+    ]
+    strategy_results = pl.DataFrame(
+        {
+            "Date": dates,
+            "strategy_returns": [0.0, 0.10, 0.02, -0.01],
+        }
+    )
+    benchmark_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": [100.0, 110.0, 112.2, 111.078],
+        }
+    )
+
+    metrics = calculate_benchmark_relative_metrics(strategy_results, benchmark_data)
+
+    expected_total = (1.02 * 0.99) - 1.0
+    assert metrics["Benchmark Observations"] == 2.0
+    assert metrics["Strategy Aligned Total Return"] == pytest.approx(expected_total)
+    assert metrics["Benchmark Total Return"] == pytest.approx(expected_total)
+    assert metrics["Excess Return"] == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize("null_date_dtype", [pl.Date, pl.Null])
+def test_benchmark_metrics_all_null_dates_return_undefined_zero_obs(
+    null_date_dtype: pl.DataType,
+) -> None:
+    """Verify entirely null Date columns return undefined metrics with 0 obs."""
+    valid_dates = [
+        datetime.date(2020, 1, 1),
+        datetime.date(2020, 1, 2),
+        datetime.date(2020, 1, 3),
+    ]
+    null_dates = pl.Series("Date", [None, None, None], dtype=null_date_dtype)
+
+    null_strategy_metrics = calculate_benchmark_relative_metrics(
+        pl.DataFrame({"Date": null_dates, "strategy_returns": [0.0, 0.01, 0.02]}),
+        pl.DataFrame({"Date": valid_dates, "Close": [100.0, 101.0, 103.02]}),
+    )
+    null_benchmark_metrics = calculate_benchmark_relative_metrics(
+        pl.DataFrame({"Date": valid_dates, "strategy_returns": [0.0, 0.01, 0.02]}),
+        pl.DataFrame({"Date": null_dates, "Close": [100.0, 101.0, 103.02]}),
+    )
+
+    for metrics in (null_strategy_metrics, null_benchmark_metrics):
+        assert metrics["Benchmark Observations"] == 0.0
+        for key, value in metrics.items():
+            if key != "Benchmark Observations":
+                assert math.isnan(value)
+
+
+def test_benchmark_metrics_iso_date_strings_join_against_pl_date() -> None:
+    """Verify ISO date string columns cast cleanly to pl.Date for joins."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(4)]
+    iso_dates = [d.isoformat() for d in dates]
+    strategy_returns = [0.0, 0.02, -0.01, 0.03]
+    benchmark_closes = [100.0, 101.0, 101.0, 103.02]
+
+    baseline = calculate_benchmark_relative_metrics(
+        pl.DataFrame({"Date": dates, "strategy_returns": strategy_returns}),
+        pl.DataFrame({"Date": dates, "Close": benchmark_closes}),
+    )
+    str_strategy_vs_date_benchmark = calculate_benchmark_relative_metrics(
+        pl.DataFrame({"Date": iso_dates, "strategy_returns": strategy_returns}),
+        pl.DataFrame({"Date": dates, "Close": benchmark_closes}),
+    )
+    date_strategy_vs_str_benchmark = calculate_benchmark_relative_metrics(
+        pl.DataFrame({"Date": dates, "strategy_returns": strategy_returns}),
+        pl.DataFrame({"Date": iso_dates, "Close": benchmark_closes}),
+    )
+
+    expected_strategy_total = (1.02 * 0.99 * 1.03) - 1.0
+    expected_benchmark_total = 103.02 / 100.0 - 1.0
+    for variant in (str_strategy_vs_date_benchmark, date_strategy_vs_str_benchmark):
+        assert variant["Benchmark Observations"] == 3.0
+        assert variant["Strategy Aligned Total Return"] == pytest.approx(
+            expected_strategy_total
+        )
+        assert variant["Benchmark Total Return"] == pytest.approx(
+            expected_benchmark_total
+        )
+        for key, expected in baseline.items():
+            assert variant[key] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("omit_benchmark_date", [False, True])
+def test_benchmark_metrics_leading_gap_with_missing_benchmark_close_syncs_span(
+    omit_benchmark_date: bool,
+) -> None:
+    """Verify missing benchmark close on leading gap date advances span start."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(5)]
+    strategy_results = pl.DataFrame(
+        {
+            "Date": dates,
+            "strategy_returns": pl.Series(
+                [0.0, None, 0.0, 0.02, -0.01], dtype=pl.Float64
+            ),
+        }
+    )
+    if omit_benchmark_date:
+        benchmark_data = pl.DataFrame(
+            {
+                "Date": [dates[0], dates[2], dates[3], dates[4]],
+                "Close": [100.0, 110.0, 112.2, 111.078],
+            }
+        )
+    else:
+        benchmark_data = pl.DataFrame(
+            {
+                "Date": dates,
+                "Close": pl.Series(
+                    [100.0, None, 110.0, 112.2, 111.078], dtype=pl.Float64
+                ),
+            }
+        )
+
+    metrics = calculate_benchmark_relative_metrics(strategy_results, benchmark_data)
+
+    expected_total = (1.02 * 0.99) - 1.0
+    assert metrics["Benchmark Observations"] == 2.0
+    assert metrics["Strategy Aligned Total Return"] == pytest.approx(expected_total)
+    assert metrics["Benchmark Total Return"] == pytest.approx(expected_total)
+    assert metrics["Excess Return"] == pytest.approx(0.0)
+
+
+def test_benchmark_metrics_trailing_invalid_duplicate_date_caps_end_close() -> None:
+    """Verify trailing invalid duplicate on pl.Date does not extend end close."""
+    d1 = datetime.date(2020, 1, 1)
+    d2 = datetime.date(2020, 1, 2)
+    d3 = datetime.date(2020, 1, 3)
+    dates = [d1, d2, d3, d3]
+    strategy_results = pl.DataFrame(
+        {
+            "Date": dates,
+            "strategy_returns": pl.Series([0.0, 0.02, -0.01, None], dtype=pl.Float64),
+        }
+    )
+    benchmark_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": [100.0, 102.0, 100.98, 130.0],
+        }
+    )
+
+    metrics = calculate_benchmark_relative_metrics(strategy_results, benchmark_data)
+
+    expected_total = (1.02 * 0.99) - 1.0
+    assert metrics["Benchmark Observations"] == 2.0
+    assert metrics["Strategy Aligned Total Return"] == pytest.approx(expected_total)
+    assert metrics["Benchmark Total Return"] == pytest.approx(expected_total)
+    assert metrics["Excess Return"] == pytest.approx(0.0)
+
+
+def test_benchmark_metrics_trailing_invalid_intraday_datetime_caps_end_close() -> None:
+    """Verify trailing invalid intraday timestamp does not extend end close."""
+    dts = [
+        datetime.datetime(2020, 1, 1, 16, 0, tzinfo=datetime.UTC),
+        datetime.datetime(2020, 1, 2, 16, 0, tzinfo=datetime.UTC),
+        datetime.datetime(2020, 1, 3, 14, 0, tzinfo=datetime.UTC),
+        datetime.datetime(2020, 1, 3, 16, 0, tzinfo=datetime.UTC),
+    ]
+    strategy_results = pl.DataFrame(
+        {
+            "Date": dts,
+            "strategy_returns": pl.Series([0.0, 0.02, -0.01, None], dtype=pl.Float64),
+        }
+    )
+    benchmark_data = pl.DataFrame(
+        {
+            "Date": dts,
+            "Close": [100.0, 102.0, 100.98, 130.0],
+        }
+    )
+
+    metrics = calculate_benchmark_relative_metrics(strategy_results, benchmark_data)
+
+    expected_total = (1.02 * 0.99) - 1.0
+    assert metrics["Benchmark Observations"] == 2.0
+    assert metrics["Strategy Aligned Total Return"] == pytest.approx(expected_total)
+    assert metrics["Benchmark Total Return"] == pytest.approx(expected_total)
+    assert metrics["Excess Return"] == pytest.approx(0.0)
+
+    # When all valid benchmark timestamps on last_shared_date are strictly
+    # later than the final valid strategy timestamp, fall back to the day's
+    # last benchmark close.
+    later_benchmark = pl.DataFrame(
+        {
+            "Date": [
+                datetime.datetime(2020, 1, 1, 16, 0, tzinfo=datetime.UTC),
+                datetime.datetime(2020, 1, 2, 16, 0, tzinfo=datetime.UTC),
+                datetime.datetime(2020, 1, 3, 15, 0, tzinfo=datetime.UTC),
+                datetime.datetime(2020, 1, 3, 16, 0, tzinfo=datetime.UTC),
+            ],
+            "Close": [100.0, 102.0, 100.98, 105.0],
+        }
+    )
+    fallback_metrics = calculate_benchmark_relative_metrics(
+        strategy_results, later_benchmark
+    )
+    assert fallback_metrics["Benchmark Total Return"] == pytest.approx(0.05)
+
+
+def test_benchmark_metrics_multi_session_intraday_minute_bars() -> None:
+    """Verify multi-session minute bars stay linear without Cartesian blow-up."""
+    sessions = 5
+    bars_per_session = 390
+    timestamps: list[datetime.datetime] = []
+    strategy_returns: list[float] = []
+    benchmark_closes: list[float] = []
+    price = 100.0
+    for day in range(sessions):
+        session_start = datetime.datetime(2020, 1, 6 + day, 9, 30, tzinfo=datetime.UTC)
+        for minute in range(bars_per_session):
+            timestamps.append(session_start + datetime.timedelta(minutes=minute))
+            if day == 0 and minute == 0:
+                ret = 0.0
+            else:
+                # Deterministic alternating small returns across sessions.
+                ret = 0.0001 if (day + minute) % 2 == 0 else -0.00005
+                price *= 1.0 + ret
+            strategy_returns.append(ret)
+            benchmark_closes.append(price)
+
+    strategy_results = pl.DataFrame(
+        {"Date": timestamps, "strategy_returns": strategy_returns}
+    )
+    benchmark_data = pl.DataFrame({"Date": timestamps, "Close": benchmark_closes})
+
+    metrics = calculate_benchmark_relative_metrics(strategy_results, benchmark_data)
+
+    # First session is span_start_date; compounding spans sessions 1..4.
+    session_1_start = bars_per_session
+    expected_total = benchmark_closes[-1] / benchmark_closes[session_1_start - 1] - 1.0
+    assert metrics["Benchmark Observations"] == float(sessions - 1)
+    assert metrics["Strategy Aligned Total Return"] == pytest.approx(expected_total)
+    assert metrics["Benchmark Total Return"] == pytest.approx(expected_total)
+    assert metrics["Excess Return"] == pytest.approx(0.0, abs=1e-12)
+
+
+def test_benchmark_metrics_empty_inputs_return_undefined_zero_obs() -> None:
+    """Verify empty strategy or benchmark frames return undefined metrics."""
+    empty_strategy = pl.DataFrame(
+        schema={"Date": pl.Date, "strategy_returns": pl.Float64}
+    )
+    empty_benchmark = pl.DataFrame(schema={"Date": pl.Date, "Close": pl.Float64})
+    valid_strategy = pl.DataFrame(
+        {"Date": [datetime.date(2020, 1, 1)], "strategy_returns": [0.0]}
+    )
+    valid_benchmark = pl.DataFrame(
+        {"Date": [datetime.date(2020, 1, 1)], "Close": [100.0]}
+    )
+
+    for strat_df, bench_df in (
+        (empty_strategy, valid_benchmark),
+        (valid_strategy, empty_benchmark),
+    ):
+        metrics = calculate_benchmark_relative_metrics(strat_df, bench_df)
+        assert metrics["Benchmark Observations"] == 0.0
+        for key, value in metrics.items():
+            if key != "Benchmark Observations":
+                assert math.isnan(value)

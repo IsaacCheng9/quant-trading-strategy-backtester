@@ -13,7 +13,10 @@ from typing import Any, cast
 
 import polars as pl
 
-from quant_trading_strategy_backtester.backtester import Backtester
+from quant_trading_strategy_backtester.backtester import (
+    Backtester,
+    freeze_post_bankruptcy_results,
+)
 from quant_trading_strategy_backtester.cointegration import (
     COINTEGRATION_P_VALUE_THRESHOLD,
     evaluate_cointegration,
@@ -233,11 +236,17 @@ def evaluate_validation_period(
         initial_capital=initial_capital,
         transaction_cost_bps=transaction_cost_bps,
         slippage_bps=slippage_bps,
+        freeze_post_bankruptcy=False,
     )
-    validation_dates = validation_data.select(pl.col("Date").unique())
-    validation_results = context_results.join(
-        validation_dates, on="Date", how="inner", maintain_order="left"
-    )
+    if context_results.height >= validation_data.height and context_results.tail(
+        validation_data.height
+    )["Date"].equals(validation_data["Date"]):
+        validation_results = context_results.tail(validation_data.height)
+    else:
+        validation_dates = validation_data.select(pl.col("Date").unique())
+        validation_results = context_results.join(
+            validation_dates, on="Date", how="inner", maintain_order="left"
+        )
     if validation_results.is_empty():
         raise ValueError("Validation dates produced no backtest results")
 
@@ -485,7 +494,16 @@ def _reconcile_fold_transition(
 def _has_prior_context(
     context_data: pl.DataFrame, validation_data: pl.DataFrame
 ) -> bool:
-    """Return whether context_data starts strictly before validation_data."""
+    """Return whether context_data contains rows before validation_data."""
+    if (
+        not validation_data.is_empty()
+        and context_data.height > validation_data.height
+        and context_data.tail(validation_data.height)["Date"].equals(
+            validation_data["Date"]
+        )
+    ):
+        return True
+
     validation_start = validation_data.select(pl.col("Date").min()).item()
     if validation_start is None:
         return False
@@ -501,17 +519,8 @@ def _has_prior_context(
 def _reset_cumulative_result_columns(
     results: pl.DataFrame, initial_capital: float
 ) -> pl.DataFrame:
-    """Reset cumulative returns and costs from the first validation row."""
-    gross_growth = (1 + pl.col("gross_strategy_returns")).clip(lower_bound=0.0)
-    net_growth = (1 + pl.col("strategy_returns")).clip(lower_bound=0.0)
-    return results.with_columns(
-        [
-            gross_growth.cum_prod().alias("gross_cumulative_returns"),
-            net_growth.cum_prod().alias("cumulative_returns"),
-            (initial_capital * net_growth.cum_prod()).alias("equity_curve"),
-            pl.col("transaction_costs").cum_sum().alias("cumulative_transaction_costs"),
-        ]
-    )
+    """Reset cumulative returns and costs and freeze post-bankruptcy activity."""
+    return freeze_post_bankruptcy_results(results, initial_capital)
 
 
 def _optimisation_score(
@@ -1539,6 +1548,8 @@ def run_backtest(
     initial_capital: float = DEFAULT_INITIAL_CAPITAL,
     transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+    *,
+    freeze_post_bankruptcy: bool = True,
 ) -> tuple[pl.DataFrame, dict]:
     """Execute a backtest using the selected strategy and trading assumptions.
 
@@ -1550,6 +1561,8 @@ def run_backtest(
         initial_capital: Starting capital for the backtest.
         transaction_cost_bps: Transaction cost per trade in basis points.
         slippage_bps: Slippage per trade in basis points.
+        freeze_post_bankruptcy: Whether to freeze activity strictly after
+            cumulative equity hits zero.
 
     Returns:
         A tuple containing the backtest results DataFrame and performance
@@ -1564,7 +1577,7 @@ def run_backtest(
         slippage_bps=slippage_bps,
         tickers=tickers,
     )
-    results = backtester.run()
+    results = backtester.run(freeze_post_bankruptcy=freeze_post_bankruptcy)
     metrics = backtester.get_performance_metrics()
     assert metrics is not None, (
         "No results available for the selected ticker and date range"

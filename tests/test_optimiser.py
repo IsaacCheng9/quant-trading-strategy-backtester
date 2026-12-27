@@ -25,6 +25,7 @@ from quant_trading_strategy_backtester.cointegration import CointegrationResult
 from quant_trading_strategy_backtester.optimiser import (
     PortfolioPosition,
     _extract_closing_position,
+    _has_prior_context,
     _split_data,
     count_candidate_pairs,
     count_valid_parameter_combinations,
@@ -1654,6 +1655,7 @@ def test_importing_optimiser_does_not_import_streamlit_or_warn() -> None:
         "logging.getLogger().addHandler(CaptureHandler())\n"
         "stub = types.ModuleType('quant_trading_strategy_backtester.backtester')\n"
         "stub.Backtester = object\n"
+        "stub.freeze_post_bankruptcy_results = object\n"
         "sys.modules['quant_trading_strategy_backtester.backtester'] = stub\n"
         "with warnings.catch_warnings(record=True) as caught:\n"
         "    warnings.simplefilter('always')\n"
@@ -3175,3 +3177,205 @@ def test_stitch_walk_forward_oos_results_clamps_bankruptcy_at_zero() -> None:
     assert stitched_metrics["Gross Total Return"] == pytest.approx(-1.0)
     assert stitched_metrics["Max Drawdown"] == pytest.approx(-1.0)
     assert math.isnan(stitched_metrics["Calmar Ratio"])
+
+
+def test_training_prefix_wipeout_preserves_oos_validation_and_walk_forward() -> None:
+    """Verify training-prefix bankruptcy does not zero out OOS validation."""
+    # Bars 0..5: Mean Reversion (window=3, std_dev=0.5) enters short on bar 2
+    # (110 > upper band) and gets wiped out on bar 3 (+172.7% jump).
+    # Bars 6..17: tradable oscillating prices across two OOS folds.
+    closes = [
+        100.0,
+        100.0,
+        110.0,
+        300.0,
+        260.0,
+        240.0,
+        200.0,
+        230.0,
+        210.0,
+        240.0,
+        215.0,
+        245.0,
+        210.0,
+        240.0,
+        205.0,
+        235.0,
+        200.0,
+        230.0,
+    ]
+    dates = [
+        datetime.date(2020, 1, 1) + datetime.timedelta(days=i)
+        for i in range(len(closes))
+    ]
+    data = pl.DataFrame({"Date": dates, "Close": closes})
+    params = {"window": 3, "std_dev": 0.5}
+
+    # Confirm the training prefix itself genuinely goes bankrupt.
+    train_results, train_metrics = run_backtest(
+        data[:6],
+        "Mean Reversion",
+        params,
+        "TEST",
+        transaction_cost_bps=10.0,
+        slippage_bps=5.0,
+    )
+    assert train_metrics["Total Return"] == pytest.approx(-1.0)
+    assert train_results["equity_curve"][-1] == pytest.approx(0.0)
+
+    # Held-out validation with training warmup must stay tradable and non-zero.
+    val_results, val_metrics = evaluate_validation_period(
+        data[:12],
+        data[6:12],
+        "Mean Reversion",
+        params,
+        "TEST",
+        transaction_cost_bps=10.0,
+        slippage_bps=5.0,
+    )
+    assert val_metrics["Trade Events"] > 0.0
+    assert val_metrics["Total Turnover"] > 0.0
+    assert val_metrics["Total Return"] != pytest.approx(0.0)
+    assert any(abs(ret) > 0.0 for ret in val_results["strategy_returns"].to_list())
+    assert val_results["equity_curve"][-1] > 0.0
+
+    # Walk-forward optimisation must also produce active OOS folds and metrics.
+    best_params, stitched_metrics, fold_results = walk_forward_optimise(
+        data,
+        "Mean Reversion",
+        {"window": [3], "std_dev": [0.5]},
+        "TEST",
+        n_folds=2,
+        transaction_cost_bps=10.0,
+        slippage_bps=5.0,
+    )
+    assert best_params == params
+    assert len(fold_results) == 2
+    for fold in fold_results:
+        assert fold["oos_metrics"]["Trade Events"] > 0.0
+        assert fold["oos_metrics"]["Total Return"] != pytest.approx(0.0)
+    assert stitched_metrics["Trade Events"] > 0.0
+    assert stitched_metrics["Total Return"] != pytest.approx(0.0)
+
+
+def test_stitch_walk_forward_oos_results_freezes_fold_2_after_fold_1_wipeout() -> None:
+    """Verify fold-1 wipeout freezes fold-2 trades, returns, and costs."""
+    cost_rate = 0.001
+    fold1_dates = [datetime.date(2020, 1, 1), datetime.date(2020, 1, 2)]
+    fold1 = pl.DataFrame(
+        {
+            "Date": fold1_dates,
+            "signal": [-1.0, -1.0],
+            "position_change": [-1.0, 0.0],
+            "gross_strategy_returns": [0.0, -1.5],
+            "trade_turnover": [1.0, 0.0],
+            "transaction_costs": [cost_rate, 0.0],
+            "strategy_returns": [-cost_rate, -1.5],
+            "gross_cumulative_returns": [1.0, 0.0],
+            "cumulative_returns": [1.0 - cost_rate, 0.0],
+            "cumulative_transaction_costs": [cost_rate, cost_rate],
+            "equity_curve": [100_000.0 * (1.0 - cost_rate), 0.0],
+        }
+    )
+    fold2_dates = [datetime.date(2020, 1, 3), datetime.date(2020, 1, 4)]
+    fold2 = pl.DataFrame(
+        {
+            "Date": fold2_dates,
+            "signal": [1.0, 0.0],
+            "position_change": [2.0, -1.0],
+            "gross_strategy_returns": [0.20, 0.15],
+            "trade_turnover": [2.0, 1.0],
+            "transaction_costs": [2.0 * cost_rate, cost_rate],
+            "strategy_returns": [0.20 - 2.0 * cost_rate, 0.15 - cost_rate],
+            "gross_cumulative_returns": [1.20, 1.38],
+            "cumulative_returns": [1.198, 1.3765],
+            "cumulative_transaction_costs": [2.0 * cost_rate, 3.0 * cost_rate],
+            "equity_curve": [119_800.0, 137_650.0],
+        }
+    )
+
+    stitched_results, stitched_metrics = stitch_walk_forward_oos_results(
+        [
+            {"fold": 1, "oos_results": fold1},
+            {"fold": 2, "oos_results": fold2},
+        ],
+        initial_capital=100_000.0,
+        transaction_cost_bps=10.0,
+        slippage_bps=0.0,
+    )
+
+    assert stitched_results["signal"].to_list() == [-1.0, -1.0, 0.0, 0.0]
+    assert stitched_results["position_change"].to_list() == [-1.0, 0.0, 0.0, 0.0]
+    assert stitched_results["trade_turnover"].to_list() == pytest.approx(
+        [1.0, 0.0, 0.0, 0.0]
+    )
+    assert stitched_results["transaction_costs"].to_list() == pytest.approx(
+        [cost_rate, 0.0, 0.0, 0.0]
+    )
+    assert stitched_results["cumulative_transaction_costs"].to_list() == pytest.approx(
+        [cost_rate, cost_rate, cost_rate, cost_rate]
+    )
+    assert stitched_results["gross_strategy_returns"].to_list() == pytest.approx(
+        [0.0, -1.5, 0.0, 0.0]
+    )
+    assert stitched_results["strategy_returns"].to_list() == pytest.approx(
+        [-cost_rate, -1.5, 0.0, 0.0]
+    )
+    assert stitched_results["equity_curve"].to_list() == pytest.approx(
+        [100_000.0 * (1.0 - cost_rate), 0.0, 0.0, 0.0]
+    )
+    assert stitched_metrics["Total Return"] == pytest.approx(-1.0)
+    assert stitched_metrics["Trade Events"] == 1.0
+    assert stitched_metrics["Total Turnover"] == pytest.approx(1.0)
+    assert stitched_metrics["Total Costs"] == pytest.approx(cost_rate)
+
+    ledger = build_trade_ledger(stitched_results)
+    assert ledger.height == 1
+    assert ledger["Date"].to_list() == [datetime.date(2020, 1, 1)]
+
+
+def test_evaluate_validation_period_duplicate_boundary_date_does_not_freeze() -> None:
+    """Verify duplicate train/validation boundary date preserves fresh OOS rows."""
+    # Indices 3 and 4 share 2020-01-04; index 3 is a training wipeout bar
+    # (short from 110 into 300), while indices 4..7 are the 4 validation bars.
+    dates = [
+        datetime.date(2020, 1, 1),
+        datetime.date(2020, 1, 2),
+        datetime.date(2020, 1, 3),
+        datetime.date(2020, 1, 4),
+        datetime.date(2020, 1, 4),
+        datetime.date(2020, 1, 5),
+        datetime.date(2020, 1, 6),
+        datetime.date(2020, 1, 7),
+    ]
+    closes = [100.0, 100.0, 110.0, 300.0, 260.0, 240.0, 200.0, 230.0]
+    data = pl.DataFrame({"Date": dates, "Close": closes})
+    validation_data = data[4:]
+    params = {"window": 3, "std_dev": 0.5}
+
+    val_results, val_metrics = evaluate_validation_period(
+        data,
+        validation_data,
+        "Mean Reversion",
+        params,
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+
+    expected_return = (1.0 + 40.0 / 300.0) * (1.0 + 20.0 / 260.0) * (
+        1.0 - 40.0 / 240.0
+    ) * (1.0 + 30.0 / 200.0) - 1.0
+    assert val_results.height == 4
+    assert val_results["Date"].equals(validation_data["Date"])
+    assert val_metrics["Total Return"] == pytest.approx(expected_return)
+    assert val_metrics["Trade Events"] > 0.0
+    assert val_results["equity_curve"][-1] > 0.0
+
+    # Even when all rows share the same calendar date, suffix context still
+    # reports prior context rows.
+    same_date_context = data.with_columns(
+        pl.lit(datetime.date(2020, 1, 1)).alias("Date")
+    )
+    assert _has_prior_context(same_date_context, same_date_context[4:]) is True
+    assert _has_prior_context(same_date_context[4:], same_date_context[4:]) is False

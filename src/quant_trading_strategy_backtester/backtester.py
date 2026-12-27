@@ -7,6 +7,7 @@ designed to work with the strategy templates defined in a different module in
 this repository.
 """
 
+import copy
 import math
 from datetime import date, datetime
 from typing import Any, cast
@@ -80,14 +81,22 @@ def build_trade_ledger(results: pl.DataFrame) -> pl.DataFrame:
     records: list[dict[str, Any]] = []
     position_start_date: date | None = None
     previous_signal = 0.0
+    bankrupt = False
 
     for row in results.iter_rows(named=True):
+        if bankrupt:
+            break
+
         signal = float(row["signal"] or 0.0)
         position_change = float(row["position_change"] or 0.0)
         turnover = float(row["trade_turnover"] or 0.0)
+        equity_value = row["equity_curve"]
+        row_is_bankrupt = equity_value is not None and float(equity_value) <= 0.0
 
         if turnover <= 0 and abs(position_change) <= 0:
             previous_signal = signal
+            if row_is_bankrupt:
+                bankrupt = True
             continue
 
         current_date = _normalise_trade_date(row["Date"])
@@ -125,6 +134,8 @@ def build_trade_ledger(results: pl.DataFrame) -> pl.DataFrame:
             position_start_date = current_date
 
         previous_signal = signal
+        if row_is_bankrupt:
+            bankrupt = True
 
     return pl.DataFrame(records, schema=TRADE_LEDGER_SCHEMA)
 
@@ -212,7 +223,7 @@ def _calculate_sharpe_ratio(excess_returns: list[float]) -> float:
         (return_value - returns_mean) ** 2 for return_value in excess_returns
     ) / (len(excess_returns) - 1)
     returns_std = math.sqrt(returns_variance)
-    if not returns_std or not math.isfinite(returns_std):
+    if not math.isfinite(returns_std) or math.isclose(returns_std, 0.0, abs_tol=1e-12):
         return float("nan")
 
     return float((TRADING_DAYS_PER_YEAR**0.5) * returns_mean / returns_std)
@@ -271,6 +282,90 @@ def _calculate_calmar_ratio(
     return float(annualised_return / abs(max_drawdown))
 
 
+def _with_cumulative_columns(
+    results: pl.DataFrame, initial_capital: float
+) -> pl.DataFrame:
+    """Compute cumulative return, equity curve, and cumulative cost columns."""
+    gross_growth = (1 + pl.col("gross_strategy_returns")).clip(lower_bound=0.0)
+    net_growth = (1 + pl.col("strategy_returns")).clip(lower_bound=0.0)
+    return results.with_columns(
+        [
+            gross_growth.cum_prod().alias("gross_cumulative_returns"),
+            net_growth.cum_prod().alias("cumulative_returns"),
+            (initial_capital * net_growth.cum_prod()).alias("equity_curve"),
+            pl.col("transaction_costs").cum_sum().alias("cumulative_transaction_costs"),
+        ]
+    )
+
+
+def _prior_alive_expr() -> pl.Expr:
+    """Return a boolean expression that is False strictly after bankruptcy."""
+    dead = (
+        (pl.col("cumulative_returns").cast(pl.Float64) <= 0.0)
+        .fill_null(False)
+        .cum_max()
+        .shift(1, fill_value=False)
+    )
+    return ~dead
+
+
+def freeze_post_bankruptcy_results(
+    results: pl.DataFrame, initial_capital: float
+) -> pl.DataFrame:
+    """Compute cumulative columns and freeze activity strictly after bankruptcy.
+
+    Args:
+        results: Backtest results containing gross_strategy_returns,
+            strategy_returns, and transaction_costs.
+        initial_capital: Starting capital for the equity curve.
+
+    Returns:
+        A DataFrame with cumulative returns, equity curve, cumulative costs,
+        and post-bankruptcy activity frozen at zero.
+    """
+    result = _with_cumulative_columns(results, initial_capital)
+    if result.is_empty():
+        return result
+
+    prior_alive = result.select(_prior_alive_expr().alias("_prior_alive"))[
+        "_prior_alive"
+    ]
+    if prior_alive.all():
+        return result
+
+    # Freeze post-bankruptcy bars so zero-equity portfolios do not accrue
+    # phantom returns, signals, turnover, or transaction costs.
+    columns_to_zero = [
+        col
+        for col in (
+            "gross_strategy_returns",
+            "strategy_returns",
+            "trade_turnover",
+            "pair_turnover",
+            "transaction_costs",
+            "signal",
+            "position_change",
+            "leg_1_weight",
+            "leg_2_weight",
+            "leg_1_weight_change",
+            "leg_2_weight_change",
+        )
+        if col in result.columns
+    ]
+    if "leg_1_weight" in result.columns and "asset_returns" in result.columns:
+        columns_to_zero.append("asset_returns")
+    result = result.with_columns(
+        [
+            pl.when(prior_alive)
+            .then(pl.col(col))
+            .otherwise(pl.lit(0).cast(result.schema[col]))
+            .alias(col)
+            for col in columns_to_zero
+        ]
+    )
+    return _with_cumulative_columns(result, initial_capital)
+
+
 class Backtester:
     """
     Backtests trading strategies.
@@ -297,6 +392,13 @@ class Backtester:
         slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
         tickers: str | list[str] | None = None,
     ) -> None:
+        if not math.isfinite(initial_capital) or initial_capital <= 0:
+            raise ValueError("initial_capital must be finite and greater than 0")
+        if not math.isfinite(transaction_cost_bps) or transaction_cost_bps < 0:
+            raise ValueError("transaction_cost_bps must be finite and non-negative")
+        if not math.isfinite(slippage_bps) or slippage_bps < 0:
+            raise ValueError("slippage_bps must be finite and non-negative")
+
         self.data = data
         self.strategy = strategy
         self.initial_capital = initial_capital
@@ -305,30 +407,48 @@ class Backtester:
         self.results: None | pl.DataFrame = None
         self.tickers = tickers
 
-    def run(self) -> pl.DataFrame:
+    def run(self, *, freeze_post_bankruptcy: bool = True) -> pl.DataFrame:
         """
-        Runs the backtest.
+        Run the backtest.
 
         Generates trading signals using the strategy, calculates returns,
         and stores the results. Call save_results() separately to persist
         to the database.
 
+        Args:
+            freeze_post_bankruptcy: Whether to freeze signals, returns,
+                turnover, and costs strictly after cumulative equity hits zero.
+
         Returns:
             A DataFrame containing the backtest results.
+
+        Raises:
+            ValueError: If the Date column is not sorted chronologically.
         """
+        if "Date" in self.data.columns and not self.data["Date"].is_sorted():
+            raise ValueError(
+                "'Date' column must be sorted in ascending chronological order"
+            )
+
         signals = self.strategy.generate_signals(self.data)
-        self.results = self._calculate_returns(signals)
+        self.results = self._calculate_returns(
+            signals, freeze_post_bankruptcy=freeze_post_bankruptcy
+        )
         return self.results
 
-    def _calculate_returns(self, signals: pl.DataFrame) -> pl.DataFrame:
+    def _calculate_returns(
+        self, signals: pl.DataFrame, *, freeze_post_bankruptcy: bool = True
+    ) -> pl.DataFrame:
         """
-        Calculates returns based on the generated signals.
+        Calculate returns based on the generated signals.
 
         Computes asset returns, strategy returns, cumulative returns, and the
         equity curve.
 
         Args:
             signals: The trading signals generated by the strategy.
+            freeze_post_bankruptcy: Whether to freeze activity strictly after
+                cumulative equity hits zero.
 
         Returns:
             A DataFrame containing calculated returns and related metrics.
@@ -338,19 +458,27 @@ class Backtester:
             raise ValueError("'Date' column is missing from the signals DataFrame")
 
         if "Close_1" in self.data.columns and "Close_2" in self.data.columns:
-            return self._calculate_pairs_returns(signals)
+            return self._calculate_pairs_returns(
+                signals, freeze_post_bankruptcy=freeze_post_bankruptcy
+            )
 
         if "Close" in self.data.columns:
-            return self._calculate_single_asset_returns(signals)
+            return self._calculate_single_asset_returns(
+                signals, freeze_post_bankruptcy=freeze_post_bankruptcy
+            )
 
         raise ValueError("Data does not contain required 'Close' columns")
 
-    def _calculate_single_asset_returns(self, signals: pl.DataFrame) -> pl.DataFrame:
+    def _calculate_single_asset_returns(
+        self, signals: pl.DataFrame, *, freeze_post_bankruptcy: bool = True
+    ) -> pl.DataFrame:
         """
-        Calculates returns for single-asset strategies.
+        Calculate returns for single-asset strategies.
 
         Args:
             signals: The trading signals generated by the strategy.
+            freeze_post_bankruptcy: Whether to freeze activity strictly after
+                cumulative equity hits zero.
 
         Returns:
             A DataFrame containing calculated returns and related metrics.
@@ -371,12 +499,12 @@ class Backtester:
                     ),
                 ]
             )
-            # Handle potential NaN or inf values.
+            # Handle potential NaN, null, or inf values.
             .with_columns(
                 [
-                    pl.col("gross_strategy_returns")
-                    .replace({float("inf"): None, float("-inf"): None})
-                    .fill_null(0)
+                    pl.when(pl.col("gross_strategy_returns").is_finite())
+                    .then(pl.col("gross_strategy_returns"))
+                    .otherwise(0.0)
                     .alias("gross_strategy_returns"),
                     pl.col("position_change").abs().alias("trade_turnover"),
                 ]
@@ -393,14 +521,20 @@ class Backtester:
             )
         )
 
-        return self._add_cumulative_returns(portfolio)
+        return self._add_cumulative_returns(
+            portfolio, freeze_post_bankruptcy=freeze_post_bankruptcy
+        )
 
-    def _calculate_pairs_returns(self, signals: pl.DataFrame) -> pl.DataFrame:
+    def _calculate_pairs_returns(
+        self, signals: pl.DataFrame, *, freeze_post_bankruptcy: bool = True
+    ) -> pl.DataFrame:
         """
-        Calculates returns for hedge-ratio-weighted pairs strategies.
+        Calculate returns for hedge-ratio-weighted pairs strategies.
 
         Args:
             signals: The trading signals generated by the strategy.
+            freeze_post_bankruptcy: Whether to freeze activity strictly after
+                cumulative equity hits zero.
 
         Returns:
             A DataFrame containing calculated returns and related metrics.
@@ -455,12 +589,12 @@ class Backtester:
                     ).alias("trade_turnover"),
                 ]
             )
-            # Handle potential NaN or inf values.
+            # Handle potential NaN, null, or inf values.
             .with_columns(
                 [
-                    pl.col("gross_strategy_returns")
-                    .replace({float("inf"): None, float("-inf"): None})
-                    .fill_null(0)
+                    pl.when(pl.col("gross_strategy_returns").is_finite())
+                    .then(pl.col("gross_strategy_returns"))
+                    .otherwise(0.0)
                     .alias("gross_strategy_returns"),
                     pl.col("trade_turnover").alias("pair_turnover"),
                 ]
@@ -477,28 +611,24 @@ class Backtester:
             )
         )
 
-        return self._add_cumulative_returns(portfolio)
+        return self._add_cumulative_returns(
+            portfolio, freeze_post_bankruptcy=freeze_post_bankruptcy
+        )
 
-    def _add_cumulative_returns(self, portfolio: pl.LazyFrame) -> pl.DataFrame:
-        """Add cumulative returns and equity curve columns."""
-        gross_growth = (1 + pl.col("gross_strategy_returns")).clip(lower_bound=0.0)
-        net_growth = (1 + pl.col("strategy_returns")).clip(lower_bound=0.0)
-        result = portfolio.with_columns(
-            [
-                gross_growth.cum_prod().alias("gross_cumulative_returns"),
-                net_growth.cum_prod().alias("cumulative_returns"),
-                (self.initial_capital * net_growth.cum_prod()).alias("equity_curve"),
-                pl.col("transaction_costs")
-                .cum_sum()
-                .alias("cumulative_transaction_costs"),
-            ]
-        ).collect()
+    def _add_cumulative_returns(
+        self, portfolio: pl.LazyFrame, *, freeze_post_bankruptcy: bool = True
+    ) -> pl.DataFrame:
+        """Add cumulative returns, equity curve, and optional bankruptcy freeze."""
+        result = portfolio.collect()
         if not isinstance(result, pl.DataFrame):
             raise TypeError(
                 "Expected cumulative return calculation to collect a DataFrame"
             )
 
-        return result
+        if freeze_post_bankruptcy:
+            return freeze_post_bankruptcy_results(result, self.initial_capital)
+
+        return _with_cumulative_columns(result, self.initial_capital)
 
     def get_performance_metrics(
         self,
@@ -534,18 +664,18 @@ class Backtester:
             )
             - 1
         )
-        total_costs = float(self.results["transaction_costs"].cast(pl.Float64).sum())
-        total_turnover = float(self.results["trade_turnover"].cast(pl.Float64).sum())
-        trade_events = float(self.results.filter(pl.col("trade_turnover") > 0).height)
+        prior_alive = self.results.select(_prior_alive_expr().alias("_prior_alive"))[
+            "_prior_alive"
+        ]
+        alive_results = self.results.filter(prior_alive)
+        total_costs = float(alive_results["transaction_costs"].cast(pl.Float64).sum())
+        total_turnover = float(alive_results["trade_turnover"].cast(pl.Float64).sum())
+        trade_events = float(alive_results.filter(pl.col("trade_turnover") > 0).height)
 
         # Measure the risk-adjusted return. Zero out post-bankruptcy bars and
         # floor the wipeout bar at -100% so wiped-out runs cannot score
         # positive Sharpe or Sortino ratios.
         rf_daily = (1 + risk_free_return_rate_annual) ** (1 / TRADING_DAYS_PER_YEAR) - 1
-        prior_alive = (
-            self.results["cumulative_returns"].cast(pl.Float64).shift(1, fill_value=1.0)
-            > 0.0
-        )
         effective_returns = self.results.select(
             pl.when(prior_alive)
             .then(pl.col("strategy_returns").cast(pl.Float64).clip(lower_bound=-1.0))
@@ -591,8 +721,20 @@ class Backtester:
             "Total Turnover": total_turnover,
         }
 
-    def build_strategy_record(self) -> StrategyRecord:
+    def build_strategy_record(
+        self,
+        *,
+        include_initial_period: bool = False,
+        extra_parameters: dict[str, Any] | None = None,
+    ) -> StrategyRecord:
         """Build a persistence record from the completed backtest results.
+
+        Args:
+            include_initial_period: Whether row 0 represents a full return
+                period (e.g. a validation slice with prior context) rather
+                than a cold-start row.
+            extra_parameters: Optional additional metadata merged into the
+                persisted strategy parameters dictionary.
 
         Returns:
             A StrategyRecord populated with strategy metadata and metrics.
@@ -607,11 +749,13 @@ class Backtester:
         if self.data.is_empty():
             raise ValueError("Backtest data is empty.")
 
-        metrics = self.get_performance_metrics()
+        metrics = self.get_performance_metrics(
+            include_initial_period=include_initial_period
+        )
         if metrics is None:
             raise ValueError("Backtest produced no performance metrics.")
 
-        strategy_params = dict(self.strategy.get_parameters())
+        strategy_params = copy.deepcopy(dict(self.strategy.get_parameters()))
         # Include non-default trading assumptions so persistence deduplication
         # distinguishes runs with different capital, fees, or slippage while
         # remaining backward-compatible with existing default records.
@@ -621,6 +765,8 @@ class Backtester:
             strategy_params["transaction_cost_bps"] = self.transaction_cost_bps
         if self.slippage_bps != DEFAULT_SLIPPAGE_BPS:
             strategy_params["slippage_bps"] = self.slippage_bps
+        if extra_parameters is not None:
+            strategy_params.update(copy.deepcopy(extra_parameters))
         strategy_name = self.strategy.__class__.__name__
 
         start_date_row = self.data.select(
@@ -650,16 +796,30 @@ class Backtester:
             end_date=end_date,
         )
 
-    def save_results(self, store: StrategyStore | None = None) -> bool:
+    def save_results(
+        self,
+        store: StrategyStore | None = None,
+        *,
+        include_initial_period: bool = False,
+        extra_parameters: dict[str, Any] | None = None,
+    ) -> bool:
         """Persist the strategy and its backtest results to a store.
 
         Args:
             store: Target strategy store. Defaults to a lazy
                 SQLiteStrategyStore.
+            include_initial_period: Whether row 0 represents a full return
+                period (e.g. a validation slice with prior context) rather
+                than a cold-start row.
+            extra_parameters: Optional additional metadata merged into the
+                persisted strategy parameters dictionary.
 
         Returns:
             True if the record was saved, False if skipped as a duplicate.
         """
-        record = self.build_strategy_record()
+        record = self.build_strategy_record(
+            include_initial_period=include_initial_period,
+            extra_parameters=extra_parameters,
+        )
         target_store = store if store is not None else SQLiteStrategyStore()
         return target_store.save(record)
