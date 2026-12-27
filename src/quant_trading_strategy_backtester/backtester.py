@@ -1325,9 +1325,11 @@ def calculate_round_trip_trade_analytics(
     Reconstruct closed round-trip trades from the directional ``signal``,
     ``equity_curve``, and ``cumulative_returns`` columns:
     - A round-trip opens when transitioning from flat (0) to non-zero, using
-      pre-entry equity (``equity_curve[open_idx - 1]`` for ``open_idx > 0`` or
-      pre-cost bar-0 capital for ``open_idx == 0``) so both entry and exit
-      transaction costs are included in trade returns.
+      pre-entry equity (``equity_curve[open_idx - 1]``, ``last_valid_equity``
+      across equity gaps, or pre-cost entry equity from ``initial_capital`` or
+      bar-level recovery when no prior valid equity exists, including
+      post-warmup entries) so both entry and exit transaction costs are
+      included in trade returns.
     - A round-trip closes when returning to flat (0), with holding period
       ``close_idx - open_idx`` bars.
     - On a direction flip (positive to negative or vice versa), the prior
@@ -1342,8 +1344,9 @@ def calculate_round_trip_trade_analytics(
     Args:
         results: Backtest results DataFrame containing ``signal``,
             ``equity_curve``, and ``cumulative_returns`` columns.
-        initial_capital: Optional starting capital used to recover bar-0
-            pre-entry equity when a trade opens on the first bar.
+        initial_capital: Optional starting capital used for pre-cost entry
+            equity recovery whenever no prior valid equity exists (including
+            bar-0 and post-warmup entries).
 
     Returns:
         Dictionary with ``Closed Trades``, ``Win Rate``, ``Profit Factor``,
