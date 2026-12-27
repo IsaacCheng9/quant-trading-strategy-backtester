@@ -39,6 +39,12 @@ def validate_strategy_params(strategy_type: str, params: Mapping[str, Any]) -> N
             exit_z_score = _require_positive_float(params, "exit_z_score")
             if exit_z_score >= entry_z_score:
                 raise ValueError("exit_z_score must be less than entry_z_score")
+            if "max_net_exposure" in params and params["max_net_exposure"] is not None:
+                max_net_exposure = float(_require_number(params, "max_net_exposure"))
+                if not 0.0 <= max_net_exposure <= 1.0:
+                    raise ValueError(
+                        "max_net_exposure must be between 0.0 and 1.0 inclusive"
+                    )
         case _:
             raise ValueError(f"Unexpected strategy type: {strategy_type}")
 

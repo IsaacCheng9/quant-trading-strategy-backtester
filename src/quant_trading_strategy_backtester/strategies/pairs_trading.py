@@ -16,14 +16,23 @@ _SPREAD_VARIANCE_REL_TOL = 1e-13
 
 
 class PairsTradingStrategy(BaseStrategy):
-    """Implement a market-neutral pairs trading strategy for two assets.
+    """Implement an OLS hedge-ratio-weighted pairs trading strategy.
 
     This strategy estimates a positive rolling OLS hedge ratio, calculates the
     hedge-ratio-adjusted spread, and uses spread z-scores to enter, exit, or
-    flip positions while locking leg weights at entry or flip.
+    flip positions while locking leg weights at entry or flip. Raw OLS
+    hedge-ratio weights are generally not dollar-neutral because leg notionals
+    depend on ``Close_1`` versus ``hedge_ratio * Close_2``; set
+    ``max_net_exposure`` in ``params`` (for example ``0.0`` for dollar-neutral
+    sizing) to cap entry net exposure while keeping gross exposure at 1.0.
 
     Attributes:
         params: A dictionary containing the strategy parameters.
+        window: Rolling lookback window for hedge ratio and spread statistics.
+        entry_z_score: Z-score threshold for entering or flipping a trade.
+        exit_z_score: Z-score threshold for exiting an open trade.
+        max_net_exposure: Optional cap in [0.0, 1.0] on absolute net exposure
+            at entry or flip, or None for uncapped OLS hedge-ratio weights.
     """
 
     def __init__(self, params: dict[str, Any]):
@@ -35,6 +44,11 @@ class PairsTradingStrategy(BaseStrategy):
         self.entry_z_score = float(params["entry_z_score"])
         # Z-score threshold for exiting an open trade.
         self.exit_z_score = float(params["exit_z_score"])
+        # Optional cap on |leg_1_weight + leg_2_weight| at entry or flip.
+        raw_max_net_exposure = params.get("max_net_exposure")
+        self.max_net_exposure: float | None = (
+            None if raw_max_net_exposure is None else float(raw_max_net_exposure)
+        )
 
     def generate_signals(
         self,
@@ -60,7 +74,10 @@ class PairsTradingStrategy(BaseStrategy):
             - Short flips to long (1) when z-score < -entry_z_score and exits
               to flat (0) when z-score <= exit_z_score.
             - Leg weights are normalised by gross notional on entry or flip
-              and held constant until the signal changes.
+              and held constant until the signal changes. When
+              ``max_net_exposure`` is set, entry leg weights are clamped so
+              ``|leg_1_weight + leg_2_weight| <= max_net_exposure`` while
+              preserving leg signs and gross exposure of 1.0.
 
         Args:
             data: A DataFrame containing the price data. Must have 'Close_1'
@@ -400,8 +417,9 @@ class PairsTradingStrategy(BaseStrategy):
                         leg_1_weight = 0.0
                         leg_2_weight = 0.0
                     elif new_signal != signal:
-                        leg_1_weight = new_signal * leg_1_notional / gross_notional
-                        leg_2_weight = -new_signal * leg_2_notional / gross_notional
+                        leg_1_weight, leg_2_weight = self._size_entry_weights(
+                            new_signal, leg_1_notional, leg_2_notional, gross_notional
+                        )
                     signal = new_signal
 
             signals.append(signal)
@@ -409,6 +427,49 @@ class PairsTradingStrategy(BaseStrategy):
             leg_2_weights.append(leg_2_weight)
 
         return signals, leg_1_weights, leg_2_weights
+
+    def _size_entry_weights(
+        self,
+        new_signal: float,
+        leg_1_notional: float,
+        leg_2_notional: float,
+        gross_notional: float,
+    ) -> tuple[float, float]:
+        """Compute normalised entry leg weights with optional net-exposure cap.
+
+        Start from OLS hedge-ratio weights summing to 1.0 in gross exposure.
+        When ``max_net_exposure`` is set and ``|w1 + w2|`` exceeds the cap,
+        solve for opposite-sign weights with ``|w1| + |w2| == 1.0`` and
+        ``w1 + w2 == copysign(max_net_exposure, raw_net)``.
+
+        Args:
+            new_signal: Entry direction (+1.0 for long spread, -1.0 for short).
+            leg_1_notional: Positive notional of leg 1.
+            leg_2_notional: Positive hedge-ratio-scaled notional of leg 2.
+            gross_notional: Sum of leg 1 and leg 2 notionals.
+
+        Returns:
+            A tuple ``(leg_1_weight, leg_2_weight)``.
+        """
+        leg_1_weight = new_signal * leg_1_notional / gross_notional
+        leg_2_weight = -new_signal * leg_2_notional / gross_notional
+
+        if self.max_net_exposure is None:
+            return leg_1_weight, leg_2_weight
+
+        raw_net = leg_1_weight + leg_2_weight
+        if abs(raw_net) <= self.max_net_exposure:
+            return leg_1_weight, leg_2_weight
+
+        clamped_net = (
+            0.0
+            if self.max_net_exposure == 0.0
+            else math.copysign(self.max_net_exposure, raw_net)
+        )
+        return (
+            0.5 * (new_signal + clamped_net),
+            0.5 * (-new_signal + clamped_net),
+        )
 
     def _next_signal(self, current_signal: float, z_score: float) -> float:
         """Return the next signal state from the current signal and z-score."""
