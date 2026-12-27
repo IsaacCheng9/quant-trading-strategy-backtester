@@ -7,6 +7,7 @@ designed to work with the strategy templates defined in a different module in
 this repository.
 """
 
+import copy
 import math
 from datetime import date, datetime
 from typing import Any, cast
@@ -652,8 +653,20 @@ class Backtester:
             "Total Turnover": total_turnover,
         }
 
-    def build_strategy_record(self) -> StrategyRecord:
+    def build_strategy_record(
+        self,
+        *,
+        include_initial_period: bool = False,
+        extra_parameters: dict[str, Any] | None = None,
+    ) -> StrategyRecord:
         """Build a persistence record from the completed backtest results.
+
+        Args:
+            include_initial_period: Whether row 0 represents a full return
+                period (e.g. a validation slice with prior context) rather
+                than a cold-start row.
+            extra_parameters: Optional additional metadata merged into the
+                persisted strategy parameters dictionary.
 
         Returns:
             A StrategyRecord populated with strategy metadata and metrics.
@@ -668,11 +681,13 @@ class Backtester:
         if self.data.is_empty():
             raise ValueError("Backtest data is empty.")
 
-        metrics = self.get_performance_metrics()
+        metrics = self.get_performance_metrics(
+            include_initial_period=include_initial_period
+        )
         if metrics is None:
             raise ValueError("Backtest produced no performance metrics.")
 
-        strategy_params = dict(self.strategy.get_parameters())
+        strategy_params = copy.deepcopy(dict(self.strategy.get_parameters()))
         # Include non-default trading assumptions so persistence deduplication
         # distinguishes runs with different capital, fees, or slippage while
         # remaining backward-compatible with existing default records.
@@ -682,6 +697,8 @@ class Backtester:
             strategy_params["transaction_cost_bps"] = self.transaction_cost_bps
         if self.slippage_bps != DEFAULT_SLIPPAGE_BPS:
             strategy_params["slippage_bps"] = self.slippage_bps
+        if extra_parameters is not None:
+            strategy_params.update(copy.deepcopy(extra_parameters))
         strategy_name = self.strategy.__class__.__name__
 
         start_date_row = self.data.select(
@@ -711,16 +728,30 @@ class Backtester:
             end_date=end_date,
         )
 
-    def save_results(self, store: StrategyStore | None = None) -> bool:
+    def save_results(
+        self,
+        store: StrategyStore | None = None,
+        *,
+        include_initial_period: bool = False,
+        extra_parameters: dict[str, Any] | None = None,
+    ) -> bool:
         """Persist the strategy and its backtest results to a store.
 
         Args:
             store: Target strategy store. Defaults to a lazy
                 SQLiteStrategyStore.
+            include_initial_period: Whether row 0 represents a full return
+                period (e.g. a validation slice with prior context) rather
+                than a cold-start row.
+            extra_parameters: Optional additional metadata merged into the
+                persisted strategy parameters dictionary.
 
         Returns:
             True if the record was saved, False if skipped as a duplicate.
         """
-        record = self.build_strategy_record()
+        record = self.build_strategy_record(
+            include_initial_period=include_initial_period,
+            extra_parameters=extra_parameters,
+        )
         target_store = store if store is not None else SQLiteStrategyStore()
         return target_store.save(record)

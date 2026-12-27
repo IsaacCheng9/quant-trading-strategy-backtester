@@ -1301,3 +1301,89 @@ def test_sharpe_ratio_returns_nan_for_constant_nonzero_daily_returns() -> None:
     metrics = backtester.get_performance_metrics()
     assert metrics is not None
     assert math.isnan(metrics["Sharpe Ratio"])
+
+
+def test_build_strategy_record_and_save_results_support_initial_period_and_extras(
+    sqlite_store,
+) -> None:
+    """Verify include_initial_period and extra_parameters on record persistence."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(5)]
+    data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": [100.0, 110.0, 99.0, 108.9, 103.455],
+        }
+    )
+    strategy = BuyAndHoldStrategy({})
+    backtester = Backtester(
+        data,
+        strategy,
+        initial_capital=100_000.0,
+        transaction_cost_bps=50.0,
+        slippage_bps=0.0,
+        tickers="AAPL",
+    )
+    backtester.run()
+
+    cold_metrics = backtester.get_performance_metrics(include_initial_period=False)
+    validation_metrics = backtester.get_performance_metrics(include_initial_period=True)
+    assert cold_metrics is not None
+    assert validation_metrics is not None
+
+    extra_params: dict[str, Any] = {
+        "evaluation_mode": "walk_forward",
+        "folds": [1, 2, 3],
+    }
+    default_record = backtester.build_strategy_record()
+    validation_record = backtester.build_strategy_record(
+        include_initial_period=True,
+        extra_parameters=extra_params,
+    )
+
+    assert default_record.sharpe_ratio == pytest.approx(cold_metrics["Sharpe Ratio"])
+    assert validation_record.sharpe_ratio == pytest.approx(
+        validation_metrics["Sharpe Ratio"]
+    )
+    assert validation_record.sharpe_ratio != pytest.approx(default_record.sharpe_ratio)
+    assert "evaluation_mode" not in default_record.parameters
+    assert validation_record.parameters["evaluation_mode"] == "walk_forward"
+    assert validation_record.parameters["folds"] == [1, 2, 3]
+    assert strategy.get_parameters() == {}
+
+    # Mutating caller dict after record creation must not mutate the record.
+    extra_params["evaluation_mode"] = "mutated"
+    extra_params["folds"].append(4)
+    assert validation_record.parameters["evaluation_mode"] == "walk_forward"
+    assert validation_record.parameters["folds"] == [1, 2, 3]
+
+    # save_results forwards both keyword-only options cleanly.
+    memory_store = InMemoryStrategyStore()
+    for store in (sqlite_store, memory_store):
+        assert backtester.save_results(store=store) is True
+        assert (
+            backtester.save_results(
+                store=store,
+                include_initial_period=True,
+                extra_parameters={"evaluation_mode": "walk_forward"},
+            )
+            is True
+        )
+        assert (
+            backtester.save_results(
+                store=store,
+                include_initial_period=True,
+                extra_parameters={"evaluation_mode": "walk_forward"},
+            )
+            is False
+        )
+        records = store.list_recent()
+        assert len(records) == 2
+        wf_records = [
+            rec
+            for rec in records
+            if rec.parameters.get("evaluation_mode") == "walk_forward"
+        ]
+        assert len(wf_records) == 1
+        assert wf_records[0].sharpe_ratio == pytest.approx(
+            validation_metrics["Sharpe Ratio"]
+        )
