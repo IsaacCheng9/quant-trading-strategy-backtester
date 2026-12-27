@@ -238,10 +238,15 @@ def evaluate_validation_period(
         slippage_bps=slippage_bps,
         freeze_post_bankruptcy=False,
     )
-    validation_dates = validation_data.select(pl.col("Date").unique())
-    validation_results = context_results.join(
-        validation_dates, on="Date", how="inner", maintain_order="left"
-    )
+    if context_results.height >= validation_data.height and context_results.tail(
+        validation_data.height
+    )["Date"].equals(validation_data["Date"]):
+        validation_results = context_results.tail(validation_data.height)
+    else:
+        validation_dates = validation_data.select(pl.col("Date").unique())
+        validation_results = context_results.join(
+            validation_dates, on="Date", how="inner", maintain_order="left"
+        )
     if validation_results.is_empty():
         raise ValueError("Validation dates produced no backtest results")
 
@@ -489,7 +494,16 @@ def _reconcile_fold_transition(
 def _has_prior_context(
     context_data: pl.DataFrame, validation_data: pl.DataFrame
 ) -> bool:
-    """Return whether context_data starts strictly before validation_data."""
+    """Return whether context_data contains rows before validation_data."""
+    if (
+        not validation_data.is_empty()
+        and context_data.height > validation_data.height
+        and context_data.tail(validation_data.height)["Date"].equals(
+            validation_data["Date"]
+        )
+    ):
+        return True
+
     validation_start = validation_data.select(pl.col("Date").min()).item()
     if validation_start is None:
         return False

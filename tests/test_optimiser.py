@@ -25,6 +25,7 @@ from quant_trading_strategy_backtester.cointegration import CointegrationResult
 from quant_trading_strategy_backtester.optimiser import (
     PortfolioPosition,
     _extract_closing_position,
+    _has_prior_context,
     _split_data,
     count_candidate_pairs,
     count_valid_parameter_combinations,
@@ -3331,3 +3332,50 @@ def test_stitch_walk_forward_oos_results_freezes_fold_2_after_fold_1_wipeout() -
     ledger = build_trade_ledger(stitched_results)
     assert ledger.height == 1
     assert ledger["Date"].to_list() == [datetime.date(2020, 1, 1)]
+
+
+def test_evaluate_validation_period_duplicate_boundary_date_does_not_freeze() -> None:
+    """Verify duplicate train/validation boundary date preserves fresh OOS rows."""
+    # Indices 3 and 4 share 2020-01-04; index 3 is a training wipeout bar
+    # (short from 110 into 300), while indices 4..7 are the 4 validation bars.
+    dates = [
+        datetime.date(2020, 1, 1),
+        datetime.date(2020, 1, 2),
+        datetime.date(2020, 1, 3),
+        datetime.date(2020, 1, 4),
+        datetime.date(2020, 1, 4),
+        datetime.date(2020, 1, 5),
+        datetime.date(2020, 1, 6),
+        datetime.date(2020, 1, 7),
+    ]
+    closes = [100.0, 100.0, 110.0, 300.0, 260.0, 240.0, 200.0, 230.0]
+    data = pl.DataFrame({"Date": dates, "Close": closes})
+    validation_data = data[4:]
+    params = {"window": 3, "std_dev": 0.5}
+
+    val_results, val_metrics = evaluate_validation_period(
+        data,
+        validation_data,
+        "Mean Reversion",
+        params,
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+
+    expected_return = (1.0 + 40.0 / 300.0) * (1.0 + 20.0 / 260.0) * (
+        1.0 - 40.0 / 240.0
+    ) * (1.0 + 30.0 / 200.0) - 1.0
+    assert val_results.height == 4
+    assert val_results["Date"].equals(validation_data["Date"])
+    assert val_metrics["Total Return"] == pytest.approx(expected_return)
+    assert val_metrics["Trade Events"] > 0.0
+    assert val_results["equity_curve"][-1] > 0.0
+
+    # Even when all rows share the same calendar date, suffix context still
+    # reports prior context rows.
+    same_date_context = data.with_columns(
+        pl.lit(datetime.date(2020, 1, 1)).alias("Date")
+    )
+    assert _has_prior_context(same_date_context, same_date_context[4:]) is True
+    assert _has_prior_context(same_date_context[4:], same_date_context[4:]) is False
