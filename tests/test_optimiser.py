@@ -28,7 +28,9 @@ from quant_trading_strategy_backtester.optimiser import (
     PortfolioPosition,
     _batch_pair_calendar_frame,
     _extract_closing_position,
-    _has_prior_context,
+    _gather_non_contiguous_validation_results,
+    _optimisation_rank_key,
+    _resolve_validation_row_indices,
     _split_data,
     count_candidate_pairs,
     count_valid_parameter_combinations,
@@ -1641,6 +1643,8 @@ def test_importing_optimiser_does_not_import_streamlit_or_warn() -> None:
         "stub = types.ModuleType('quant_trading_strategy_backtester.backtester')\n"
         "stub.Backtester = object\n"
         "stub.freeze_post_bankruptcy_results = object\n"
+        "stub.simulate_pairs_positions = object\n"
+        "stub.simulate_single_asset_positions = object\n"
         "sys.modules['quant_trading_strategy_backtester.backtester'] = stub\n"
         "with warnings.catch_warnings(record=True) as caught:\n"
         "    warnings.simplefilter('always')\n"
@@ -2487,7 +2491,7 @@ def test_evaluate_validation_period_reconciles_single_asset_fold_transition() ->
     # (0.0) instead of carrying Fold 2's phantom training-window SHORT (-1.0).
     expected_asset_ret = (117.0 - 115.0) / 115.0
     expected_gross_ret = 1.0 * expected_asset_ret
-    expected_cost = 1.0 * cost_rate
+    expected_cost = max(1.0 + expected_gross_ret, 0.0) * 1.0 * cost_rate
     expected_net_ret = expected_gross_ret - expected_cost
 
     assert fold_2_results["signal"][0] == pytest.approx(0.0)
@@ -2551,7 +2555,9 @@ def test_evaluate_validation_period_reconciles_single_asset_fold_transition() ->
     assert flip_results["position_change"][0] == pytest.approx(-2.0)
     assert flip_results["trade_turnover"][0] == pytest.approx(2.0)
     assert flip_results["gross_strategy_returns"][0] == pytest.approx(gap_asset_ret)
-    assert flip_results["transaction_costs"][0] == pytest.approx(2.0 * cost_rate)
+    assert flip_results["transaction_costs"][0] == pytest.approx(
+        max(1.0 + gap_asset_ret, 0.0) * 2.0 * cost_rate
+    )
 
 
 def test_evaluate_validation_period_reconciles_pairs_fold_transition() -> None:
@@ -2654,8 +2660,10 @@ def test_evaluate_validation_period_reconciles_pairs_fold_transition() -> None:
     flip_gross = 0.6 * a1_ret - 0.4 * a2_ret
     flip_l1_change = fresh_w1 - 0.6
     flip_l2_change = fresh_w2 - (-0.4)
-    flip_turnover = abs(flip_l1_change) + abs(flip_l2_change)
-    flip_cost = flip_turnover * cost_rate
+    drifted_w1 = 0.6 * (1.0 + a1_ret) / (1.0 + flip_gross)
+    drifted_w2 = -0.4 * (1.0 + a2_ret) / (1.0 + flip_gross)
+    flip_turnover = abs(fresh_w1 - drifted_w1) + abs(fresh_w2 - drifted_w2)
+    flip_cost = max(1.0 + flip_gross, 0.0) * flip_turnover * cost_rate
 
     assert flip_results["signal"][0] == pytest.approx(-1.0)
     assert flip_results["leg_1_weight"][0] == pytest.approx(fresh_w1)
@@ -2859,7 +2867,7 @@ def test_walk_forward_optimise_threads_prior_position_across_folds(
     assert received_prior_positions == [None, PortfolioPosition(signal=1.0)]
 
     expected_asset_ret = (117.0 - 115.0) / 115.0
-    expected_cost = 1.0 * cost_rate
+    expected_cost = max(1.0 + expected_asset_ret, 0.0) * 1.0 * cost_rate
     fold_2_oos = fold_results[1]["oos_results"]
     assert fold_2_oos["gross_strategy_returns"][0] == pytest.approx(expected_asset_ret)
     assert fold_2_oos["position_change"][0] == pytest.approx(-1.0)
@@ -2939,10 +2947,12 @@ def test_walk_forward_optimise_threads_pairs_leg_weights_across_folds(
         signal=float(fold_1_oos["signal"][-1]),
         leg_1_weight=float(fold_1_oos["leg_1_weight"][-1]),
         leg_2_weight=float(fold_1_oos["leg_2_weight"][-1]),
+        effective_leg_1_weight=float(fold_1_oos["effective_leg_1_weight"][-1]),
+        effective_leg_2_weight=float(fold_1_oos["effective_leg_2_weight"][-1]),
     )
     assert received_prior_positions == [None, expected_prior]
-    # Fold 2 stays LONG at bar 0 using Fold 1's locked leg weights (no
-    # spurious rebalance to hypothetical training-window weights).
+    # Fold 2 stays LONG at bar 0 using Fold 1's locked leg weights and drifted
+    # effective weights (no spurious rebalance at the fold boundary).
     assert fold_2_oos["signal"][0] == pytest.approx(1.0)
     assert fold_2_oos["leg_1_weight"][0] == pytest.approx(
         float(fold_1_oos["leg_1_weight"][-1])
@@ -2952,11 +2962,16 @@ def test_walk_forward_optimise_threads_pairs_leg_weights_across_folds(
     )
     assert fold_2_oos["trade_turnover"][0] == pytest.approx(0.0)
     assert fold_2_oos["pair_turnover"][0] == pytest.approx(0.0)
-    # When Fold 2 later exits LONG to FLAT on bar 2, turnover unwinds Fold 1's
-    # locked weights.
-    exit_turnover = abs(float(fold_1_oos["leg_1_weight"][-1])) + abs(
-        float(fold_1_oos["leg_2_weight"][-1])
-    )
+    # When Fold 2 later exits LONG to FLAT on bar 2, turnover unwinds the
+    # drifted pre-trade leg weights entering bar 2.
+    w1_bar1 = float(fold_2_oos["effective_leg_1_weight"][1])
+    w2_bar1 = float(fold_2_oos["effective_leg_2_weight"][1])
+    r1_bar2 = float(fold_2_oos["asset_1_returns"][2])
+    r2_bar2 = float(fold_2_oos["asset_2_returns"][2])
+    g_bar2 = w1_bar1 * r1_bar2 + w2_bar1 * r2_bar2
+    w1_pre2 = w1_bar1 * (1.0 + r1_bar2) / (1.0 + g_bar2)
+    w2_pre2 = w2_bar1 * (1.0 + r2_bar2) / (1.0 + g_bar2)
+    exit_turnover = abs(w1_pre2) + abs(w2_pre2)
     assert fold_2_oos["signal"][2] == pytest.approx(0.0)
     assert fold_2_oos["trade_turnover"][2] == pytest.approx(exit_turnover)
 
@@ -3367,7 +3382,10 @@ def test_evaluate_validation_period_duplicate_boundary_date_does_not_freeze() ->
         slippage_bps=0.0,
     )
 
-    expected_return = (1.0 + 40.0 / 300.0) * (1.0 + 20.0 / 260.0) * (
+    # Fixed-share short held from bar 3 (300) -> bar 4 (260) -> bar 5 (240)
+    # earns exact 1 + (300 - 240)/300 = 1.20 before flipping long on bar 5
+    # (240 -> 200 -> 230, multiplying by 230/240 for exact +15% total return).
+    expected_return = (1.0 + 40.0 / 300.0) * (1.0 + 20.0 / 340.0) * (
         1.0 - 40.0 / 240.0
     ) * (1.0 + 30.0 / 200.0) - 1.0
     assert val_results.height == 4
@@ -3375,14 +3393,6 @@ def test_evaluate_validation_period_duplicate_boundary_date_does_not_freeze() ->
     assert val_metrics["Total Return"] == pytest.approx(expected_return)
     assert val_metrics["Trade Events"] > 0.0
     assert val_results["equity_curve"][-1] > 0.0
-
-    # Even when all rows share the same calendar date, suffix context still
-    # reports prior context rows.
-    same_date_context = data.with_columns(
-        pl.lit(datetime.date(2020, 1, 1)).alias("Date")
-    )
-    assert _has_prior_context(same_date_context, same_date_context[4:]) is True
-    assert _has_prior_context(same_date_context[4:], same_date_context[4:]) is False
 
 
 def test_optimise_pairs_trading_tickers_skips_untradable_pair_when_optimising(
@@ -4558,3 +4568,1258 @@ def test_optimise_pairs_batch_matches_sequential_on_split_duplicate_dates() -> N
     assert batch_cutoffs == seq_cutoffs == [expected_cutoff]
     assert batch_params == seq_params == params
     assert batch_metrics == pytest.approx(seq_metrics)
+
+
+def test_portfolio_position_validates_effective_weights() -> None:
+    """Verify PortfolioPosition defaults and validates drifted effective weights."""
+    single_default = PortfolioPosition(signal=-1.0)
+    assert single_default.effective_weight == -1.0
+    assert single_default == PortfolioPosition(signal=-1.0, effective_weight=-1.0)
+
+    pairs_default = PortfolioPosition(signal=1.0, leg_1_weight=0.6, leg_2_weight=-0.4)
+    assert pairs_default.effective_leg_1_weight == 0.6
+    assert pairs_default.effective_leg_2_weight == -0.4
+    assert pairs_default == PortfolioPosition(
+        signal=1.0,
+        leg_1_weight=0.6,
+        leg_2_weight=-0.4,
+        effective_leg_1_weight=0.6,
+        effective_leg_2_weight=-0.4,
+    )
+
+    with pytest.raises(ValueError, match="effective_weight must be finite"):
+        PortfolioPosition(signal=-1.0, effective_weight=float("nan"))
+
+    with pytest.raises(ValueError, match="effective_leg_1_weight and"):
+        PortfolioPosition(
+            signal=1.0,
+            leg_1_weight=0.6,
+            leg_2_weight=-0.4,
+            effective_leg_1_weight=0.65,
+        )
+
+    with pytest.raises(ValueError, match="cannot set single-asset effective_weight"):
+        PortfolioPosition(
+            signal=1.0,
+            leg_1_weight=0.6,
+            leg_2_weight=-0.4,
+            effective_weight=1.0,
+        )
+
+    with pytest.raises(ValueError, match="cannot set effective_leg_1_weight"):
+        PortfolioPosition(
+            signal=1.0,
+            effective_leg_1_weight=0.6,
+            effective_leg_2_weight=-0.4,
+        )
+
+
+@pytest.mark.parametrize(
+    ("effective_leg_1_weight", "effective_leg_2_weight", "expected_match"),
+    [
+        (float("nan"), -0.35, "effective_leg_1_weight must be finite"),
+        (float("inf"), -0.35, "effective_leg_1_weight must be finite"),
+        (0.65, float("nan"), "effective_leg_2_weight must be finite"),
+        (0.65, float("inf"), "effective_leg_2_weight must be finite"),
+    ],
+)
+def test_portfolio_position_rejects_non_finite_effective_leg_weights(
+    effective_leg_1_weight: float,
+    effective_leg_2_weight: float,
+    expected_match: str,
+) -> None:
+    """Verify PortfolioPosition rejects non-finite effective leg weights."""
+    with pytest.raises(ValueError, match=expected_match):
+        PortfolioPosition(
+            signal=1.0,
+            leg_1_weight=0.6,
+            leg_2_weight=-0.4,
+            effective_leg_1_weight=effective_leg_1_weight,
+            effective_leg_2_weight=effective_leg_2_weight,
+        )
+
+
+def test_fold_transition_preserves_drifted_single_asset_short_across_folds() -> None:
+    """Verify a drifted short continues across fold boundaries without rebalance."""
+    # Bars 0..3 warmup at 100, bar 4 enters SHORT at 100 (using spike 90->100),
+    # bar 5 moves to 120 (w_eff=-1.5), bar 6 moves to 150 (w_eff=-3.0).
+    # Fold 2 starts at bar 7 (120, stays short -> w_eff=-1.5) and exits on bar 8
+    # (100, price <= mean -> flat, exact 0% round-trip return!).
+    closes = [100.0, 100.0, 90.0, 100.0, 120.0, 150.0, 120.0, 100.0]
+    dates = [
+        datetime.date(2020, 1, 1) + datetime.timedelta(days=i)
+        for i in range(len(closes))
+    ]
+    data = pl.DataFrame({"Date": dates, "Close": closes})
+
+    # Fold 1: bars 3..5, seeded flat entering bar 3 (enters short at Close=100,
+    # then drifts 100 -> 120 -> 150).
+    fold_1_results, _ = evaluate_validation_period(
+        data[:6],
+        data[3:6],
+        "Mean Reversion",
+        {"window": 3, "std_dev": 0.5},
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        prior_position=PortfolioPosition(signal=0.0),
+    )
+    assert fold_1_results["signal"].to_list() == [-1.0, -1.0, -1.0]
+    assert fold_1_results["effective_weight"].to_list() == pytest.approx(
+        [-1.0, -1.5, -3.0]
+    )
+
+    closing_pos = _extract_closing_position(fold_1_results)
+    assert closing_pos == PortfolioPosition(signal=-1.0, effective_weight=-3.0)
+
+    # Fold 2 uses a different window (window=5, std_dev=1.5) where bar 6
+    # (Close=120 > mean 116) stays short and bar 7 (lower_band < 100 <= mean
+    # 118) exits cleanly to flat.
+    fold_2_results, _ = evaluate_validation_period(
+        data,
+        data[6:],
+        "Mean Reversion",
+        {"window": 5, "std_dev": 1.5},
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        prior_position=closing_pos,
+    )
+    assert fold_2_results["signal"].to_list() == [-1.0, 0.0]
+    assert fold_2_results["trade_turnover"].to_list() == pytest.approx([0.0, 1.0])
+    assert fold_2_results["effective_weight"].to_list() == pytest.approx([-1.5, 0.0])
+
+    # Stitched round-trip (100 -> 120 -> 150 -> 120 -> 100) breaks even at 0%.
+    stitched, stitched_metrics = stitch_walk_forward_oos_results(
+        [
+            {"fold": 1, "oos_results": fold_1_results},
+            {"fold": 2, "oos_results": fold_2_results},
+        ],
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    assert stitched_metrics["Total Return"] == pytest.approx(0.0)
+    assert stitched["effective_weight"].to_list() == pytest.approx(
+        [-1.0, -1.5, -3.0, -1.5, 0.0]
+    )
+
+    # If Fold 2 exits immediately on bar 6 (150 -> 115), verify drifted exit
+    # turnover equals |w_pre| instead of constant-weight 1.0.
+    tx_bps = 20.0
+    cost_rate = tx_bps / 10_000
+    exit_data = data.with_columns(
+        pl.when(pl.int_range(pl.len()) == 6)
+        .then(115.0)
+        .otherwise(pl.col("Close"))
+        .alias("Close")
+    )
+    exit_fold_2, _ = evaluate_validation_period(
+        exit_data,
+        exit_data[6:],
+        "Mean Reversion",
+        {"window": 5, "std_dev": 1.5},
+        "TEST",
+        transaction_cost_bps=tx_bps,
+        slippage_bps=0.0,
+        prior_position=closing_pos,
+    )
+    ret_6 = (115.0 - 150.0) / 150.0
+    gross_6 = -3.0 * ret_6
+    expected_w_pre_6 = -3.0 * (1.0 + ret_6) / (1.0 + gross_6)
+    assert exit_fold_2["signal"][0] == pytest.approx(0.0)
+    assert exit_fold_2["gross_strategy_returns"][0] == pytest.approx(gross_6)
+    assert exit_fold_2["trade_turnover"][0] == pytest.approx(abs(expected_w_pre_6))
+    assert exit_fold_2["transaction_costs"][0] == pytest.approx(
+        max(1.0 + gross_6, 0.0) * abs(expected_w_pre_6) * cost_rate
+    )
+    assert exit_fold_2["strategy_returns"][0] == pytest.approx(
+        gross_6 - max(1.0 + gross_6, 0.0) * abs(expected_w_pre_6) * cost_rate
+    )
+
+
+def test_fold_transition_preserves_drifted_pairs_weights_across_folds() -> None:
+    """Verify carried pairs keep exact drifted weights and path-independent PnL."""
+    data = _make_pairs_transition_data(24)
+
+    # Fold 1 (window=5, bars 12..15) enters LONG on bar 14 and holds on bar 15
+    # so effective weights drift away from entry-locked weights before Fold 2.
+    fold_1_res, _ = evaluate_validation_period(
+        data[:16],
+        data[12:16],
+        "Pairs Trading",
+        {"window": 5, "entry_z_score": 1.0, "exit_z_score": 0.2},
+        ["A", "B"],
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    assert fold_1_res["signal"][2] == pytest.approx(1.0)
+    assert fold_1_res["signal"][3] == pytest.approx(1.0)
+    w1_entry = float(fold_1_res["leg_1_weight"][2])
+    w2_entry = float(fold_1_res["leg_2_weight"][2])
+    eff_w1_end = float(fold_1_res["effective_leg_1_weight"][-1])
+    eff_w2_end = float(fold_1_res["effective_leg_2_weight"][-1])
+    assert not math.isclose(eff_w1_end, w1_entry, rel_tol=1e-9, abs_tol=1e-9)
+
+    prior_pos = _extract_closing_position(fold_1_res)
+    assert prior_pos == PortfolioPosition(
+        signal=1.0,
+        leg_1_weight=w1_entry,
+        leg_2_weight=w2_entry,
+        effective_leg_1_weight=eff_w1_end,
+        effective_leg_2_weight=eff_w2_end,
+    )
+
+    # Fold 2 uses window=8 (bars 16..20), continues holding LONG across bar 16
+    # with zero boundary turnover, and exits to FLAT on bar 18.
+    fold_2_res, _ = evaluate_validation_period(
+        data[:21],
+        data[16:21],
+        "Pairs Trading",
+        {"window": 8, "entry_z_score": 1.0, "exit_z_score": 0.2},
+        ["A", "B"],
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        prior_position=prior_pos,
+    )
+    assert fold_2_res["signal"][0] == pytest.approx(1.0)
+    assert fold_2_res["trade_turnover"][0] == pytest.approx(0.0)
+    assert fold_2_res["signal"][2] == pytest.approx(0.0)
+
+    # Cumulative return from entry bar 14 to exit bar 18 equals exact
+    # path-independent fixed-share PnL across both folds.
+    stitched, _ = stitch_walk_forward_oos_results(
+        [
+            {"fold": 1, "oos_results": fold_1_res},
+            {"fold": 2, "oos_results": fold_2_res},
+        ],
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    # Index 2 in stitched is bar 14 (entry); index 6 in stitched is bar 18 (exit).
+    cum_entry = float(stitched["cumulative_returns"][2])
+    cum_exit = float(stitched["cumulative_returns"][6])
+    observed_trade_return = cum_exit / cum_entry - 1.0
+    expected_trade_return = w1_entry * (
+        float(data["Close_1"][18]) / float(data["Close_1"][14]) - 1.0
+    ) + w2_entry * (float(data["Close_2"][18]) / float(data["Close_2"][14]) - 1.0)
+    assert observed_trade_return == pytest.approx(expected_trade_return)
+
+
+def test_evaluate_validation_period_non_contiguous_preserves_trades() -> None:
+    """Verify non-contiguous validation replay preserves intervening flips."""
+    # Single-asset Mean Reversion: bar 2 enters short (-1), omitted bar 3 flips
+    # long (+1), bars 4 and 5 hold long (+1).
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(6)]
+    single_data = pl.DataFrame(
+        {"Date": dates, "Close": [90.0, 90.0, 100.0, 80.0, 70.0, 60.0]}
+    )
+    selected_indices = [2, 4, 5]
+    validation_subset = single_data.filter(
+        pl.int_range(pl.len()).is_in(selected_indices)
+    )
+    params = {"window": 3, "std_dev": 0.5}
+
+    contiguous_res, _ = evaluate_validation_period(
+        single_data,
+        single_data[2:],
+        "Mean Reversion",
+        params,
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        prior_position=PortfolioPosition(signal=0.0),
+    )
+    subset_res, _ = evaluate_validation_period(
+        single_data,
+        validation_subset,
+        "Mean Reversion",
+        params,
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        prior_position=PortfolioPosition(signal=0.0),
+    )
+
+    # Row 1 (Close=70) must hold the long opened on omitted bar 3 (Close=80),
+    # yielding effective_weight=+1.0 and gross return (70 - 80) / 80 = -12.5%.
+    assert subset_res["signal"].to_list() == pytest.approx([-1.0, 1.0, 1.0])
+    assert subset_res["effective_weight"].to_list() == pytest.approx([-1.0, 1.0, 1.0])
+    assert subset_res["gross_strategy_returns"][1] == pytest.approx(-0.125)
+    expected_from_contiguous = contiguous_res.filter(
+        pl.col("Date").is_in(validation_subset["Date"].to_list())
+    )
+    for col in (
+        "signal",
+        "effective_weight",
+        "gross_strategy_returns",
+        "strategy_returns",
+        "trade_turnover",
+        "transaction_costs",
+    ):
+        assert subset_res[col].to_list() == pytest.approx(
+            expected_from_contiguous[col].to_list()
+        )
+
+    # Pairs Trading non-contiguous validation: omit an intervening trade bar
+    # between seeded boundary and later validation rows.
+    pairs_data = _make_pairs_transition_data(24)
+    pairs_params = {"window": 5, "entry_z_score": 1.0, "exit_z_score": 0.2}
+    pairs_prior = PortfolioPosition(
+        signal=0.0,
+        leg_1_weight=0.0,
+        leg_2_weight=0.0,
+        effective_leg_1_weight=0.0,
+        effective_leg_2_weight=0.0,
+    )
+    full_pairs_res, _ = evaluate_validation_period(
+        pairs_data,
+        pairs_data[12:20],
+        "Pairs Trading",
+        pairs_params,
+        ["A", "B"],
+        transaction_cost_bps=10.0,
+        slippage_bps=5.0,
+        prior_position=pairs_prior,
+    )
+    # Identify a trade bar strictly inside bars 13..18 and omit it from the
+    # validation subset so replay must cross the omitted trade bar.
+    trade_offsets = [
+        idx
+        for idx, chg in enumerate(full_pairs_res["position_change"].to_list())
+        if idx > 0 and idx < full_pairs_res.height - 1 and chg != 0.0
+    ]
+    assert trade_offsets, "Expected at least one intervening pairs trade bar"
+    omitted_offset = trade_offsets[0]
+    kept_offsets = [
+        idx for idx in range(full_pairs_res.height) if idx != omitted_offset
+    ]
+    pairs_val_subset = pairs_data[12:20].filter(
+        pl.int_range(pl.len()).is_in(kept_offsets)
+    )
+    subset_pairs_res, _ = evaluate_validation_period(
+        pairs_data,
+        pairs_val_subset,
+        "Pairs Trading",
+        pairs_params,
+        ["A", "B"],
+        transaction_cost_bps=10.0,
+        slippage_bps=5.0,
+        prior_position=pairs_prior,
+    )
+    expected_pairs = full_pairs_res.filter(
+        pl.col("Date").is_in(pairs_val_subset["Date"].to_list())
+    )
+    for col in (
+        "signal",
+        "effective_leg_1_weight",
+        "effective_leg_2_weight",
+        "gross_strategy_returns",
+        "strategy_returns",
+        "trade_turnover",
+        "transaction_costs",
+    ):
+        assert subset_pairs_res[col].to_list() == pytest.approx(
+            expected_pairs[col].to_list()
+        )
+
+
+@pytest.mark.parametrize("cost_bps", [0.0, 10.0])
+def test_evaluate_validation_period_handles_calmar_overflow_on_drifted_short(
+    cost_bps: float,
+) -> None:
+    """Verify drifted short windfall returns NaN Calmar instead of crashing."""
+    closes = [90.0, 90.0, 100.0, 170.0, 199.99, 199.991, 190.0]
+    dates = [
+        datetime.date(2020, 1, 1) + datetime.timedelta(days=i)
+        for i in range(len(closes))
+    ]
+    data = pl.DataFrame({"Date": dates, "Close": closes})
+
+    val_results, val_metrics = evaluate_validation_period(
+        data,
+        data[-2:],
+        "Mean Reversion",
+        {"window": 3, "std_dev": 0.5},
+        "TEST",
+        transaction_cost_bps=cost_bps,
+        slippage_bps=0.0,
+    )
+
+    assert val_results.height == 2
+    assert math.isnan(val_metrics["Calmar Ratio"])
+    assert math.isfinite(val_metrics["Total Return"])
+    assert val_metrics["Total Return"] > 100.0
+    assert math.isfinite(val_metrics["Max Drawdown"])
+    assert val_metrics["Max Drawdown"] < 0.0
+    assert math.isfinite(val_metrics["Sharpe Ratio"])
+    assert math.isfinite(val_metrics["Sortino Ratio"])
+
+
+def test_optimise_strategy_params_prefers_solvent_over_bankrupt_windfall() -> None:
+    """Verify a bankrupt windfall candidate loses to a solvent candidate."""
+    closes = [90.0, 90.0, 90.0, 100.0, 199.0, 180.0, 200.0, 190.0, 180.0, 160.0]
+    dates = [
+        datetime.date(2020, 1, 1) + datetime.timedelta(days=i)
+        for i in range(len(closes))
+    ]
+    data = pl.DataFrame({"Date": dates, "Close": closes})
+
+    _, bankrupt_metrics = run_backtest(
+        data,
+        "Mean Reversion",
+        {"window": 4, "std_dev": 0.5},
+        "TEST",
+    )
+    assert bankrupt_metrics["Total Return"] == pytest.approx(-1.0)
+    assert math.isnan(bankrupt_metrics["Sharpe Ratio"])
+    assert math.isnan(bankrupt_metrics["Sortino Ratio"])
+
+    _, solvent_metrics = run_backtest(
+        data,
+        "Mean Reversion",
+        {"window": 6, "std_dev": 0.5},
+        "TEST",
+    )
+    assert solvent_metrics["Total Return"] > 0.0
+    assert solvent_metrics["Sharpe Ratio"] > 0.0
+
+    best_params, best_metrics = optimise_strategy_params(
+        data,
+        "Mean Reversion",
+        {"window": [4, 6], "std_dev": [0.5]},
+        "TEST",
+    )
+    assert best_params == {"window": 6, "std_dev": 0.5}
+    assert best_metrics["Total Return"] == pytest.approx(
+        solvent_metrics["Total Return"]
+    )
+    assert best_metrics["Sharpe Ratio"] == pytest.approx(
+        solvent_metrics["Sharpe Ratio"]
+    )
+
+
+def test_optimisation_solvency_ranking_negative_sharpe_and_all_bankrupt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify solvency ranking for negative-Sharpe and all-bankrupt grids."""
+    assert _optimisation_rank_key({"Total Return": -0.2, "Sharpe Ratio": -5.0}) == (
+        1,
+        -5.0,
+    )
+    assert _optimisation_rank_key({"Total Return": -1.0, "Sharpe Ratio": -0.5}) == (
+        0,
+        -0.5,
+    )
+    assert _optimisation_rank_key(
+        {"Total Return": -1.0, "Sharpe Ratio": float("nan")}
+    ) == (0, float("-inf"))
+    assert (
+        _optimisation_rank_key({"Total Return": 0.0, "Sharpe Ratio": float("nan")})
+        is None
+    )
+
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(12)]
+    data = pl.DataFrame({"Date": dates, "Close": [100.0 + i for i in range(12)]})
+
+    # Solvent negative-Sharpe candidate must beat a bankrupt candidate.
+    def mock_solvent_vs_bankrupt(_frame, _strategy, params, _tickers, **_kwargs):
+        if params["window"] == 3:
+            return None, {"Total Return": -1.0, "Sharpe Ratio": -0.2}
+        return None, {"Total Return": -0.1, "Sharpe Ratio": -4.0}
+
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.run_backtest",
+        mock_solvent_vs_bankrupt,
+    )
+    best_params, _ = optimise_strategy_params(
+        data,
+        "Mean Reversion",
+        {"window": [3, 5], "std_dev": [1.0]},
+        "TEST",
+    )
+    assert best_params == {"window": 5, "std_dev": 1.0}
+
+    # When every candidate is bankrupt with finite Sharpe, pick the highest.
+    def mock_all_bankrupt_finite(_frame, _strategy, params, _tickers, **_kwargs):
+        sharpe = -3.0 if params["window"] == 3 else -0.8
+        return None, {"Total Return": -1.0, "Sharpe Ratio": sharpe}
+
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.run_backtest",
+        mock_all_bankrupt_finite,
+    )
+    best_params, _ = optimise_strategy_params(
+        data,
+        "Mean Reversion",
+        {"window": [3, 5], "std_dev": [1.0]},
+        "TEST",
+    )
+    assert best_params == {"window": 5, "std_dev": 1.0}
+
+    # When every candidate is bankrupt with NaN Sharpe, select the first and
+    # keep walk-forward in_sample_sharpe as float NaN (never a tuple key).
+    def mock_all_bankrupt_nan(_frame, _strategy, _params, _tickers, **_kwargs):
+        return None, {"Total Return": -1.0, "Sharpe Ratio": float("nan")}
+
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.run_backtest",
+        mock_all_bankrupt_nan,
+    )
+    best_params, best_metrics = optimise_strategy_params(
+        data,
+        "Mean Reversion",
+        {"window": [3, 5], "std_dev": [1.0]},
+        "TEST",
+    )
+    assert best_params == {"window": 3, "std_dev": 1.0}
+    assert math.isnan(best_metrics["Sharpe Ratio"])
+
+    def mock_eval_val(
+        _context, validation_data, _strategy, _params, _tickers, **_kwargs
+    ):
+        n = validation_data.height
+        oos = pl.DataFrame(
+            {
+                "Date": validation_data["Date"],
+                "signal": [0.0] * n,
+                "position_change": [0.0] * n,
+                "gross_strategy_returns": [0.0] * n,
+                "trade_turnover": [0.0] * n,
+                "transaction_costs": [0.0] * n,
+                "strategy_returns": [0.0] * n,
+                "effective_weight": [0.0] * n,
+                "net_exposure": [0.0] * n,
+                "gross_exposure": [0.0] * n,
+            }
+        )
+        return oos, {"Total Return": 0.0, "Sharpe Ratio": float("nan")}
+
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.evaluate_validation_period",
+        mock_eval_val,
+    )
+    wf_params, _, fold_results = walk_forward_optimise(
+        data,
+        "Mean Reversion",
+        {"window": [3, 5], "std_dev": [1.0]},
+        "TEST",
+        n_folds=2,
+    )
+    assert wf_params == {"window": 3, "std_dev": 1.0}
+    for fold in fold_results:
+        assert isinstance(fold["in_sample_sharpe"], float)
+        assert math.isnan(fold["in_sample_sharpe"])
+
+    # Single-ticker and pairs selectors also rank solvent negative-Sharpe
+    # candidates strictly above bankrupt candidates.
+    def mock_ticker_backtest(_frame, _strategy, _params, tickers, **_kwargs):
+        if tickers == "BANKRUPT" or tickers == ["A", "B"]:
+            return None, {"Total Return": -1.0, "Sharpe Ratio": -0.2}
+        return None, {"Total Return": -0.1, "Sharpe Ratio": -4.0}
+
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.run_backtest",
+        mock_ticker_backtest,
+    )
+    best_single = optimise_single_ticker_strategy_ticker(
+        [("BANKRUPT", 2.0), ("SOLVENT", 1.0)],
+        dates[0],
+        dates[-1],
+        "Mean Reversion",
+        {"window": 3, "std_dev": 1.0},
+        load_one_ticker=lambda *_a: data,
+        optimise=False,
+    )
+    assert best_single == "SOLVENT"
+
+    pairs_frame = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close_1": [100.0 + i for i in range(len(dates))],
+            "Close_2": [50.0 + i for i in range(len(dates))],
+        }
+    )
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.evaluate_cointegration",
+        lambda *_a, **_k: _cointegration_result(True),
+    )
+    best_pair, _, _ = optimise_pairs_trading_tickers(
+        [("A", 3.0), ("B", 2.0), ("C", 1.0)],
+        dates[0],
+        dates[-1],
+        {"window": 3, "entry_z_score": 1.5, "exit_z_score": 0.5},
+        optimise=False,
+        load_two_tickers=lambda *_a: pairs_frame,
+        same_company_check=lambda *_a: False,
+    )
+    assert best_pair == ("A", "C")
+
+
+@pytest.mark.parametrize(
+    ("prior_position", "expected_total_return"),
+    [
+        (PortfolioPosition(signal=0.0), -1.0 / 7.0),
+        (None, 1.0 / 35.0),
+    ],
+)
+def test_evaluate_validation_period_non_contiguous_duplicate_boundary_date(
+    prior_position: PortfolioPosition | None,
+    expected_total_return: float,
+) -> None:
+    """Verify non-contiguous duplicate-date validation keeps exact rows."""
+    dates = [datetime.date(2020, 1, day) for day in (1, 2, 3, 3, 4, 5)]
+    data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": [90.0, 90.0, 100.0, 80.0, 70.0, 60.0],
+        }
+    )
+    validation_subset = data[[3, 5]]
+
+    val_results, val_metrics = evaluate_validation_period(
+        data,
+        validation_subset,
+        "Mean Reversion",
+        {"window": 3, "std_dev": 0.5},
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        prior_position=prior_position,
+    )
+
+    assert val_results.height == 2
+    assert val_results["Date"].to_list() == [
+        datetime.date(2020, 1, 3),
+        datetime.date(2020, 1, 5),
+    ]
+    assert val_results["Close"].to_list() == pytest.approx([80.0, 60.0])
+    assert val_metrics["Total Return"] == pytest.approx(expected_total_return)
+
+
+def test_resolve_validation_row_indices_handles_duplicates_partial_and_errors() -> None:
+    """Verify row-index resolution on duplicates, partial overlap, and NaNs."""
+    dates = [datetime.date(2020, 1, day) for day in (1, 2, 3, 3, 4, 5)]
+    context = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": [90.0, float("nan"), 80.0, 80.0, 70.0, 60.0],
+        }
+    )
+
+    # Identical duplicate rows at the boundary prefer the later occurrence.
+    assert _resolve_validation_row_indices(context, context[[3, 5]]) == [3, 5]
+    # NaN values match cleanly across shared columns and int/float dtypes.
+    val_with_nan = pl.DataFrame(
+        {
+            "Date": [datetime.date(2020, 1, 2), datetime.date(2020, 1, 5)],
+            "Close": [float("nan"), 60.0],
+        }
+    )
+    assert _resolve_validation_row_indices(context, val_with_nan) == [1, 5]
+
+    int_suffix = pl.DataFrame(
+        {
+            "Date": [datetime.date(2020, 1, 4), datetime.date(2020, 1, 5)],
+            "Close": [70, 60],
+        }
+    )
+    assert _resolve_validation_row_indices(context, int_suffix) == [4, 5]
+
+    # Partial overlap matches existing rows once, preferring later duplicates,
+    # even when validation_data has more rows than context_frame.
+    partial_val = pl.DataFrame(
+        {
+            "Date": [datetime.date(2020, 1, 3), datetime.date(2020, 1, 9)],
+            "Close": [80.0, 50.0],
+        }
+    )
+    assert _resolve_validation_row_indices(context, partial_val) == [3]
+
+    taller_partial_val = pl.DataFrame(
+        {
+            "Date": [datetime.date(2020, 1, day) for day in (3, 7, 8, 9, 10, 11, 12)],
+            "Close": [80.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0],
+        }
+    )
+    assert _resolve_validation_row_indices(context, taller_partial_val) == [3]
+
+    # Disjoint, empty, or schema-disjoint inputs raise ValueError.
+    disjoint = pl.DataFrame(
+        {
+            "Date": [datetime.date(2020, 1, 9)],
+            "Close": [50.0],
+        }
+    )
+    with pytest.raises(
+        ValueError, match="Validation dates produced no backtest results"
+    ):
+        _resolve_validation_row_indices(context, disjoint)
+    with pytest.raises(
+        ValueError, match="Validation dates produced no backtest results"
+    ):
+        _resolve_validation_row_indices(context, context.head(0))
+
+
+def test_evaluate_validation_period_uses_extra_context_columns_for_duplicates() -> None:
+    """Verify extra context columns like Volume disambiguate duplicate rows."""
+    dates = [datetime.date(2020, 1, day) for day in (1, 2, 3, 3, 4, 5)]
+    context_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": [90.0, 90.0, 100.0, 100.0, 110.0, 121.0],
+            "Volume": [10, 11, 12, 13, 14, 15],
+        }
+    )
+    validation_data = context_data[[2, 5]]
+
+    val_results, val_metrics = evaluate_validation_period(
+        context_data,
+        validation_data,
+        "Buy and Hold",
+        {},
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+
+    assert val_results.height == 2
+    assert val_results["Date"].to_list() == [
+        datetime.date(2020, 1, 3),
+        datetime.date(2020, 1, 5),
+    ]
+    assert val_results["Close"].to_list() == pytest.approx([100.0, 121.0])
+    # Index 2 earns 100/90 - 1 (+1/9) and index 5 earns 121/110 - 1 (+1/10),
+    # compounding to (10/9) * 1.1 - 1 = 2/9 (~22.22%), not 10% from index 3.
+    assert val_metrics["Total Return"] == pytest.approx(2.0 / 9.0)
+
+
+@pytest.mark.parametrize(
+    "prior_position",
+    [
+        None,
+        PortfolioPosition(signal=0.0),
+    ],
+)
+def test_evaluate_validation_period_non_contiguous_omitted_bankruptcy_stays_dead(
+    prior_position: PortfolioPosition | None,
+) -> None:
+    """Verify non-contiguous validation omitting a wipeout bar stays dead."""
+    dates = [datetime.date(2020, 1, day) for day in (1, 2, 3, 4, 5, 6, 7)]
+    data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": [90.0, 90.0, 100.0, 150.0, 200.0, 150.0, 120.0],
+        }
+    )
+    # Bar 2 enters short at 100, bar 3 loses -50% at 150, bar 4 (omitted) hits
+    # exact -100% bankruptcy at 200, and bar 5 (150) would otherwise bounce.
+    val_results, val_metrics = evaluate_validation_period(
+        data[:6],
+        data[[2, 3, 5]],
+        "Mean Reversion",
+        {"window": 3, "std_dev": 0.5},
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        prior_position=prior_position,
+    )
+
+    assert val_results.height == 3
+    assert val_metrics["Total Return"] == pytest.approx(-1.0)
+    assert val_metrics["Gross Total Return"] == pytest.approx(-1.0)
+    assert val_metrics["Max Drawdown"] == pytest.approx(-1.0)
+    assert val_results["equity_curve"].to_list() == pytest.approx(
+        [100_000.0, 50_000.0, 0.0]
+    )
+    assert val_results["signal"][2] == pytest.approx(0.0)
+    assert val_results["effective_weight"][2] == pytest.approx(0.0)
+    assert val_results["trade_turnover"][2] == pytest.approx(0.0)
+    assert val_results["transaction_costs"][2] == pytest.approx(0.0)
+    assert val_metrics["Sharpe Ratio"] < 0.0
+    assert val_metrics["Sortino Ratio"] < 0.0
+
+    # Additional selected bars strictly after the omitted wipeout stay zero.
+    extended_results, extended_metrics = evaluate_validation_period(
+        data,
+        data[[2, 3, 5, 6]],
+        "Mean Reversion",
+        {"window": 3, "std_dev": 0.5},
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        prior_position=prior_position,
+    )
+    assert extended_metrics["Total Return"] == pytest.approx(-1.0)
+    assert extended_results["equity_curve"].to_list() == pytest.approx(
+        [100_000.0, 50_000.0, 0.0, 0.0]
+    )
+    assert extended_results["strategy_returns"][3] == pytest.approx(0.0)
+    assert extended_results["effective_weight"][3] == pytest.approx(0.0)
+
+    # Selecting the wipeout bar itself keeps the bankruptcy bar untouched.
+    included_results, included_metrics = evaluate_validation_period(
+        data[:6],
+        data[[2, 4, 5]],
+        "Mean Reversion",
+        {"window": 3, "std_dev": 0.5},
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        prior_position=prior_position,
+    )
+    assert included_metrics["Total Return"] == pytest.approx(-1.0)
+    assert included_results["equity_curve"].to_list() == pytest.approx(
+        [100_000.0, 0.0, 0.0]
+    )
+    assert included_results["effective_weight"][2] == pytest.approx(0.0)
+
+
+def test_evaluate_validation_period_non_contiguous_excludes_training_bankruptcy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify training wipeouts stay excluded and height fallback works."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(10)]
+    # Training bars 0..3 enter short at bar 2 (110) and wipe out at bar 3
+    # (300); validation selects non-contiguous bars [5, 7, 9] strictly after.
+    data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": [
+                100.0,
+                100.0,
+                110.0,
+                300.0,
+                260.0,
+                240.0,
+                200.0,
+                230.0,
+                210.0,
+                240.0,
+            ],
+        }
+    )
+
+    val_results, val_metrics = evaluate_validation_period(
+        data,
+        data[[5, 7, 9]],
+        "Mean Reversion",
+        {"window": 3, "std_dev": 0.5},
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+
+    assert val_results.height == 3
+    assert val_results["equity_curve"][-1] > 0.0
+    assert val_metrics["Total Return"] > -1.0
+
+    # If a custom run_backtest returns fewer rows than context_data, row
+    # resolution falls back cleanly to context_results.
+    trimmed_results, _ = run_backtest(
+        data[7:],
+        "Buy and Hold",
+        {},
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.run_backtest",
+        lambda *_args, **_kwargs: (trimmed_results, {"Sharpe Ratio": 1.0}),
+    )
+    fallback_results, fallback_metrics = evaluate_validation_period(
+        data,
+        data[7:],
+        "Buy and Hold",
+        {},
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    assert fallback_results.height == 3
+    assert fallback_metrics["Total Return"] == pytest.approx(240.0 / 230.0 - 1.0)
+
+
+def test_evaluate_validation_period_preserves_dst_fold_timestamps() -> None:
+    """Verify DST fold repetitions remain distinct during validation matching."""
+    utc_start = datetime.datetime(2024, 10, 26, 23, 30, tzinfo=datetime.UTC)
+    london_timestamps = pl.Series(
+        "Date",
+        [utc_start + datetime.timedelta(hours=hour) for hour in range(5)],
+        dtype=pl.Datetime("us", "UTC"),
+    ).dt.convert_time_zone("Europe/London")
+    context_data = pl.DataFrame(
+        {
+            "Date": london_timestamps,
+            "Close": [90.0, 100.0, 100.0, 110.0, 121.0],
+        }
+    )
+    validation_data = context_data[[1, 4]]
+
+    assert _resolve_validation_row_indices(context_data, validation_data) == [1, 4]
+
+    val_results, val_metrics = evaluate_validation_period(
+        context_data,
+        validation_data,
+        "Buy and Hold",
+        {},
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+
+    assert val_results.height == 2
+    assert val_results["Date"].equals(validation_data["Date"])
+    # Index 1 (01:30 BST) earns 100/90 - 1 (+1/9) and index 4 earns
+    # 121/110 - 1 (+1/10), compounding to 2/9 (about 22.22%), not 10% from
+    # 01:30 GMT.
+    assert val_metrics["Total Return"] == pytest.approx(2.0 / 9.0)
+
+
+def test_resolve_validation_row_indices_preserves_temporal_precision_and_units() -> (
+    None
+):
+    """Verify nanosecond precision, compatible units, and timezone awareness."""
+    base_ns = 1_700_000_000_000_000_000
+    ns_context = pl.DataFrame(
+        {
+            "Date": pl.Series(
+                [base_ns, base_ns + 1, base_ns + 2, base_ns + 1_000, base_ns + 2_000],
+                dtype=pl.Int64,
+            ).cast(pl.Datetime("ns")),
+            "Close": [90.0, 100.0, 100.0, 110.0, 121.0],
+        }
+    )
+    # Distinct nanosecond timestamps differing only by 1 ns never collapse.
+    assert _resolve_validation_row_indices(ns_context, ns_context[[1, 4]]) == [1, 4]
+    val_results, val_metrics = evaluate_validation_period(
+        ns_context,
+        ns_context[[1, 4]],
+        "Buy and Hold",
+        {},
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    assert val_results["Date"].equals(ns_context[[1, 4]]["Date"])
+    assert val_metrics["Total Return"] == pytest.approx(2.0 / 9.0)
+
+    # Compatible time units (us vs ns, ms vs ms) match on both suffix and
+    # non-contiguous paths, and null temporal values stay None.
+    us_context = pl.DataFrame(
+        {
+            "Date": pl.Series(
+                [None, 1_700_000_000_000_000, 1_700_000_001_000_000],
+                dtype=pl.Int64,
+            ).cast(pl.Datetime("us")),
+            "Close": [90.0, 100.0, 110.0],
+        }
+    )
+    ns_suffix = us_context.tail(2).with_columns(pl.col("Date").dt.cast_time_unit("ns"))
+    assert _resolve_validation_row_indices(us_context, ns_suffix) == [1, 2]
+    ns_null_pick = us_context[[0, 2]].with_columns(
+        pl.col("Date").dt.cast_time_unit("ns")
+    )
+    assert _resolve_validation_row_indices(us_context, ns_null_pick) == [0, 2]
+
+    ms_context = us_context.with_columns(pl.col("Date").dt.cast_time_unit("ms"))
+    assert _resolve_validation_row_indices(ms_context, ms_context[[0, 2]]) == [0, 2]
+
+    # Timezone-aware timestamps match across UTC-equivalent time zones, while
+    # naive and timezone-aware timestamps with the same epoch do not match.
+    utc_frame = pl.DataFrame(
+        {
+            "Date": pl.Series(
+                [
+                    datetime.datetime(2024, 10, 27, 0, 30, tzinfo=datetime.UTC),
+                    datetime.datetime(2024, 10, 27, 1, 30, tzinfo=datetime.UTC),
+                ],
+                dtype=pl.Datetime("us", "UTC"),
+            ),
+            "Close": [100.0, 110.0],
+        }
+    )
+    london_frame = utc_frame.with_columns(
+        pl.col("Date").dt.convert_time_zone("Europe/London")
+    )
+    assert _resolve_validation_row_indices(london_frame, utc_frame.tail(1)) == [1]
+
+    naive_same_epoch = utc_frame.head(1).with_columns(
+        pl.col("Date").dt.replace_time_zone(None)
+    )
+    with pytest.raises(
+        ValueError, match="Validation dates produced no backtest results"
+    ):
+        _resolve_validation_row_indices(utc_frame, naive_same_epoch)
+    with pytest.raises(
+        ValueError, match="Validation dates produced no backtest results"
+    ):
+        _resolve_validation_row_indices(naive_same_epoch, utc_frame)
+
+    # Time (nanosecond precision) and Duration (cross-unit) compare physically.
+    time_and_duration = pl.DataFrame(
+        {
+            "Time": pl.Series([1, 2, 1_000], dtype=pl.Int64).cast(pl.Time),
+            "Elapsed": pl.Series([1_000, 2_000, 3_000], dtype=pl.Int64).cast(
+                pl.Duration("us")
+            ),
+            "Close": [100.0, 100.0, 110.0],
+        }
+    )
+    ns_duration_val = time_and_duration[[0, 2]].with_columns(
+        pl.col("Elapsed").cast(pl.Duration("ns"))
+    )
+    assert _resolve_validation_row_indices(time_and_duration, ns_duration_val) == [
+        0,
+        2,
+    ]
+
+
+@pytest.mark.parametrize("use_prior_position", [False, True])
+def test_evaluate_validation_period_non_contiguous_omitted_cost_bankruptcy(
+    use_prior_position: bool,
+) -> None:
+    """Verify omitted cost-induced bankruptcy preserves return attribution."""
+    dates = [datetime.date(2020, 1, day) for day in range(1, 9)]
+    closes = [90.0, 90.0, 100.0, 150.0, 199.95, 199.95, 199.94, 180.0]
+    data = pl.DataFrame({"Date": dates, "Close": closes})
+    params = {"window": 3, "std_dev": 0.5}
+
+    prior_position: PortfolioPosition | None = None
+    if use_prior_position:
+        train_results, _ = run_backtest(
+            data[:5],
+            "Mean Reversion",
+            params,
+            "TEST",
+            transaction_cost_bps=10.0,
+            slippage_bps=0.0,
+        )
+        prior_position = _extract_closing_position(train_results)
+
+    contiguous_results, _ = evaluate_validation_period(
+        data,
+        data[5:8],
+        "Mean Reversion",
+        params,
+        "TEST",
+        transaction_cost_bps=10.0,
+        slippage_bps=0.0,
+        prior_position=prior_position,
+    )
+    omitted_bar_gross = float(contiguous_results["gross_strategy_returns"][1])
+    omitted_bar_costs = float(contiguous_results["transaction_costs"][1])
+    omitted_bar_turnover = float(contiguous_results["trade_turnover"][1])
+
+    val_results, val_metrics = evaluate_validation_period(
+        data,
+        data[[5, 7]],
+        "Mean Reversion",
+        params,
+        "TEST",
+        transaction_cost_bps=10.0,
+        slippage_bps=0.0,
+        prior_position=prior_position,
+    )
+
+    assert val_results.height == 2
+    assert val_metrics["Total Return"] == pytest.approx(-1.0)
+    assert val_results["equity_curve"][-1] == pytest.approx(0.0)
+    assert val_metrics["Gross Total Return"] == pytest.approx(omitted_bar_gross)
+    assert val_metrics["Total Costs"] == pytest.approx(omitted_bar_costs)
+    assert val_metrics["Total Costs"] > 0.0
+    assert val_metrics["Total Turnover"] == pytest.approx(omitted_bar_turnover)
+    assert val_metrics["Total Turnover"] > 0.0
+    assert val_metrics["Trade Events"] >= 1.0
+    assert val_metrics["Cost Drag"] == pytest.approx(
+        val_metrics["Gross Total Return"] - val_metrics["Total Return"]
+    )
+    assert val_metrics["Sharpe Ratio"] < 0.0
+    assert val_metrics["Sortino Ratio"] < 0.0
+
+    # Gross minus costs equals net strategy returns on every gathered row.
+    for gross_ret, tx_cost, net_ret in zip(
+        val_results["gross_strategy_returns"].to_list(),
+        val_results["transaction_costs"].to_list(),
+        val_results["strategy_returns"].to_list(),
+        strict=True,
+    ):
+        assert gross_ret - tx_cost == pytest.approx(net_ret)
+
+    # Keep exposure and position columns frozen at zero after bankruptcy.
+    for col in ("signal", "effective_weight", "net_exposure", "gross_exposure"):
+        assert val_results[col][1] == pytest.approx(0.0)
+
+    # Direct helper checks: gathering only rows before a wipeout leaves them
+    # intact, and optional pair_turnover is carried when present.
+    before_wipeout = _gather_non_contiguous_validation_results(
+        contiguous_results,
+        [0],
+        initial_capital=100_000.0,
+    )
+    assert before_wipeout["equity_curve"].to_list() == pytest.approx([100_000.0])
+
+    with_pair_turnover = contiguous_results.with_columns(
+        pl.Series("pair_turnover", [0.0, 2.5, 0.0], dtype=pl.Float64)
+    )
+    gathered_pair = _gather_non_contiguous_validation_results(
+        with_pair_turnover,
+        [0, 2],
+        initial_capital=100_000.0,
+    )
+    assert gathered_pair["pair_turnover"].to_list() == pytest.approx([0.0, 2.5])
+
+
+def test_validation_matching_handles_nested_struct_list_and_array_columns() -> None:
+    """Verify nested Struct, List, and Array columns hash and preserve time."""
+    dates = [datetime.date(2020, 1, day) for day in (1, 2, 2, 3, 4)]
+    closes = [90.0, 100.0, 100.0, 110.0, 121.0]
+    base_ns = 1_700_000_000_000_000_000
+
+    # Duplicate-date Struct with distinct nanosecond timestamps must keep exact
+    # indices [1, 4] (2/9 ~= 22.22% return), not collapse onto index 2 (10%).
+    ns_struct_context = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": closes,
+            "Meta": pl.Series(
+                [
+                    None,
+                    {"ts": base_ns + 1, "tag": "a"},
+                    {"ts": base_ns + 2, "tag": "a"},
+                    {"ts": None, "tag": None},
+                    {"ts": base_ns + 4_000, "tag": "b"},
+                ],
+                dtype=pl.Struct({"ts": pl.Int64, "tag": pl.String}),
+            ).cast(pl.Struct({"ts": pl.Datetime("ns"), "tag": pl.String})),
+        }
+    )
+    ns_struct_val = ns_struct_context[[1, 4]]
+    assert _resolve_validation_row_indices(ns_struct_context, ns_struct_val) == [1, 4]
+    val_results, val_metrics = evaluate_validation_period(
+        ns_struct_context,
+        ns_struct_val,
+        "Buy and Hold",
+        {},
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    assert val_results.height == 2
+    assert val_metrics["Total Return"] == pytest.approx(2.0 / 9.0)
+    # Null struct row (index 0) and struct-of-nulls row (index 3) stay distinct.
+    assert _resolve_validation_row_indices(
+        ns_struct_context, ns_struct_context[[0, 3]]
+    ) == [0, 3]
+
+    # Ordinary OHLC Struct with reversed validation rows hashes cleanly without
+    # TypeError and matches NaN / -0.0 values inside structs.
+    ohlc_context = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": closes,
+            "OHLC": [
+                {"Open": -0.0, "High": 95.0, "Low": 85.0, "Close": float("nan")},
+                {"Open": 95.0, "High": 105.0, "Low": 92.0, "Close": 100.0},
+                {"Open": 99.0, "High": 102.0, "Low": 98.0, "Close": 100.0},
+                {"Open": 101.0, "High": 112.0, "Low": 100.0, "Close": 110.0},
+                {"Open": 111.0, "High": 125.0, "Low": 109.0, "Close": 121.0},
+            ],
+        }
+    )
+    reversed_ohlc_val = ohlc_context[[4, 1]]
+    assert _resolve_validation_row_indices(ohlc_context, reversed_ohlc_val) == [1, 4]
+    ohlc_results, ohlc_metrics = evaluate_validation_period(
+        ohlc_context,
+        reversed_ohlc_val,
+        "Buy and Hold",
+        {},
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    assert ohlc_results.height == 2
+    assert ohlc_metrics["Total Return"] == pytest.approx(2.0 / 9.0)
+
+    nan_zero_val = pl.DataFrame(
+        {
+            "Date": [datetime.date(2020, 1, 1)],
+            "Close": [90.0],
+            "OHLC": [{"Open": 0.0, "High": 95.0, "Low": 85.0, "Close": float("nan")}],
+        }
+    )
+    assert _resolve_validation_row_indices(ohlc_context, nan_zero_val) == [0]
+
+    # Struct columns with mismatched field sets fail cleanly without crashing.
+    mismatched_struct_val = pl.DataFrame(
+        {
+            "Date": [datetime.date(2020, 1, 2)],
+            "Close": [100.0],
+            "OHLC": [{"Other": 100.0}],
+        }
+    )
+    with pytest.raises(
+        ValueError, match="Validation dates produced no backtest results"
+    ):
+        _resolve_validation_row_indices(ohlc_context, mismatched_struct_val)
+
+    # List column with partial-overlap and reversed validation rows matches.
+    list_context = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": closes,
+            "Tags": [
+                [1.0, 2.0],
+                [3.0, 4.0],
+                [5.0, 6.0],
+                [7.0, 8.0],
+                [9.0, 10.0],
+            ],
+        }
+    )
+    partial_reversed_list_val = pl.DataFrame(
+        {
+            "Date": [
+                datetime.date(2020, 1, 4),
+                datetime.date(2020, 1, 9),
+                datetime.date(2020, 1, 2),
+            ],
+            "Close": [121.0, 999.0, 100.0],
+            "Tags": [[9.0, 10.0], [99.0], [3.0, 4.0]],
+        }
+    )
+    assert _resolve_validation_row_indices(list_context, partial_reversed_list_val) == [
+        1,
+        4,
+    ]
+
+    # List and Array columns with nanosecond Datetime elements preserve 1 ns.
+    ns_list_context = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": closes,
+            "Ticks": pl.Series(
+                [
+                    [base_ns],
+                    [base_ns + 1],
+                    [base_ns + 2],
+                    [base_ns + 1_000],
+                    [base_ns + 2_000],
+                ],
+                dtype=pl.List(pl.Int64),
+            ).cast(pl.List(pl.Datetime("ns"))),
+            "PairTicks": pl.Series(
+                [
+                    [base_ns, base_ns],
+                    [base_ns, base_ns + 1],
+                    [base_ns, base_ns + 2],
+                    [base_ns, base_ns + 1_000],
+                    [base_ns, base_ns + 2_000],
+                ],
+                dtype=pl.Array(pl.Int64, 2),
+            ).cast(pl.Array(pl.Datetime("ns"), 2)),
+        }
+    )
+    assert _resolve_validation_row_indices(
+        ns_list_context, ns_list_context[[1, 4]]
+    ) == [1, 4]

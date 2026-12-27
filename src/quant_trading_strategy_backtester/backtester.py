@@ -9,6 +9,8 @@ this repository.
 
 import copy
 import math
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, cast
 
@@ -27,6 +29,471 @@ from quant_trading_strategy_backtester.utils import (
 )
 
 TRADING_DAYS_PER_YEAR = 252
+_BANKRUPTCY_EPS = 1e-12
+_RENORMALISE_MIN_EQUITY = 1e-100
+_RENORMALISE_MAX_EQUITY = 1e100
+
+
+@dataclass(frozen=True)
+class SingleAssetAccountingResult:
+    """Store fixed-share accounting series for a single-asset backtest."""
+
+    gross_strategy_returns: list[float]
+    trade_turnover: list[float | None]
+    transaction_costs: list[float | None]
+    strategy_returns: list[float | None]
+    effective_weight: list[float]
+    net_exposure: list[float]
+    gross_exposure: list[float]
+
+
+@dataclass(frozen=True)
+class PairsAccountingResult:
+    """Store fixed-share accounting series for a pairs-trading backtest."""
+
+    gross_strategy_returns: list[float]
+    trade_turnover: list[float | None]
+    transaction_costs: list[float | None]
+    strategy_returns: list[float | None]
+    effective_leg_1_weight: list[float]
+    effective_leg_2_weight: list[float]
+    net_exposure: list[float]
+    gross_exposure: list[float]
+
+
+def _optional_finite_float(value: Any) -> float | None:
+    """Return value as a finite float, or None when missing or non-finite."""
+    if value is None:
+        return None
+    numeric = float(value)
+    return numeric if math.isfinite(numeric) else None
+
+
+def _safe_finite_float(value: Any) -> float:
+    """Return value as a finite float, falling back to 0.0."""
+    numeric = _optional_finite_float(value)
+    return 0.0 if numeric is None else numeric
+
+
+def simulate_single_asset_positions(
+    signals: Sequence[Any],
+    position_changes: Sequence[Any],
+    asset_returns: Sequence[Any],
+    cost_rate: float,
+    *,
+    initial_effective_weight: float | None = None,
+    freeze_post_bankruptcy: bool = True,
+) -> SingleAssetAccountingResult:
+    """Simulate fixed-share (drifting-weight) single-asset position accounting.
+
+    Maintain unit-equity leg value ``leg_value`` and ``equity`` between trade
+    bars so held positions drift with price moves instead of silently
+    rebalancing daily. Unlevered long positions (+1.0) remain invariant at
+    +1.0 effective weight; short positions drift with equity and hit exact
+    -100% bankruptcy on a 2x adverse price move.
+
+    Args:
+        signals: Target directional position signals for each bar.
+        position_changes: Target signal changes indicating trade bars.
+        asset_returns: Simple per-bar asset returns.
+        cost_rate: Combined transaction cost and slippage rate in decimal form.
+        initial_effective_weight: Optional effective weight carried across a
+            fold boundary into bar 0.
+        freeze_post_bankruptcy: Whether to freeze activity on bars strictly
+            after equity reaches zero.
+
+    Returns:
+        A ``SingleAssetAccountingResult`` containing return, turnover, cost,
+        effective weight, and exposure series.
+    """
+    n_rows = len(signals)
+    gross_returns: list[float] = []
+    turnovers: list[float | None] = []
+    tx_costs: list[float | None] = []
+    net_returns: list[float | None] = []
+    effective_weights: list[float] = []
+    net_exposures: list[float] = []
+    gross_exposures: list[float] = []
+
+    is_seeded = initial_effective_weight is not None
+    has_initialised_position = is_seeded
+    equity = 1.0
+    leg_value = _safe_finite_float(initial_effective_weight) if is_seeded else 0.0
+    bankrupt = False
+
+    for idx in range(n_rows):
+        if freeze_post_bankruptcy and bankrupt:
+            gross_returns.append(0.0)
+            turnovers.append(0.0)
+            tx_costs.append(0.0)
+            net_returns.append(0.0)
+            effective_weights.append(0.0)
+            net_exposures.append(0.0)
+            gross_exposures.append(0.0)
+            continue
+
+        raw_signal = _optional_finite_float(signals[idx])
+        is_initial_position = not has_initialised_position and raw_signal is not None
+        if is_initial_position:
+            has_initialised_position = True
+        target_weight = 0.0 if raw_signal is None else raw_signal
+        raw_pos_change = position_changes[idx]
+        prev_weight = leg_value / equity
+
+        if prev_weight == 0.0:
+            gross_ret = 0.0
+            pre_leg_value = 0.0
+            pre_equity = equity
+            bankruptcy_tol = _BANKRUPTCY_EPS * equity
+        else:
+            ret = _optional_finite_float(asset_returns[idx])
+            if ret is None:
+                gross_ret = 0.0
+                pre_leg_value = leg_value
+                pre_equity = equity
+                bankruptcy_tol = _BANKRUPTCY_EPS * max(abs(leg_value), equity)
+            else:
+                candidate_gross = prev_weight * ret
+                candidate_leg_value = leg_value * (1.0 + ret)
+                candidate_equity = equity + leg_value * ret
+                if (
+                    math.isfinite(candidate_gross)
+                    and math.isfinite(candidate_leg_value)
+                    and math.isfinite(candidate_equity)
+                ):
+                    pre_leg_value = candidate_leg_value
+                    pre_equity = candidate_equity
+                    bankruptcy_tol = _BANKRUPTCY_EPS * max(
+                        abs(pre_leg_value), abs(leg_value), equity
+                    )
+                    if 0.0 < pre_equity <= bankruptcy_tol:
+                        pre_equity = 0.0
+                        gross_ret = -1.0
+                    elif pre_equity <= 0.0:
+                        gross_ret = min(candidate_gross, -1.0)
+                    else:
+                        gross_ret = candidate_gross
+                else:
+                    gross_ret = 0.0
+                    pre_leg_value = leg_value
+                    pre_equity = equity
+                    bankruptcy_tol = _BANKRUPTCY_EPS * max(abs(leg_value), equity)
+
+        pre_bankrupt = pre_equity <= 0.0 or not math.isfinite(pre_equity)
+        if not pre_bankrupt:
+            candidate_pre_weight = pre_leg_value / pre_equity
+            pre_weight = (
+                candidate_pre_weight
+                if math.isfinite(candidate_pre_weight)
+                else prev_weight
+            )
+        else:
+            pre_weight = prev_weight
+
+        if raw_pos_change is None:
+            is_trade = False
+            turnover_val: float | None = None
+            tx_cost_val: float | None = None
+            net_ret_val: float | None = None
+            is_bankrupt_now = pre_bankrupt
+        else:
+            pos_change_val = _safe_finite_float(raw_pos_change)
+            if pos_change_val != 0.0:
+                is_trade = True
+                turnover = abs(target_weight - pre_weight)
+                tx_cost = max(1.0 + gross_ret, 0.0) * turnover * cost_rate
+                net_ret = gross_ret - tx_cost
+                post_equity = equity * (1.0 + net_ret)
+                if not pre_bankrupt and 0.0 < post_equity <= bankruptcy_tol:
+                    post_equity = 0.0
+                    net_ret = -1.0
+                    tx_cost = gross_ret - net_ret
+                is_bankrupt_now = (
+                    pre_bankrupt or post_equity <= 0.0 or not math.isfinite(post_equity)
+                )
+                turnover_val = turnover
+                tx_cost_val = tx_cost
+                net_ret_val = net_ret
+            else:
+                is_trade = False
+                turnover_val = 0.0
+                tx_cost_val = 0.0
+                net_ret_val = gross_ret
+                is_bankrupt_now = pre_bankrupt
+
+        if is_bankrupt_now:
+            eff_w = 0.0
+            if freeze_post_bankruptcy:
+                bankrupt = True
+                equity = 0.0
+                leg_value = 0.0
+            else:
+                equity = 1.0
+                leg_value = target_weight
+        elif is_trade or is_initial_position:
+            equity = 1.0
+            leg_value = target_weight
+            eff_w = target_weight
+        else:
+            equity = pre_equity
+            leg_value = pre_leg_value
+            if equity > _RENORMALISE_MAX_EQUITY or equity < _RENORMALISE_MIN_EQUITY:
+                leg_value = pre_weight
+                equity = 1.0
+            eff_w = pre_weight
+
+        gross_returns.append(gross_ret)
+        turnovers.append(turnover_val)
+        tx_costs.append(tx_cost_val)
+        net_returns.append(net_ret_val)
+        effective_weights.append(eff_w)
+        net_exposures.append(eff_w)
+        gross_exposures.append(abs(eff_w))
+
+    return SingleAssetAccountingResult(
+        gross_strategy_returns=gross_returns,
+        trade_turnover=turnovers,
+        transaction_costs=tx_costs,
+        strategy_returns=net_returns,
+        effective_weight=effective_weights,
+        net_exposure=net_exposures,
+        gross_exposure=gross_exposures,
+    )
+
+
+def simulate_pairs_positions(
+    leg_1_weights: Sequence[Any],
+    leg_2_weights: Sequence[Any],
+    leg_1_weight_changes: Sequence[Any],
+    leg_2_weight_changes: Sequence[Any],
+    asset_1_returns: Sequence[Any],
+    asset_2_returns: Sequence[Any],
+    cost_rate: float,
+    *,
+    initial_effective_weights: tuple[float, float] | None = None,
+    freeze_post_bankruptcy: bool = True,
+) -> PairsAccountingResult:
+    """Simulate fixed-share (drifting-weight) pairs position accounting.
+
+    Hold fixed leg shares in unit-equity coordinates between trade bars so
+    cumulative pre-cost returns across a held trade equal the path-independent
+    fixed-share PnL ``w1 * (P1_exit / P1_entry - 1) + w2 * (P2_exit / P2_entry
+    - 1)``, and compute exit, flip, or resize turnover against drifted
+    pre-trade leg weights.
+
+    Args:
+        leg_1_weights: Target leg 1 weights for each bar.
+        leg_2_weights: Target leg 2 weights for each bar.
+        leg_1_weight_changes: Target leg 1 weight changes indicating trades.
+        leg_2_weight_changes: Target leg 2 weight changes indicating trades.
+        asset_1_returns: Simple per-bar returns for asset 1.
+        asset_2_returns: Simple per-bar returns for asset 2.
+        cost_rate: Combined transaction cost and slippage rate in decimal form.
+        initial_effective_weights: Optional drifted ``(w1, w2)`` pair carried
+            across a fold boundary into bar 0.
+        freeze_post_bankruptcy: Whether to freeze activity on bars strictly
+            after equity reaches zero.
+
+    Returns:
+        A ``PairsAccountingResult`` containing return, turnover, cost,
+        effective leg weight, and exposure series.
+    """
+    n_rows = len(leg_1_weights)
+    gross_returns: list[float] = []
+    turnovers: list[float | None] = []
+    tx_costs: list[float | None] = []
+    net_returns: list[float | None] = []
+    effective_w1_list: list[float] = []
+    effective_w2_list: list[float] = []
+    net_exposures: list[float] = []
+    gross_exposures: list[float] = []
+
+    is_seeded = initial_effective_weights is not None
+    has_initialised_position = is_seeded
+    equity = 1.0
+    if initial_effective_weights is not None:
+        leg_1_value = _safe_finite_float(initial_effective_weights[0])
+        leg_2_value = _safe_finite_float(initial_effective_weights[1])
+    else:
+        leg_1_value = 0.0
+        leg_2_value = 0.0
+    bankrupt = False
+
+    for idx in range(n_rows):
+        if freeze_post_bankruptcy and bankrupt:
+            gross_returns.append(0.0)
+            turnovers.append(0.0)
+            tx_costs.append(0.0)
+            net_returns.append(0.0)
+            effective_w1_list.append(0.0)
+            effective_w2_list.append(0.0)
+            net_exposures.append(0.0)
+            gross_exposures.append(0.0)
+            continue
+
+        raw_w1 = _optional_finite_float(leg_1_weights[idx])
+        raw_w2 = _optional_finite_float(leg_2_weights[idx])
+        if not has_initialised_position and (raw_w1 is None or raw_w2 is None):
+            is_initial_position = False
+            target_w1 = 0.0
+            target_w2 = 0.0
+        else:
+            is_initial_position = not has_initialised_position
+            has_initialised_position = True
+            target_w1 = 0.0 if raw_w1 is None else raw_w1
+            target_w2 = 0.0 if raw_w2 is None else raw_w2
+        raw_chg_1 = leg_1_weight_changes[idx]
+        raw_chg_2 = leg_2_weight_changes[idx]
+        prev_w1 = leg_1_value / equity
+        prev_w2 = leg_2_value / equity
+
+        if prev_w1 == 0.0 and prev_w2 == 0.0:
+            gross_ret = 0.0
+            pre_v1 = 0.0
+            pre_v2 = 0.0
+            pre_equity = equity
+            bankruptcy_tol = _BANKRUPTCY_EPS * equity
+        else:
+            r1 = _optional_finite_float(asset_1_returns[idx]) if prev_w1 != 0.0 else 0.0
+            r2 = _optional_finite_float(asset_2_returns[idx]) if prev_w2 != 0.0 else 0.0
+            if r1 is None or r2 is None:
+                gross_ret = 0.0
+                pre_v1 = leg_1_value
+                pre_v2 = leg_2_value
+                pre_equity = equity
+                bankruptcy_tol = _BANKRUPTCY_EPS * max(
+                    abs(leg_1_value) + abs(leg_2_value), equity
+                )
+            else:
+                contrib_1 = prev_w1 * r1 if prev_w1 != 0.0 else 0.0
+                contrib_2 = prev_w2 * r2 if prev_w2 != 0.0 else 0.0
+                candidate_gross = contrib_1 + contrib_2
+                candidate_v1 = leg_1_value * (1.0 + r1) if prev_w1 != 0.0 else 0.0
+                candidate_v2 = leg_2_value * (1.0 + r2) if prev_w2 != 0.0 else 0.0
+                candidate_equity = (
+                    equity
+                    + (leg_1_value * r1 if prev_w1 != 0.0 else 0.0)
+                    + (leg_2_value * r2 if prev_w2 != 0.0 else 0.0)
+                )
+                if (
+                    math.isfinite(candidate_gross)
+                    and math.isfinite(candidate_v1)
+                    and math.isfinite(candidate_v2)
+                    and math.isfinite(candidate_equity)
+                ):
+                    pre_v1 = candidate_v1
+                    pre_v2 = candidate_v2
+                    pre_equity = candidate_equity
+                    bankruptcy_tol = _BANKRUPTCY_EPS * max(
+                        abs(pre_v1) + abs(pre_v2),
+                        abs(leg_1_value) + abs(leg_2_value),
+                        equity,
+                    )
+                    if 0.0 < pre_equity <= bankruptcy_tol:
+                        pre_equity = 0.0
+                        gross_ret = -1.0
+                    elif pre_equity <= 0.0:
+                        gross_ret = min(candidate_gross, -1.0)
+                    else:
+                        gross_ret = candidate_gross
+                else:
+                    gross_ret = 0.0
+                    pre_v1 = leg_1_value
+                    pre_v2 = leg_2_value
+                    pre_equity = equity
+                    bankruptcy_tol = _BANKRUPTCY_EPS * max(
+                        abs(leg_1_value) + abs(leg_2_value), equity
+                    )
+
+        pre_bankrupt = pre_equity <= 0.0 or not math.isfinite(pre_equity)
+        if not pre_bankrupt:
+            cand_w1 = pre_v1 / pre_equity
+            cand_w2 = pre_v2 / pre_equity
+            if math.isfinite(cand_w1) and math.isfinite(cand_w2):
+                pre_w1, pre_w2 = cand_w1, cand_w2
+            else:
+                pre_w1, pre_w2 = prev_w1, prev_w2
+        else:
+            pre_w1, pre_w2 = prev_w1, prev_w2
+
+        if raw_chg_1 is None or raw_chg_2 is None:
+            is_trade = False
+            turnover_val: float | None = None
+            tx_cost_val: float | None = None
+            net_ret_val: float | None = None
+            is_bankrupt_now = pre_bankrupt
+        else:
+            chg_1 = _safe_finite_float(raw_chg_1)
+            chg_2 = _safe_finite_float(raw_chg_2)
+            if chg_1 != 0.0 or chg_2 != 0.0:
+                is_trade = True
+                turnover = abs(target_w1 - pre_w1) + abs(target_w2 - pre_w2)
+                tx_cost = max(1.0 + gross_ret, 0.0) * turnover * cost_rate
+                net_ret = gross_ret - tx_cost
+                post_equity = equity * (1.0 + net_ret)
+                if not pre_bankrupt and 0.0 < post_equity <= bankruptcy_tol:
+                    post_equity = 0.0
+                    net_ret = -1.0
+                    tx_cost = gross_ret - net_ret
+                is_bankrupt_now = (
+                    pre_bankrupt or post_equity <= 0.0 or not math.isfinite(post_equity)
+                )
+                turnover_val = turnover
+                tx_cost_val = tx_cost
+                net_ret_val = net_ret
+            else:
+                is_trade = False
+                turnover_val = 0.0
+                tx_cost_val = 0.0
+                net_ret_val = gross_ret
+                is_bankrupt_now = pre_bankrupt
+
+        if is_bankrupt_now:
+            eff_w1, eff_w2 = 0.0, 0.0
+            if freeze_post_bankruptcy:
+                bankrupt = True
+                equity = 0.0
+                leg_1_value = 0.0
+                leg_2_value = 0.0
+            else:
+                equity = 1.0
+                leg_1_value = target_w1
+                leg_2_value = target_w2
+        elif is_trade or is_initial_position:
+            equity = 1.0
+            leg_1_value = target_w1
+            leg_2_value = target_w2
+            eff_w1, eff_w2 = target_w1, target_w2
+        else:
+            equity = pre_equity
+            leg_1_value = pre_v1
+            leg_2_value = pre_v2
+            if equity > _RENORMALISE_MAX_EQUITY or equity < _RENORMALISE_MIN_EQUITY:
+                leg_1_value = pre_w1
+                leg_2_value = pre_w2
+                equity = 1.0
+            eff_w1, eff_w2 = pre_w1, pre_w2
+
+        gross_returns.append(gross_ret)
+        turnovers.append(turnover_val)
+        tx_costs.append(tx_cost_val)
+        net_returns.append(net_ret_val)
+        effective_w1_list.append(eff_w1)
+        effective_w2_list.append(eff_w2)
+        net_exposures.append(eff_w1 + eff_w2)
+        gross_exposures.append(abs(eff_w1) + abs(eff_w2))
+
+    return PairsAccountingResult(
+        gross_strategy_returns=gross_returns,
+        trade_turnover=turnovers,
+        transaction_costs=tx_costs,
+        strategy_returns=net_returns,
+        effective_leg_1_weight=effective_w1_list,
+        effective_leg_2_weight=effective_w2_list,
+        net_exposure=net_exposures,
+        gross_exposure=gross_exposures,
+    )
+
 
 TRADE_LEDGER_SCHEMA = {
     "Date": pl.Date,
@@ -278,8 +745,13 @@ def _calculate_calmar_ratio(
     ):
         return float("nan")
 
-    annualised_return = (1 + total_return) ** (TRADING_DAYS_PER_YEAR / periods) - 1
-    return float(annualised_return / abs(max_drawdown))
+    try:
+        annualised_return = (1 + total_return) ** (TRADING_DAYS_PER_YEAR / periods) - 1
+    except OverflowError:
+        return float("nan")
+
+    calmar = float(annualised_return / abs(max_drawdown))
+    return calmar if math.isfinite(calmar) else float("nan")
 
 
 def _with_cumulative_columns(
@@ -349,6 +821,11 @@ def freeze_post_bankruptcy_results(
             "leg_2_weight",
             "leg_1_weight_change",
             "leg_2_weight_change",
+            "effective_weight",
+            "effective_leg_1_weight",
+            "effective_leg_2_weight",
+            "net_exposure",
+            "gross_exposure",
         )
         if col in result.columns
     ]
@@ -364,6 +841,135 @@ def freeze_post_bankruptcy_results(
         ]
     )
     return _with_cumulative_columns(result, initial_capital)
+
+
+def _can_use_vectorised_long_only(
+    signals: pl.DataFrame,
+    asset_returns: pl.Series,
+    cost_rate: float,
+) -> bool:
+    """Return whether single-asset signals qualify for zero-drift fast path.
+
+    Unlevered binary long-only strategies (signals strictly in ``{0.0, 1.0}``)
+    experience zero fixed-share weight drift whenever all finite returns stay
+    strictly solvent and bounded, allowing exact vectorised Polars accounting.
+
+    Args:
+        signals: Strategy output containing ``signal`` and ``position_change``.
+        asset_returns: Simple per-bar asset returns aligned with ``signals``.
+        cost_rate: Combined transaction cost and slippage rate in decimal form.
+
+    Returns:
+        True when vectorised long-only accounting matches
+        ``simulate_single_asset_positions``.
+    """
+    if (
+        signals.is_empty()
+        or cost_rate >= 1.0 - 1e-6
+        or signals["signal"].null_count() > 0
+    ):
+        return False
+
+    sig = pl.col("sig")
+    pos = pl.col("pos")
+    prev_sig = sig.shift(1)
+    ret = pl.col("ret")
+
+    check_frame = pl.DataFrame(
+        {
+            "sig": signals["signal"].cast(pl.Float64),
+            "pos": signals["position_change"].cast(pl.Float64),
+            "ret": asset_returns.cast(pl.Float64),
+        }
+    )
+    is_eligible = check_frame.select(
+        (
+            (sig.is_not_null() & ((sig == 0.0) | (sig == 1.0))).all()
+            & (
+                pl.when(prev_sig.is_null())
+                .then(pos.is_null() | pos.is_finite())
+                .otherwise(
+                    pos.is_not_null()
+                    & pos.is_finite()
+                    & ((pos != 0.0) == (sig != prev_sig))
+                )
+            ).all()
+            & (
+                ~(ret.is_not_null() & ret.is_finite())
+                | (((1.0 + ret) * (1.0 - cost_rate) > 1e-9) & (ret < 1e100))
+            ).all()
+        ).alias("ok")
+    )["ok"][0]
+    return bool(is_eligible)
+
+
+def _calculate_vectorised_long_only_portfolio(
+    signals: pl.DataFrame,
+    asset_returns: pl.Series,
+    cost_rate: float,
+) -> pl.DataFrame:
+    """Compute zero-drift single-asset accounting for binary {0, 1} signals.
+
+    Args:
+        signals: Strategy output containing ``signal`` and ``position_change``.
+        asset_returns: Simple per-bar asset returns aligned with ``signals``.
+        cost_rate: Combined transaction cost and slippage rate in decimal form.
+
+    Returns:
+        Portfolio DataFrame with return, turnover, cost, effective weight, and
+        exposure columns matching ``simulate_single_asset_positions``.
+    """
+    sig = pl.col("signal").cast(pl.Float64)
+    pos = pl.col("position_change").cast(pl.Float64)
+    prev_sig = sig.shift(1).fill_null(0.0)
+    ret = pl.col("asset_returns")
+
+    gross_ret = (
+        pl.when(prev_sig == 0.0)
+        .then(0.0)
+        .when(ret.is_not_null() & ret.is_finite())
+        .then(ret)
+        .otherwise(0.0)
+    )
+    turnover = (
+        pl.when(pos.is_null())
+        .then(pl.lit(None, dtype=pl.Float64))
+        .when(pos != 0.0)
+        .then((sig - prev_sig).abs())
+        .otherwise(0.0)
+    )
+    return (
+        signals.lazy()
+        .with_columns(asset_returns.cast(pl.Float64).alias("asset_returns"))
+        .with_columns(
+            [
+                gross_ret.cast(pl.Float64).alias("gross_strategy_returns"),
+                turnover.cast(pl.Float64).alias("trade_turnover"),
+            ]
+        )
+        .with_columns(
+            [
+                (
+                    (1.0 + pl.col("gross_strategy_returns")).clip(lower_bound=0.0)
+                    * pl.col("trade_turnover")
+                    * cost_rate
+                )
+                .cast(pl.Float64)
+                .alias("transaction_costs"),
+            ]
+        )
+        .with_columns(
+            [
+                (pl.col("gross_strategy_returns") - pl.col("transaction_costs"))
+                .cast(pl.Float64)
+                .alias("strategy_returns"),
+                sig.alias("effective_weight"),
+                sig.alias("net_exposure"),
+                sig.alias("gross_exposure"),
+            ]
+        )
+        .collect()
+    )
 
 
 class Backtester:
@@ -473,7 +1079,7 @@ class Backtester:
         self, signals: pl.DataFrame, *, freeze_post_bankruptcy: bool = True
     ) -> pl.DataFrame:
         """
-        Calculate returns for single-asset strategies.
+        Calculate fixed-share returns for single-asset strategies.
 
         Args:
             signals: The trading signals generated by the strategy.
@@ -483,42 +1089,66 @@ class Backtester:
         Returns:
             A DataFrame containing calculated returns and related metrics.
         """
-        asset_returns = (self.data["Close"] - self.data["Close"].shift(1)) / self.data[
-            "Close"
-        ].shift(1)
+        close = self.data["Close"].cast(pl.Float64)
+        prev_close = close.shift(1)
+        asset_returns = (close - prev_close) / prev_close
         cost_rate = (self.transaction_cost_bps + self.slippage_bps) / 10_000
 
-        portfolio = (
-            signals.lazy()
-            .with_columns(
-                [
-                    pl.col("position_change"),
-                    asset_returns.alias("asset_returns"),
-                    (pl.col("signal").shift(1) * asset_returns).alias(
-                        "gross_strategy_returns"
-                    ),
-                ]
+        if _can_use_vectorised_long_only(signals, asset_returns, cost_rate):
+            portfolio = _calculate_vectorised_long_only_portfolio(
+                signals, asset_returns, cost_rate
             )
-            # Handle potential NaN, null, or inf values.
-            .with_columns(
-                [
-                    pl.when(pl.col("gross_strategy_returns").is_finite())
-                    .then(pl.col("gross_strategy_returns"))
-                    .otherwise(0.0)
-                    .alias("gross_strategy_returns"),
-                    pl.col("position_change").abs().alias("trade_turnover"),
-                ]
+            return self._add_cumulative_returns(
+                portfolio, freeze_post_bankruptcy=freeze_post_bankruptcy
             )
-            # Deduct transaction costs and slippage on position changes.
-            .with_columns(
-                [
-                    (pl.col("trade_turnover") * cost_rate).alias("transaction_costs"),
-                    (
-                        pl.col("gross_strategy_returns")
-                        - pl.col("trade_turnover") * cost_rate
-                    ).alias("strategy_returns"),
-                ]
-            )
+
+        accounting = simulate_single_asset_positions(
+            signals["signal"].to_list(),
+            signals["position_change"].to_list(),
+            asset_returns.to_list(),
+            cost_rate,
+            freeze_post_bankruptcy=freeze_post_bankruptcy,
+        )
+        portfolio = signals.with_columns(
+            [
+                pl.col("position_change"),
+                asset_returns.cast(pl.Float64).alias("asset_returns"),
+                pl.Series(
+                    "gross_strategy_returns",
+                    accounting.gross_strategy_returns,
+                    dtype=pl.Float64,
+                ),
+                pl.Series(
+                    "trade_turnover",
+                    accounting.trade_turnover,
+                    dtype=pl.Float64,
+                ),
+                pl.Series(
+                    "transaction_costs",
+                    accounting.transaction_costs,
+                    dtype=pl.Float64,
+                ),
+                pl.Series(
+                    "strategy_returns",
+                    accounting.strategy_returns,
+                    dtype=pl.Float64,
+                ),
+                pl.Series(
+                    "effective_weight",
+                    accounting.effective_weight,
+                    dtype=pl.Float64,
+                ),
+                pl.Series(
+                    "net_exposure",
+                    accounting.net_exposure,
+                    dtype=pl.Float64,
+                ),
+                pl.Series(
+                    "gross_exposure",
+                    accounting.gross_exposure,
+                    dtype=pl.Float64,
+                ),
+            ]
         )
 
         return self._add_cumulative_returns(
@@ -529,7 +1159,7 @@ class Backtester:
         self, signals: pl.DataFrame, *, freeze_post_bankruptcy: bool = True
     ) -> pl.DataFrame:
         """
-        Calculate returns for hedge-ratio-weighted pairs strategies.
+        Calculate fixed-share returns for hedge-ratio-weighted pairs strategies.
 
         Args:
             signals: The trading signals generated by the strategy.
@@ -555,60 +1185,81 @@ class Backtester:
                 f"{sorted(missing_columns)}"
             )
 
-        asset_1_returns = (
-            self.data["Close_1"] - self.data["Close_1"].shift(1)
-        ) / self.data["Close_1"].shift(1)
-        asset_2_returns = (
-            self.data["Close_2"] - self.data["Close_2"].shift(1)
-        ) / self.data["Close_2"].shift(1)
+        close_1 = self.data["Close_1"].cast(pl.Float64)
+        prev_close_1 = close_1.shift(1)
+        asset_1_returns = (close_1 - prev_close_1) / prev_close_1
+        close_2 = self.data["Close_2"].cast(pl.Float64)
+        prev_close_2 = close_2.shift(1)
+        asset_2_returns = (close_2 - prev_close_2) / prev_close_2
         cost_rate = (self.transaction_cost_bps + self.slippage_bps) / 10_000
 
-        portfolio = (
-            signals.lazy()
-            .with_columns(
-                [
-                    asset_1_returns.alias("asset_1_returns"),
-                    asset_2_returns.alias("asset_2_returns"),
-                ]
-            )
-            .with_columns(
-                [
-                    (
-                        pl.col("leg_1_weight") * pl.col("asset_1_returns")
-                        + pl.col("leg_2_weight") * pl.col("asset_2_returns")
-                    ).alias("asset_returns"),
-                    (
-                        pl.col("leg_1_weight").shift(1).fill_null(0)
-                        * pl.col("asset_1_returns")
-                        + pl.col("leg_2_weight").shift(1).fill_null(0)
-                        * pl.col("asset_2_returns")
-                    ).alias("gross_strategy_returns"),
-                    (
-                        pl.col("leg_1_weight_change").abs()
-                        + pl.col("leg_2_weight_change").abs()
-                    ).alias("trade_turnover"),
-                ]
-            )
-            # Handle potential NaN, null, or inf values.
-            .with_columns(
-                [
-                    pl.when(pl.col("gross_strategy_returns").is_finite())
-                    .then(pl.col("gross_strategy_returns"))
-                    .otherwise(0.0)
-                    .alias("gross_strategy_returns"),
-                    pl.col("trade_turnover").alias("pair_turnover"),
-                ]
-            )
-            # Deduct transaction costs and slippage on leg turnover.
-            .with_columns(
-                [
-                    (pl.col("trade_turnover") * cost_rate).alias("transaction_costs"),
-                    (
-                        pl.col("gross_strategy_returns")
-                        - pl.col("trade_turnover") * cost_rate
-                    ).alias("strategy_returns"),
-                ]
-            )
+        accounting = simulate_pairs_positions(
+            signals["leg_1_weight"].to_list(),
+            signals["leg_2_weight"].to_list(),
+            signals["leg_1_weight_change"].to_list(),
+            signals["leg_2_weight_change"].to_list(),
+            asset_1_returns.to_list(),
+            asset_2_returns.to_list(),
+            cost_rate,
+            freeze_post_bankruptcy=freeze_post_bankruptcy,
+        )
+        portfolio = signals.with_columns(
+            [
+                asset_1_returns.cast(pl.Float64).alias("asset_1_returns"),
+                asset_2_returns.cast(pl.Float64).alias("asset_2_returns"),
+            ]
+        ).with_columns(
+            [
+                (
+                    pl.col("leg_1_weight") * pl.col("asset_1_returns")
+                    + pl.col("leg_2_weight") * pl.col("asset_2_returns")
+                ).alias("asset_returns"),
+                pl.Series(
+                    "gross_strategy_returns",
+                    accounting.gross_strategy_returns,
+                    dtype=pl.Float64,
+                ),
+                pl.Series(
+                    "trade_turnover",
+                    accounting.trade_turnover,
+                    dtype=pl.Float64,
+                ),
+                pl.Series(
+                    "pair_turnover",
+                    accounting.trade_turnover,
+                    dtype=pl.Float64,
+                ),
+                pl.Series(
+                    "transaction_costs",
+                    accounting.transaction_costs,
+                    dtype=pl.Float64,
+                ),
+                pl.Series(
+                    "strategy_returns",
+                    accounting.strategy_returns,
+                    dtype=pl.Float64,
+                ),
+                pl.Series(
+                    "effective_leg_1_weight",
+                    accounting.effective_leg_1_weight,
+                    dtype=pl.Float64,
+                ),
+                pl.Series(
+                    "effective_leg_2_weight",
+                    accounting.effective_leg_2_weight,
+                    dtype=pl.Float64,
+                ),
+                pl.Series(
+                    "net_exposure",
+                    accounting.net_exposure,
+                    dtype=pl.Float64,
+                ),
+                pl.Series(
+                    "gross_exposure",
+                    accounting.gross_exposure,
+                    dtype=pl.Float64,
+                ),
+            ]
         )
 
         return self._add_cumulative_returns(
@@ -616,10 +1267,15 @@ class Backtester:
         )
 
     def _add_cumulative_returns(
-        self, portfolio: pl.LazyFrame, *, freeze_post_bankruptcy: bool = True
+        self,
+        portfolio: pl.DataFrame | pl.LazyFrame,
+        *,
+        freeze_post_bankruptcy: bool = True,
     ) -> pl.DataFrame:
         """Add cumulative returns, equity curve, and optional bankruptcy freeze."""
-        result = portfolio.collect()
+        result = (
+            portfolio.collect() if isinstance(portfolio, pl.LazyFrame) else portfolio
+        )
         if not isinstance(result, pl.DataFrame):
             raise TypeError(
                 "Expected cumulative return calculation to collect a DataFrame"
@@ -667,14 +1323,16 @@ class Backtester:
         prior_alive = self.results.select(_prior_alive_expr().alias("_prior_alive"))[
             "_prior_alive"
         ]
-        alive_results = self.results.filter(prior_alive)
+        all_alive = prior_alive.all()
+        alive_results = self.results if all_alive else self.results.filter(prior_alive)
         total_costs = float(alive_results["transaction_costs"].cast(pl.Float64).sum())
         total_turnover = float(alive_results["trade_turnover"].cast(pl.Float64).sum())
         trade_events = float(alive_results.filter(pl.col("trade_turnover") > 0).height)
 
-        # Measure the risk-adjusted return. Zero out post-bankruptcy bars and
-        # floor the wipeout bar at -100% so wiped-out runs cannot score
-        # positive Sharpe or Sortino ratios.
+        # Measure the risk-adjusted return. Zero out post-bankruptcy bars,
+        # floor the wipeout bar at -100%, and invalidate non-negative risk
+        # ratios on bankrupt runs so a pre-wipeout windfall bar cannot yield a
+        # positive Sharpe or Sortino ratio after total wipeout.
         rf_daily = (1 + risk_free_return_rate_annual) ** (1 / TRADING_DAYS_PER_YEAR) - 1
         effective_returns = self.results.select(
             pl.when(prior_alive)
@@ -688,6 +1346,12 @@ class Backtester:
         excess_returns = _finite_values(strategy_returns_for_risk - rf_daily)
         sharpe_ratio = _calculate_sharpe_ratio(excess_returns)
         sortino_ratio = _calculate_sortino_ratio(excess_returns)
+        is_bankrupt = math.isfinite(total_return) and total_return <= -1.0
+        if is_bankrupt:
+            if math.isfinite(sharpe_ratio) and sharpe_ratio >= 0.0:
+                sharpe_ratio = float("nan")
+            if math.isfinite(sortino_ratio) and sortino_ratio >= 0.0:
+                sortino_ratio = float("nan")
 
         # Measure the maximum loss from a peak to a trough of the equity curve.
         equity_curve = self.results["equity_curve"].cast(pl.Float64)
@@ -707,7 +1371,7 @@ class Backtester:
         )
 
         # TODO: Split the calculations out into separate functions.
-        return {
+        metrics = {
             "Total Return": total_return,
             "Gross Total Return": gross_total_return,
             "Sharpe Ratio": sharpe_ratio,
@@ -720,6 +1384,21 @@ class Backtester:
             "Trade Events": trade_events,
             "Total Turnover": total_turnover,
         }
+        if "net_exposure" in self.results.columns:
+            abs_net = alive_results["net_exposure"].cast(pl.Float64).abs()
+            finite_abs_net = abs_net.filter(abs_net.is_not_null() & abs_net.is_finite())
+            if finite_abs_net.is_empty():
+                metrics["Mean Abs Net Exposure"] = 0.0
+                metrics["Max Abs Net Exposure"] = 0.0
+            else:
+                metrics["Mean Abs Net Exposure"] = float(
+                    cast(float, finite_abs_net.mean())
+                )
+                metrics["Max Abs Net Exposure"] = float(
+                    cast(float, finite_abs_net.max())
+                )
+
+        return metrics
 
     def build_strategy_record(
         self,

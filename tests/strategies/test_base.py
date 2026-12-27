@@ -95,3 +95,46 @@ def test_validate_strategy_params_accepts_minimum_valid_windows() -> None:
         "Pairs Trading",
         {"window": 3, "entry_z_score": 2.0, "exit_z_score": 0.5},
     )
+
+
+@pytest.mark.parametrize("max_net_exposure", [None, 0, 0.0, 0.25, 1, 1.0])
+def test_validate_strategy_params_accepts_valid_max_net_exposure(
+    max_net_exposure: float | int | None,
+) -> None:
+    """Verify Pairs Trading accepts None or finite max_net_exposure in [0, 1]."""
+    params = {
+        "window": 10,
+        "entry_z_score": 2.0,
+        "exit_z_score": 0.5,
+        "max_net_exposure": max_net_exposure,
+    }
+    validate_strategy_params("Pairs Trading", params)
+    assert is_valid_strategy_params("Pairs Trading", params) is True
+
+
+@pytest.mark.parametrize(
+    ("max_net_exposure", "error_match"),
+    [
+        (-0.01, "between 0.0 and 1.0"),
+        (1.01, "between 0.0 and 1.0"),
+        (float("nan"), "finite"),
+        (float("inf"), "finite"),
+        (float("-inf"), "finite"),
+        (True, "numeric"),
+        (False, "numeric"),
+        ("0.2", "numeric"),
+    ],
+)
+def test_validate_strategy_params_rejects_invalid_max_net_exposure(
+    max_net_exposure: Any, error_match: str
+) -> None:
+    """Verify Pairs Trading rejects out-of-range, non-finite, or non-numeric caps."""
+    params = {
+        "window": 10,
+        "entry_z_score": 2.0,
+        "exit_z_score": 0.5,
+        "max_net_exposure": max_net_exposure,
+    }
+    with pytest.raises(ValueError, match=error_match):
+        validate_strategy_params("Pairs Trading", params)
+    assert is_valid_strategy_params("Pairs Trading", params) is False

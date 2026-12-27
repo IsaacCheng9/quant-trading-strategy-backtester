@@ -9,13 +9,15 @@ import math
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import polars as pl
 
 from quant_trading_strategy_backtester.backtester import (
     Backtester,
     freeze_post_bankruptcy_results,
+    simulate_pairs_positions,
+    simulate_single_asset_positions,
 )
 from quant_trading_strategy_backtester.cointegration import (
     COINTEGRATION_P_VALUE_THRESHOLD,
@@ -73,13 +75,24 @@ class PortfolioPosition:
 
     Attributes:
         signal: Directional position signal (-1.0, 0.0, or 1.0).
-        leg_1_weight: Optional normalised weight for asset 1 in pairs trading.
-        leg_2_weight: Optional normalised weight for asset 2 in pairs trading.
+        leg_1_weight: Optional entry-locked weight for asset 1 in pairs
+            trading.
+        leg_2_weight: Optional entry-locked weight for asset 2 in pairs
+            trading.
+        effective_weight: Optional drifted end-of-fold weight for single-asset
+            positions. Defaults to ``signal`` when omitted.
+        effective_leg_1_weight: Optional drifted end-of-fold weight for asset 1
+            in pairs trading. Defaults to ``leg_1_weight`` when omitted.
+        effective_leg_2_weight: Optional drifted end-of-fold weight for asset 2
+            in pairs trading. Defaults to ``leg_2_weight`` when omitted.
     """
 
     signal: float
     leg_1_weight: float | None = None
     leg_2_weight: float | None = None
+    effective_weight: float | None = None
+    effective_leg_1_weight: float | None = None
+    effective_leg_2_weight: float | None = None
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.signal):
@@ -93,6 +106,46 @@ class PortfolioPosition:
             raise ValueError("PortfolioPosition leg_1_weight must be finite")
         if self.leg_2_weight is not None and not math.isfinite(self.leg_2_weight):
             raise ValueError("PortfolioPosition leg_2_weight must be finite")
+        if (self.effective_leg_1_weight is None) != (
+            self.effective_leg_2_weight is None
+        ):
+            raise ValueError(
+                "PortfolioPosition effective_leg_1_weight and "
+                "effective_leg_2_weight must both be set or both be None"
+            )
+        if self.effective_weight is not None and not math.isfinite(
+            self.effective_weight
+        ):
+            raise ValueError("PortfolioPosition effective_weight must be finite")
+        if self.effective_leg_1_weight is not None and not math.isfinite(
+            self.effective_leg_1_weight
+        ):
+            raise ValueError("PortfolioPosition effective_leg_1_weight must be finite")
+        if self.effective_leg_2_weight is not None and not math.isfinite(
+            self.effective_leg_2_weight
+        ):
+            raise ValueError("PortfolioPosition effective_leg_2_weight must be finite")
+
+        if self.leg_1_weight is not None and self.leg_2_weight is not None:
+            if self.effective_weight is not None:
+                raise ValueError(
+                    "Pairs PortfolioPosition cannot set single-asset effective_weight"
+                )
+            if self.effective_leg_1_weight is None:
+                object.__setattr__(
+                    self, "effective_leg_1_weight", float(self.leg_1_weight)
+                )
+                object.__setattr__(
+                    self, "effective_leg_2_weight", float(self.leg_2_weight)
+                )
+        else:
+            if self.effective_leg_1_weight is not None:
+                raise ValueError(
+                    "Single-asset PortfolioPosition cannot set "
+                    "effective_leg_1_weight or effective_leg_2_weight"
+                )
+            if self.effective_weight is None:
+                object.__setattr__(self, "effective_weight", float(self.signal))
 
 
 def _split_data(
@@ -452,9 +505,266 @@ class _SeededStatefulStrategy(BaseStrategy):
         )
 
 
+_NAN_ROW_KEY = object()
+_STRUCT_ROW_KEY = object()
+_SEQ_ROW_KEY = object()
+
+
+def _normalise_key_value(value: Any) -> Any:
+    """Return a canonical, hashable representation of a Polars cell value."""
+    if isinstance(value, float):
+        if math.isnan(value):
+            return _NAN_ROW_KEY
+        return 0.0 if value == 0.0 else value
+    if isinstance(value, dict):
+        return (
+            _STRUCT_ROW_KEY,
+            tuple(
+                (key, _normalise_key_value(item)) for key, item in sorted(value.items())
+            ),
+        )
+    if isinstance(value, (list, tuple)):
+        return (_SEQ_ROW_KEY, tuple(_normalise_key_value(item) for item in value))
+    return value
+
+
+def _normalise_row_key(row: tuple[Any, ...]) -> tuple[Any, ...]:
+    """Return a hashable row key handling NaN, -0.0, and nested values."""
+    return tuple(_normalise_key_value(value) for value in row)
+
+
+def _finest_time_unit(
+    left_unit: str | None, right_unit: str | None
+) -> Literal["ms", "us", "ns"]:
+    """Return the finest Polars time unit shared by two temporal dtypes."""
+    if left_unit == "ns" or right_unit == "ns":
+        return "ns"
+    if left_unit == "us" or right_unit == "us":
+        return "us"
+    return "ms"
+
+
+def _normalise_dtype_expr(
+    expr: pl.Expr,
+    ctx_dtype: pl.DataType | pl.datatypes.DataTypeClass,
+    val_dtype: pl.DataType | pl.datatypes.DataTypeClass,
+) -> tuple[pl.Expr, pl.Expr, bool]:
+    """Build matching Polars expressions for temporal and nested dtypes.
+
+    Convert temporal leaves (``Datetime``, ``Date``, ``Time``, ``Duration``)
+    to physical integers (or timezone-awareness-tagged strings when naive and
+    aware ``Datetime`` columns are compared) recursively through ``Struct``,
+    ``List``, and ``Array`` containers so ``iter_rows()`` preserves full
+    nanosecond and DST fold precision.
+
+    Args:
+        expr: Base Polars expression (column or nested field/element).
+        ctx_dtype: Data type in ``context_frame``.
+        val_dtype: Data type in ``validation_data``.
+
+    Returns:
+        Tuple of ``(ctx_expr, val_expr, changed)`` where ``changed`` indicates
+        whether either expression transformed a temporal leaf.
+    """
+    if isinstance(ctx_dtype, pl.Datetime) and isinstance(val_dtype, pl.Datetime):
+        common_unit = _finest_time_unit(ctx_dtype.time_unit, val_dtype.time_unit)
+        ctx_phys = expr.dt.cast_time_unit(common_unit).to_physical()
+        val_phys = expr.dt.cast_time_unit(common_unit).to_physical()
+        if (ctx_dtype.time_zone is None) == (val_dtype.time_zone is None):
+            return ctx_phys, val_phys, True
+        ctx_tag = "naive:" if ctx_dtype.time_zone is None else "aware:"
+        val_tag = "naive:" if val_dtype.time_zone is None else "aware:"
+        return (
+            pl.lit(ctx_tag) + ctx_phys.cast(pl.String),
+            pl.lit(val_tag) + val_phys.cast(pl.String),
+            True,
+        )
+    if (ctx_dtype == pl.Date and val_dtype == pl.Date) or (
+        ctx_dtype == pl.Time and val_dtype == pl.Time
+    ):
+        phys = expr.to_physical()
+        return phys, phys, True
+    if isinstance(ctx_dtype, pl.Duration) and isinstance(val_dtype, pl.Duration):
+        common_unit = _finest_time_unit(ctx_dtype.time_unit, val_dtype.time_unit)
+        phys = expr.cast(pl.Duration(common_unit)).to_physical()
+        return phys, phys, True
+    if isinstance(ctx_dtype, pl.Struct) and isinstance(val_dtype, pl.Struct):
+        ctx_fields = {field.name: field.dtype for field in ctx_dtype.fields}
+        val_fields = {field.name: field.dtype for field in val_dtype.fields}
+        if ctx_fields and ctx_fields.keys() == val_fields.keys():
+            ctx_struct_fields: list[pl.Expr] = []
+            val_struct_fields: list[pl.Expr] = []
+            any_changed = False
+            for field_name, ctx_field_dtype in ctx_fields.items():
+                field_ctx, field_val, field_changed = _normalise_dtype_expr(
+                    expr.struct.field(field_name),
+                    ctx_field_dtype,
+                    val_fields[field_name],
+                )
+                ctx_struct_fields.append(field_ctx.alias(field_name))
+                val_struct_fields.append(field_val.alias(field_name))
+                any_changed = any_changed or field_changed
+            if any_changed:
+                ctx_struct = (
+                    pl.when(expr.is_null())
+                    .then(pl.lit(None))
+                    .otherwise(pl.struct(ctx_struct_fields))
+                )
+                val_struct = (
+                    pl.when(expr.is_null())
+                    .then(pl.lit(None))
+                    .otherwise(pl.struct(val_struct_fields))
+                )
+                return ctx_struct, val_struct, True
+    if isinstance(ctx_dtype, (pl.List, pl.Array)) and isinstance(
+        val_dtype, (pl.List, pl.Array)
+    ):
+        inner_ctx, inner_val, inner_changed = _normalise_dtype_expr(
+            pl.element(),
+            cast(pl.DataType, ctx_dtype.inner),
+            cast(pl.DataType, val_dtype.inner),
+        )
+        if inner_changed:
+            ctx_eval = (
+                expr.list.eval(inner_ctx)
+                if isinstance(ctx_dtype, pl.List)
+                else expr.arr.eval(inner_ctx)
+            )
+            val_eval = (
+                expr.list.eval(inner_val)
+                if isinstance(val_dtype, pl.List)
+                else expr.arr.eval(inner_val)
+            )
+            return ctx_eval, val_eval, True
+
+    return expr, expr, False
+
+
+def _prepare_matching_frames(
+    context_frame: pl.DataFrame,
+    validation_data: pl.DataFrame,
+    shared_cols: list[str],
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Project shared columns with physical integers for temporal types.
+
+    Converting Polars temporal columns (including those nested inside
+    ``Struct``, ``List``, and ``Array`` columns) to physical integers avoids
+    Python ``datetime`` truncation of nanoseconds and DST fold collisions in
+    ``iter_rows()``, while aligning compatible time units across both the
+    suffix fast path and fallback subsequence matching.
+
+    Args:
+        context_frame: Context DataFrame to project.
+        validation_data: Validation DataFrame to project.
+        shared_cols: Shared column names present in both DataFrames.
+
+    Returns:
+        Tuple of ``(prepared_context, prepared_validation)`` projected to
+        ``shared_cols``.
+    """
+    ctx_exprs: list[pl.Expr] = []
+    val_exprs: list[pl.Expr] = []
+
+    for col in shared_cols:
+        ctx_expr, val_expr, changed = _normalise_dtype_expr(
+            pl.col(col),
+            context_frame.schema[col],
+            validation_data.schema[col],
+        )
+        ctx_exprs.append(ctx_expr.alias(col) if changed else ctx_expr)
+        val_exprs.append(val_expr.alias(col) if changed else val_expr)
+
+    return context_frame.select(ctx_exprs), validation_data.select(val_exprs)
+
+
+def _resolve_validation_row_indices(
+    context_frame: pl.DataFrame, validation_data: pl.DataFrame
+) -> list[int]:
+    """Resolve exact 0-based row indices in context_frame for validation_data.
+
+    Match on all shared columns between ``validation_data`` and
+    ``context_frame``. Prefer the trailing suffix fast path, then fall back to
+    right-to-left subsequence matching so duplicate rows at a training and
+    validation boundary resolve to the later validation occurrence rather than
+    an earlier training row. If only a subset of validation rows appears in
+    ``context_frame``, match each existing row once without duplicating
+    indices.
+
+    Args:
+        context_frame: Context DataFrame containing at least one column shared
+            with ``validation_data``.
+        validation_data: Validation rows to locate within ``context_frame``.
+
+    Returns:
+        Sorted ascending 0-based row indices into ``context_frame``.
+
+    Raises:
+        ValueError: If no row in ``context_frame`` matches ``validation_data``.
+    """
+    shared_cols = [
+        col for col in validation_data.columns if col in context_frame.columns
+    ]
+    if not shared_cols or context_frame.is_empty() or validation_data.is_empty():
+        raise ValueError("Validation dates produced no backtest results")
+
+    prepared_context, prepared_validation = _prepare_matching_frames(
+        context_frame, validation_data, shared_cols
+    )
+
+    if prepared_context.height >= prepared_validation.height:
+        context_tail = prepared_context.tail(prepared_validation.height)
+        if context_tail.schema == prepared_validation.schema and context_tail.equals(
+            prepared_validation
+        ):
+            start_idx = prepared_context.height - prepared_validation.height
+            return list(range(start_idx, prepared_context.height))
+
+    context_keys = [_normalise_row_key(row) for row in prepared_context.iter_rows()]
+    val_keys = [_normalise_row_key(row) for row in prepared_validation.iter_rows()]
+
+    val_idx = len(val_keys) - 1
+    matched_reversed: list[int] = []
+    for ctx_idx in range(len(context_keys) - 1, -1, -1):
+        if context_keys[ctx_idx] == val_keys[val_idx]:
+            matched_reversed.append(ctx_idx)
+            val_idx -= 1
+            if val_idx < 0:
+                matched_reversed.reverse()
+                return matched_reversed
+
+    indices_by_key: dict[tuple[Any, ...], list[int]] = {}
+    for ctx_idx, key in enumerate(context_keys):
+        indices_by_key.setdefault(key, []).append(ctx_idx)
+
+    partial_matches: list[int] = []
+    upper_bound = len(context_keys)
+    for key in reversed(val_keys):
+        candidates = indices_by_key.get(key)
+        if not candidates:
+            continue
+        chosen_pos = next(
+            (
+                pos
+                for pos in range(len(candidates) - 1, -1, -1)
+                if candidates[pos] < upper_bound
+            ),
+            len(candidates) - 1,
+        )
+        chosen_idx = candidates.pop(chosen_pos)
+        partial_matches.append(chosen_idx)
+        if chosen_idx < upper_bound:
+            upper_bound = chosen_idx
+
+    if not partial_matches:
+        raise ValueError("Validation dates produced no backtest results")
+
+    partial_matches.sort()
+    return partial_matches
+
+
 def _run_seeded_stateful_backtest(
     context_data: pl.DataFrame,
-    validation_data: pl.DataFrame,
+    state_start_index: int,
     strategy_type: str,
     strategy_params: dict[str, Any],
     tickers: str | list[str],
@@ -490,27 +800,6 @@ def _run_seeded_stateful_backtest(
         strategy = MeanReversionStrategy(strategy_params)
         initial_state = prior_position.signal
 
-    if context_data.height >= validation_data.height and context_data.tail(
-        validation_data.height
-    )["Date"].equals(validation_data["Date"]):
-        state_start_index = context_data.height - validation_data.height
-    else:
-        validation_start = validation_data.select(pl.col("Date").min()).item()
-        if validation_start is None:
-            raise ValueError("Validation dates produced no backtest results")
-
-        matching_indices = (
-            context_data.with_row_index("_row_idx")
-            .filter(
-                pl.col("Date")
-                >= pl.lit(validation_start, dtype=context_data["Date"].dtype)
-            )
-            .select("_row_idx")
-        )
-        if matching_indices.is_empty():
-            raise ValueError("Validation dates produced no backtest results")
-
-        state_start_index = int(matching_indices["_row_idx"][0])
     seeded_strategy = _SeededStatefulStrategy(
         strategy,
         initial_state=initial_state,
@@ -525,6 +814,68 @@ def _run_seeded_stateful_backtest(
         tickers=tickers,
     )
     return backtester.run(freeze_post_bankruptcy=False)
+
+
+def _gather_non_contiguous_validation_results(
+    contiguous_frozen: pl.DataFrame,
+    relative_indices: list[int],
+    initial_capital: float,
+) -> pl.DataFrame:
+    """Gather non-contiguous validation rows while preserving omitted wipeouts.
+
+    Args:
+        contiguous_frozen: Contiguous validation span already frozen for
+            post-bankruptcy activity.
+        relative_indices: Sorted 0-based indices into ``contiguous_frozen``.
+        initial_capital: Starting capital for cumulative validation metrics.
+
+    Returns:
+        Gathered validation results with recomputed cumulative columns and
+        preserved bankruptcy attribution if an omitted bar hit zero equity.
+    """
+    gathered = contiguous_frozen[relative_indices]
+    contiguous_cum = contiguous_frozen["cumulative_returns"].cast(pl.Float64).to_list()
+    first_dead_rel_idx = next(
+        (
+            idx
+            for idx, value in enumerate(contiguous_cum)
+            if value is not None and math.isfinite(value) and value <= 0.0
+        ),
+        None,
+    )
+
+    if first_dead_rel_idx is not None and first_dead_rel_idx not in relative_indices:
+        first_dead_pos = next(
+            (
+                pos
+                for pos, rel_idx in enumerate(relative_indices)
+                if rel_idx > first_dead_rel_idx
+            ),
+            None,
+        )
+        if first_dead_pos is not None:
+            # Carry the omitted wipeout bar's return, cost, and turnover
+            # attribution onto the first gathered post-bankruptcy row while
+            # keeping its frozen zero exposures and positions intact.
+            attribution_cols = (
+                "gross_strategy_returns",
+                "transaction_costs",
+                "strategy_returns",
+                "trade_turnover",
+                "pair_turnover",
+            )
+            updates: list[pl.Series] = []
+            for col in attribution_cols:
+                if col not in gathered.columns:
+                    continue
+                values = gathered[col].cast(pl.Float64).to_list()
+                values[first_dead_pos] = contiguous_frozen[col].cast(pl.Float64)[
+                    first_dead_rel_idx
+                ]
+                updates.append(pl.Series(col, values, dtype=pl.Float64))
+            gathered = gathered.with_columns(updates)
+
+    return _reset_cumulative_result_columns(gathered, initial_capital)
 
 
 def evaluate_validation_period(
@@ -571,13 +922,18 @@ def evaluate_validation_period(
     if validation_data.is_empty():
         raise ValueError("Validation data must not be empty")
 
+    # Resolve validation row indices once against context_data so extra columns
+    # such as Volume disambiguate duplicate dates before strategy outputs drop
+    # them.
+    selected_indices = _resolve_validation_row_indices(context_data, validation_data)
+
     if prior_position is not None and strategy_type in (
         "Mean Reversion",
         "Pairs Trading",
     ):
         context_results = _run_seeded_stateful_backtest(
             context_data,
-            validation_data,
+            selected_indices[0],
             strategy_type,
             strategy_params,
             tickers,
@@ -597,32 +953,47 @@ def evaluate_validation_period(
             slippage_bps=slippage_bps,
             freeze_post_bankruptcy=False,
         )
-    if context_results.height >= validation_data.height and context_results.tail(
-        validation_data.height
-    )["Date"].equals(validation_data["Date"]):
-        validation_results = context_results.tail(validation_data.height)
-    else:
-        validation_dates = validation_data.select(pl.col("Date").unique())
-        validation_results = context_results.join(
-            validation_dates, on="Date", how="inner", maintain_order="left"
-        )
-    if validation_results.is_empty():
-        raise ValueError("Validation dates produced no backtest results")
 
+    if context_results.height != context_data.height:
+        selected_indices = _resolve_validation_row_indices(
+            context_results, validation_data
+        )
+
+    reconcile_start = selected_indices[0]
+    reconcile_end = selected_indices[-1] + 1
+    contiguous_slice = context_results.slice(
+        reconcile_start, reconcile_end - reconcile_start
+    )
     if prior_position is not None:
-        validation_results = _reconcile_fold_transition(
-            validation_results,
+        # Replay fixed-share accounting over the contiguous interval from the
+        # seeded boundary through the final selected row before gathering
+        # validation rows so intervening trades are never dropped.
+        contiguous_results = _reconcile_fold_transition(
+            contiguous_slice,
             prior_position,
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
         )
     else:
-        validation_results = _normalise_transition_column_dtypes(validation_results)
+        contiguous_results = _normalise_transition_column_dtypes(contiguous_slice)
 
-    validation_results = _reset_cumulative_result_columns(
-        validation_results,
+    # Establish solvency and post-bankruptcy freezes across the full contiguous
+    # validation interval before gathering non-contiguous rows so an omitted
+    # wipeout bar cannot resurrect the portfolio.
+    contiguous_frozen = _reset_cumulative_result_columns(
+        contiguous_results,
         initial_capital,
     )
+    relative_indices = [idx - reconcile_start for idx in selected_indices]
+    if relative_indices == list(range(contiguous_frozen.height)):
+        validation_results = contiguous_frozen
+    else:
+        validation_results = _gather_non_contiguous_validation_results(
+            contiguous_frozen,
+            relative_indices,
+            initial_capital,
+        )
+
     strategy = create_strategy(strategy_type, strategy_params)
     backtester = Backtester(
         validation_data,
@@ -633,7 +1004,7 @@ def evaluate_validation_period(
         tickers=tickers,
     )
     backtester.results = validation_results
-    include_initial_period = _has_prior_context(context_data, validation_data)
+    include_initial_period = selected_indices[0] > 0
     metrics = backtester.get_performance_metrics(
         include_initial_period=include_initial_period
     )
@@ -659,7 +1030,8 @@ def _extract_closing_position(results: pl.DataFrame) -> PortfolioPosition:
         results: Non-empty backtest results DataFrame.
 
     Returns:
-        The closing signal and optional pairs leg weights.
+        The closing signal, optional pairs target leg weights, and drifted
+        effective weights.
 
     Raises:
         ValueError: If results is empty or lacks a signal column.
@@ -671,13 +1043,36 @@ def _extract_closing_position(results: pl.DataFrame) -> PortfolioPosition:
 
     signal = _finite_float(results["signal"][-1])
     if "leg_1_weight" in results.columns and "leg_2_weight" in results.columns:
+        leg_1_weight = _finite_float(results["leg_1_weight"][-1])
+        leg_2_weight = _finite_float(results["leg_2_weight"][-1])
+        has_effective_legs = (
+            "effective_leg_1_weight" in results.columns
+            and "effective_leg_2_weight" in results.columns
+        )
+        effective_leg_1_weight = (
+            _finite_float(results["effective_leg_1_weight"][-1])
+            if has_effective_legs
+            else leg_1_weight
+        )
+        effective_leg_2_weight = (
+            _finite_float(results["effective_leg_2_weight"][-1])
+            if has_effective_legs
+            else leg_2_weight
+        )
         return PortfolioPosition(
             signal=signal,
-            leg_1_weight=_finite_float(results["leg_1_weight"][-1]),
-            leg_2_weight=_finite_float(results["leg_2_weight"][-1]),
+            leg_1_weight=leg_1_weight,
+            leg_2_weight=leg_2_weight,
+            effective_leg_1_weight=effective_leg_1_weight,
+            effective_leg_2_weight=effective_leg_2_weight,
         )
 
-    return PortfolioPosition(signal=signal)
+    effective_weight = (
+        _finite_float(results["effective_weight"][-1])
+        if "effective_weight" in results.columns
+        else signal
+    )
+    return PortfolioPosition(signal=signal, effective_weight=effective_weight)
 
 
 def _normalise_transition_column_dtypes(results: pl.DataFrame) -> pl.DataFrame:
@@ -691,6 +1086,11 @@ def _normalise_transition_column_dtypes(results: pl.DataFrame) -> pl.DataFrame:
         "pair_turnover",
         "transaction_costs",
         "strategy_returns",
+        "effective_weight",
+        "effective_leg_1_weight",
+        "effective_leg_2_weight",
+        "net_exposure",
+        "gross_exposure",
     )
     casts = [
         pl.col(column).cast(pl.Float64)
@@ -708,11 +1108,13 @@ def _reconcile_fold_transition(
     transaction_cost_bps: float,
     slippage_bps: float,
 ) -> pl.DataFrame:
-    """Reconcile row 0 of validation results against the prior fold position.
+    """Reconcile validation results against the prior fold's drifted position.
 
-    Recompute the fold-boundary bar's overnight gross return from the actual
-    closing position of the previous fold, then charge transition turnover and
-    costs to rebalance into row 0's target position.
+    Reconcile row 0's target signal and leg-weight changes against
+    ``prior_position``, then replay fixed-share accounting across the
+    validation slice from the prior fold's drifted effective weights so
+    carried positions continue seamlessly without a phantom boundary rebalance
+    and subsequent exits or flips unwind the true drifted weights.
 
     Args:
         validation_results: Validation-period backtest results.
@@ -721,7 +1123,7 @@ def _reconcile_fold_transition(
         slippage_bps: Slippage per trade in basis points.
 
     Returns:
-        Validation results with row 0 reconciled and Float64 dtypes preserved.
+        Validation results reconciled with Float64 dtypes preserved.
 
     Raises:
         ValueError: If required columns or pairs leg weights are missing.
@@ -733,7 +1135,12 @@ def _reconcile_fold_transition(
     )
 
     if is_pairs:
-        if prior_position.leg_1_weight is None or prior_position.leg_2_weight is None:
+        if (
+            prior_position.leg_1_weight is None
+            or prior_position.leg_2_weight is None
+            or prior_position.effective_leg_1_weight is None
+            or prior_position.effective_leg_2_weight is None
+        ):
             raise ValueError(
                 "Pairs fold transition requires leg_1_weight and leg_2_weight "
                 "on prior_position"
@@ -759,120 +1166,196 @@ def _reconcile_fold_transition(
                 f"transition: {sorted(missing_columns)}"
             )
 
-        a1_ret = _finite_float(validation_results["asset_1_returns"][0])
-        a2_ret = _finite_float(validation_results["asset_2_returns"][0])
-        gross_ret = (
-            prior_position.leg_1_weight * a1_ret + prior_position.leg_2_weight * a2_ret
+        signals_list = validation_results["signal"].cast(pl.Float64).to_list()
+        pos_changes = validation_results["position_change"].cast(pl.Float64).to_list()
+        leg_1_weights = validation_results["leg_1_weight"].cast(pl.Float64).to_list()
+        leg_2_weights = validation_results["leg_2_weight"].cast(pl.Float64).to_list()
+        leg_1_changes = (
+            validation_results["leg_1_weight_change"].cast(pl.Float64).to_list()
         )
-        if not math.isfinite(gross_ret):
-            gross_ret = 0.0
-
-        pos_change = (
-            _finite_float(validation_results["signal"][0]) - prior_position.signal
+        leg_2_changes = (
+            validation_results["leg_2_weight_change"].cast(pl.Float64).to_list()
         )
-        l1_change = (
-            _finite_float(validation_results["leg_1_weight"][0])
-            - prior_position.leg_1_weight
+        asset_1_rets = validation_results["asset_1_returns"].cast(pl.Float64).to_list()
+        asset_2_rets = validation_results["asset_2_returns"].cast(pl.Float64).to_list()
+
+        pos_changes[0] = _finite_float(signals_list[0]) - prior_position.signal
+        leg_1_changes[0] = _finite_float(leg_1_weights[0]) - prior_position.leg_1_weight
+        leg_2_changes[0] = _finite_float(leg_2_weights[0]) - prior_position.leg_2_weight
+
+        pairs_accounting = simulate_pairs_positions(
+            leg_1_weights,
+            leg_2_weights,
+            leg_1_changes,
+            leg_2_changes,
+            asset_1_rets,
+            asset_2_rets,
+            cost_rate,
+            initial_effective_weights=(
+                prior_position.effective_leg_1_weight,
+                prior_position.effective_leg_2_weight,
+            ),
+            freeze_post_bankruptcy=False,
         )
-        l2_change = (
-            _finite_float(validation_results["leg_2_weight"][0])
-            - prior_position.leg_2_weight
-        )
-        turnover = abs(l1_change) + abs(l2_change)
-        tx_cost = turnover * cost_rate
-        net_ret = gross_ret - tx_cost
 
-        row_updates: dict[str, float] = {
-            "gross_strategy_returns": gross_ret,
-            "position_change": pos_change,
-            "leg_1_weight_change": l1_change,
-            "leg_2_weight_change": l2_change,
-            "trade_turnover": turnover,
-            "transaction_costs": tx_cost,
-            "strategy_returns": net_ret,
-        }
-        if "pair_turnover" in validation_results.columns:
-            row_updates["pair_turnover"] = turnover
-    else:
-        if (
-            prior_position.leg_1_weight is not None
-            or prior_position.leg_2_weight is not None
-        ):
-            raise ValueError(
-                "Single-asset fold transition cannot accept leg_1_weight or "
-                "leg_2_weight on prior_position"
-            )
-        required_columns = {
-            "signal",
-            "asset_returns",
-            "gross_strategy_returns",
-            "position_change",
-            "trade_turnover",
-            "transaction_costs",
-            "strategy_returns",
-        }
-        missing_columns = required_columns - set(validation_results.columns)
-        if missing_columns:
-            raise ValueError(
-                "Validation results missing required columns for fold "
-                f"transition: {sorted(missing_columns)}"
-            )
-
-        asset_ret = _finite_float(validation_results["asset_returns"][0])
-        gross_ret = prior_position.signal * asset_ret
-        if not math.isfinite(gross_ret):
-            gross_ret = 0.0
-
-        pos_change = (
-            _finite_float(validation_results["signal"][0]) - prior_position.signal
-        )
-        turnover = abs(pos_change)
-        tx_cost = turnover * cost_rate
-        net_ret = gross_ret - tx_cost
-
-        row_updates = {
-            "gross_strategy_returns": gross_ret,
-            "position_change": pos_change,
-            "trade_turnover": turnover,
-            "transaction_costs": tx_cost,
-            "strategy_returns": net_ret,
-        }
-
-    is_first_row = pl.int_range(pl.len()) == 0
-    return validation_results.with_columns(
-        [
-            pl.when(is_first_row)
-            .then(pl.lit(value, dtype=pl.Float64))
-            .otherwise(pl.col(column).cast(pl.Float64))
-            .alias(column)
-            for column, value in row_updates.items()
+        updates: list[pl.Series] = [
+            pl.Series(
+                "gross_strategy_returns",
+                pairs_accounting.gross_strategy_returns,
+                dtype=pl.Float64,
+            ),
+            pl.Series("position_change", pos_changes, dtype=pl.Float64),
+            pl.Series("leg_1_weight_change", leg_1_changes, dtype=pl.Float64),
+            pl.Series("leg_2_weight_change", leg_2_changes, dtype=pl.Float64),
+            pl.Series(
+                "trade_turnover",
+                pairs_accounting.trade_turnover,
+                dtype=pl.Float64,
+            ),
+            pl.Series(
+                "transaction_costs",
+                pairs_accounting.transaction_costs,
+                dtype=pl.Float64,
+            ),
+            pl.Series(
+                "strategy_returns",
+                pairs_accounting.strategy_returns,
+                dtype=pl.Float64,
+            ),
         ]
-    )
+        if "pair_turnover" in validation_results.columns:
+            updates.append(
+                pl.Series(
+                    "pair_turnover",
+                    pairs_accounting.trade_turnover,
+                    dtype=pl.Float64,
+                )
+            )
+        if "effective_leg_1_weight" in validation_results.columns:
+            updates.append(
+                pl.Series(
+                    "effective_leg_1_weight",
+                    pairs_accounting.effective_leg_1_weight,
+                    dtype=pl.Float64,
+                )
+            )
+        if "effective_leg_2_weight" in validation_results.columns:
+            updates.append(
+                pl.Series(
+                    "effective_leg_2_weight",
+                    pairs_accounting.effective_leg_2_weight,
+                    dtype=pl.Float64,
+                )
+            )
+        if "net_exposure" in validation_results.columns:
+            updates.append(
+                pl.Series(
+                    "net_exposure",
+                    pairs_accounting.net_exposure,
+                    dtype=pl.Float64,
+                )
+            )
+        if "gross_exposure" in validation_results.columns:
+            updates.append(
+                pl.Series(
+                    "gross_exposure",
+                    pairs_accounting.gross_exposure,
+                    dtype=pl.Float64,
+                )
+            )
+        return validation_results.with_columns(updates)
 
-
-def _has_prior_context(
-    context_data: pl.DataFrame, validation_data: pl.DataFrame
-) -> bool:
-    """Return whether context_data contains rows before validation_data."""
     if (
-        not validation_data.is_empty()
-        and context_data.height > validation_data.height
-        and context_data.tail(validation_data.height)["Date"].equals(
-            validation_data["Date"]
-        )
+        prior_position.leg_1_weight is not None
+        or prior_position.leg_2_weight is not None
     ):
-        return True
+        raise ValueError(
+            "Single-asset fold transition cannot accept leg_1_weight or "
+            "leg_2_weight on prior_position"
+        )
+    required_columns = {
+        "signal",
+        "asset_returns",
+        "gross_strategy_returns",
+        "position_change",
+        "trade_turnover",
+        "transaction_costs",
+        "strategy_returns",
+    }
+    missing_columns = required_columns - set(validation_results.columns)
+    if missing_columns:
+        raise ValueError(
+            "Validation results missing required columns for fold "
+            f"transition: {sorted(missing_columns)}"
+        )
 
-    validation_start = validation_data.select(pl.col("Date").min()).item()
-    if validation_start is None:
-        return False
+    signals_list = validation_results["signal"].cast(pl.Float64).to_list()
+    pos_changes = validation_results["position_change"].cast(pl.Float64).to_list()
+    asset_rets = validation_results["asset_returns"].cast(pl.Float64).to_list()
 
-    return (
-        context_data.filter(
-            pl.col("Date") < pl.lit(validation_start, dtype=context_data["Date"].dtype)
-        ).height
-        > 0
+    pos_changes[0] = _finite_float(signals_list[0]) - prior_position.signal
+    prior_effective_weight = (
+        prior_position.effective_weight
+        if prior_position.effective_weight is not None
+        else prior_position.signal
     )
+    single_accounting = simulate_single_asset_positions(
+        signals_list,
+        pos_changes,
+        asset_rets,
+        cost_rate,
+        initial_effective_weight=prior_effective_weight,
+        freeze_post_bankruptcy=False,
+    )
+
+    single_updates: list[pl.Series] = [
+        pl.Series(
+            "gross_strategy_returns",
+            single_accounting.gross_strategy_returns,
+            dtype=pl.Float64,
+        ),
+        pl.Series("position_change", pos_changes, dtype=pl.Float64),
+        pl.Series(
+            "trade_turnover",
+            single_accounting.trade_turnover,
+            dtype=pl.Float64,
+        ),
+        pl.Series(
+            "transaction_costs",
+            single_accounting.transaction_costs,
+            dtype=pl.Float64,
+        ),
+        pl.Series(
+            "strategy_returns",
+            single_accounting.strategy_returns,
+            dtype=pl.Float64,
+        ),
+    ]
+    if "effective_weight" in validation_results.columns:
+        single_updates.append(
+            pl.Series(
+                "effective_weight",
+                single_accounting.effective_weight,
+                dtype=pl.Float64,
+            )
+        )
+    if "net_exposure" in validation_results.columns:
+        single_updates.append(
+            pl.Series(
+                "net_exposure",
+                single_accounting.net_exposure,
+                dtype=pl.Float64,
+            )
+        )
+    if "gross_exposure" in validation_results.columns:
+        single_updates.append(
+            pl.Series(
+                "gross_exposure",
+                single_accounting.gross_exposure,
+                dtype=pl.Float64,
+            )
+        )
+    return validation_results.with_columns(single_updates)
 
 
 def _reset_cumulative_result_columns(
@@ -891,6 +1374,33 @@ def _optimisation_score(
         return None
 
     return score
+
+
+def _optimisation_rank_key(
+    metrics: dict[str, float], metric_name: str = "Sharpe Ratio"
+) -> tuple[int, float] | None:
+    """Return a rank key ordering solvent runs strictly above bankrupt ones.
+
+    Args:
+        metrics: Performance metrics dictionary for one candidate backtest.
+        metric_name: Primary ranking metric name.
+
+    Returns:
+        A ``(solvency_tier, score)`` tuple where solvent candidates have tier
+        ``1`` and bankrupt candidates have tier ``0``, or ``None`` when a
+        solvent candidate lacks a finite score.
+    """
+    total_return = metrics.get("Total Return")
+    is_bankrupt = (
+        total_return is not None
+        and math.isfinite(total_return)
+        and total_return <= -1.0
+    )
+    score = _optimisation_score(metrics, metric_name)
+    if not is_bankrupt:
+        return (1, score) if score is not None else None
+
+    return (0, score if score is not None else float("-inf"))
 
 
 def count_valid_parameter_combinations(
@@ -1202,7 +1712,7 @@ def optimise_buy_and_hold_ticker(
     """
     best_ticker = None
     best_test_data = None
-    best_total_return = float("-inf")
+    best_rank: tuple[int, float] | None = None
     evaluated_tickers = 0
     total_tickers = len(top_companies)
 
@@ -1252,9 +1762,9 @@ def optimise_buy_and_hold_ticker(
         if train_metrics is None:
             continue
 
-        total_return = _optimisation_score(train_metrics, "Total Return")
-        if total_return is not None and total_return > best_total_return:
-            best_total_return = total_return
+        rank = _optimisation_rank_key(train_metrics, "Total Return")
+        if rank is not None and (best_rank is None or rank > best_rank):
+            best_rank = rank
             best_ticker = ticker
             best_test_data = test_data
 
@@ -1361,7 +1871,7 @@ def optimise_single_ticker_strategy_ticker(
         }
 
     best_ticker = None
-    best_sharpe_ratio = float("-inf")
+    best_rank: tuple[int, float] | None = None
     evaluated_tickers = 0
     total_tickers = len(top_companies)
 
@@ -1421,9 +1931,9 @@ def optimise_single_ticker_strategy_ticker(
         except ValueError:
             continue
 
-        score = _optimisation_score(train_metrics)
-        if score is not None and score > best_sharpe_ratio:
-            best_sharpe_ratio = score
+        rank = _optimisation_rank_key(train_metrics)
+        if rank is not None and (best_rank is None or rank > best_rank):
+            best_rank = rank
             best_ticker = ticker
 
     if status_callback is not None:
@@ -1477,7 +1987,7 @@ def optimise_strategy_params(
     """
     best_params = None
     best_metrics = None
-    best_sharpe_ratio = float("-inf")
+    best_rank: tuple[int, float] | None = None
 
     param_combinations = _valid_parameter_combinations(strategy_type, parameter_ranges)
     total_combinations = len(param_combinations)
@@ -1517,9 +2027,9 @@ def optimise_strategy_params(
             slippage_bps=slippage_bps,
         )
 
-        score = _optimisation_score(metrics)
-        if score is not None and score > best_sharpe_ratio:
-            best_sharpe_ratio = score
+        rank = _optimisation_rank_key(metrics)
+        if rank is not None and (best_rank is None or rank > best_rank):
+            best_rank = rank
             best_params = current_params
             best_metrics = metrics
 
@@ -1612,7 +2122,7 @@ def optimise_pairs_trading_tickers(
     best_params = None
     best_context_data = None
     best_test_data = None
-    best_sharpe_ratio = float("-inf")
+    best_rank: tuple[int, float] | None = None
     evaluated_pairs = 0
 
     parameter_combinations = 0
@@ -1754,9 +2264,9 @@ def optimise_pairs_trading_tickers(
                 continue
             current_params = strategy_params
 
-        score = _optimisation_score(train_metrics)
-        if score is not None and score > best_sharpe_ratio:
-            best_sharpe_ratio = score
+        rank = _optimisation_rank_key(train_metrics)
+        if rank is not None and (best_rank is None or rank > best_rank):
+            best_rank = rank
             best_pair = (ticker1, ticker2)
             best_params = current_params
             best_context_data = data
@@ -1962,7 +2472,8 @@ def walk_forward_optimise(
         test_data = data[train_end:test_end]
 
         # Grid search on training data.
-        best_sharpe = float("-inf")
+        best_rank: tuple[int, float] | None = None
+        best_sharpe = float("nan")
         best_params: dict[str, int | float] | None = None
         for combo_idx, current_params in enumerate(param_combinations):
             if progress_callback is not None:
@@ -1982,9 +2493,10 @@ def walk_forward_optimise(
                 transaction_cost_bps=transaction_cost_bps,
                 slippage_bps=slippage_bps,
             )
-            score = _optimisation_score(metrics)
-            if score is not None and score > best_sharpe:
-                best_sharpe = score
+            rank = _optimisation_rank_key(metrics)
+            if rank is not None and (best_rank is None or rank > best_rank):
+                best_rank = rank
+                best_sharpe = float(metrics.get("Sharpe Ratio", float("nan")))
                 best_params = current_params
 
         if best_params is None:

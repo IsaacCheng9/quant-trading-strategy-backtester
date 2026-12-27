@@ -687,3 +687,112 @@ def test_pairs_trading_tight_spread_and_degenerate_window_edge_cases() -> None:
     assert null_signals["z_score"][20] == 0.0
     assert null_signals["spread_std"][20 + window] is not None
     assert float(null_signals["spread_std"][20 + window]) > 0.0
+
+
+def test_pairs_trading_max_net_exposure_zero_produces_dollar_neutral_weights() -> None:
+    """Verify max_net_exposure=0.0 enforces exact (+/-0.5, -/+0.5) weights."""
+    strategy = PairsTradingStrategy(
+        {
+            "window": 10,
+            "entry_z_score": 2.0,
+            "exit_z_score": 0.5,
+            "max_net_exposure": 0.0,
+        }
+    )
+    assert strategy.max_net_exposure == 0.0
+
+    # Asymmetric notionals: leg_1=400 vs leg_2=2.0*50=100 (raw weights 0.8, -0.2).
+    indicators = _make_indicator_frame(
+        z_scores=[0.0, -2.5, -1.5, 2.5, 1.5, 0.0],
+        close_1=[400.0] * 6,
+        close_2=[50.0] * 6,
+        hedge_ratios=[2.0] * 6,
+    )
+    signals, w1, w2 = strategy._generate_stateful_signals(indicators)
+
+    assert signals == [0.0, 1.0, 1.0, -1.0, -1.0, 0.0]
+    assert w1 == pytest.approx([0.0, 0.5, 0.5, -0.5, -0.5, 0.0])
+    assert w2 == pytest.approx([0.0, -0.5, -0.5, 0.5, 0.5, 0.0])
+
+
+def test_pairs_trading_max_net_exposure_cap_clamps_preserving_signs_and_gross() -> None:
+    """Verify max_net_exposure clamps excessive net exposure and keeps gross=1."""
+    capped = PairsTradingStrategy(
+        {
+            "window": 10,
+            "entry_z_score": 2.0,
+            "exit_z_score": 0.5,
+            "max_net_exposure": 0.2,
+        }
+    )
+    uncapped = PairsTradingStrategy(
+        {"window": 10, "entry_z_score": 2.0, "exit_z_score": 0.5}
+    )
+    cap_one = PairsTradingStrategy(
+        {
+            "window": 10,
+            "entry_z_score": 2.0,
+            "exit_z_score": 0.5,
+            "max_net_exposure": 1.0,
+        }
+    )
+
+    # Row 1: long entry with raw (+0.8, -0.2), net=+0.6 -> clamped to (+0.6, -0.4).
+    # Row 2: flip to short with raw (-0.2, +0.8), net=+0.6 -> clamped to (-0.4, +0.6).
+    # Row 3: flip to long with raw (+0.2, -0.8), net=-0.6 -> clamped to (+0.4, -0.6).
+    # Row 4: flip to short with raw (-0.55, +0.45), |net|=0.1 <= 0.2 -> unchanged.
+    indicators = _make_indicator_frame(
+        z_scores=[0.0, -2.5, 2.5, -2.5, 2.5, 0.0],
+        close_1=[100.0, 400.0, 20.0, 20.0, 55.0, 100.0],
+        close_2=[50.0, 50.0, 40.0, 40.0, 45.0, 50.0],
+        hedge_ratios=[2.0, 2.0, 2.0, 2.0, 1.0, 2.0],
+    )
+
+    signals, w1, w2 = capped._generate_stateful_signals(indicators)
+    assert signals == [0.0, 1.0, -1.0, 1.0, -1.0, 0.0]
+    assert w1 == pytest.approx([0.0, 0.6, -0.4, 0.4, -0.55, 0.0])
+    assert w2 == pytest.approx([0.0, -0.4, 0.6, -0.6, 0.45, 0.0])
+
+    for sig, leg_1, leg_2 in zip(signals, w1, w2, strict=True):
+        if sig == 0.0:
+            assert leg_1 == 0.0 and leg_2 == 0.0
+        else:
+            assert abs(leg_1) + abs(leg_2) == pytest.approx(1.0)
+            assert abs(leg_1 + leg_2) <= 0.2 + 1e-12
+            assert leg_1 * sig > 0.0
+            assert leg_2 * sig < 0.0
+
+    # max_net_exposure=1.0 preserves uncapped OLS weights identically.
+    assert uncapped._generate_stateful_signals(indicators) == (
+        cap_one._generate_stateful_signals(indicators)
+    )
+
+
+def test_pairs_trading_max_net_exposure_preserves_second_leg_scale_invariance() -> None:
+    """Verify capped pairs entry weights remain invariant to Close_2 scaling."""
+    data = _make_shocked_pair_data(num_days=80)
+    scaled_data = data.with_columns((pl.col("Close_2") * 10.0).alias("Close_2"))
+    params = {
+        "window": 10,
+        "entry_z_score": 1.5,
+        "exit_z_score": 0.5,
+        "max_net_exposure": 0.15,
+    }
+
+    base_signals = PairsTradingStrategy(params).generate_signals(data)
+    scaled_signals = PairsTradingStrategy(params).generate_signals(scaled_data)
+
+    assert base_signals["signal"].to_list() == scaled_signals["signal"].to_list()
+    assert base_signals["leg_1_weight"].to_list() == pytest.approx(
+        scaled_signals["leg_1_weight"].to_list()
+    )
+    assert base_signals["leg_2_weight"].to_list() == pytest.approx(
+        scaled_signals["leg_2_weight"].to_list()
+    )
+    active = base_signals.filter(pl.col("signal") != 0.0)
+    assert active.height > 0
+    for w1, w2 in zip(
+        active["leg_1_weight"].to_list(), active["leg_2_weight"].to_list(), strict=True
+    ):
+        assert abs(w1 + w2) <= 0.15 + 1e-12
+        assert abs(w1) + abs(w2) == pytest.approx(1.0)
