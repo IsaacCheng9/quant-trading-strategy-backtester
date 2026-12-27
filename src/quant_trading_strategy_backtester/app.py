@@ -10,12 +10,13 @@ For instructions on how to run the application, refer to the README.md.
 """
 
 import datetime
+import functools
 import ipaddress
 import json
 import math
 import os
 import time
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -31,13 +32,20 @@ from quant_trading_strategy_backtester.benchmark import (
 )
 from quant_trading_strategy_backtester.cointegration import evaluate_cointegration
 from quant_trading_strategy_backtester.data import (
+    clear_sp500_cik_cache,
+    extract_pair_close_data,
     get_full_company_name,
+    get_last_sp500_constituents,
     get_sp500_company_ciks,
     get_top_sp500_companies,
     is_same_company,
     load_yfinance_data_many_tickers,
     load_yfinance_data_one_ticker,
     load_yfinance_data_two_tickers,
+    normalise_yfinance_ticker,
+)
+from quant_trading_strategy_backtester.optimiser import (
+    TRAIN_RATIO as DEFAULT_TRAIN_RATIO,
 )
 from quant_trading_strategy_backtester.optimiser import (
     WALK_FORWARD_FOLDS,
@@ -88,6 +96,8 @@ from quant_trading_strategy_backtester.visualisation import (
 )
 
 HISTORICAL_RESULTS_LIMIT = 25
+MARKET_DATA_CACHE_TTL_SECONDS = 3600
+STATIC_METADATA_CACHE_TTL_SECONDS = 86400
 _STREAMLIT_CLOUD_MOUNT_DIR = Path("/mount/src")
 _STREAMLIT_CLOUD_HOME_DIRS = frozenset({"/home/appuser", "/home/adminuser"})
 _LOCALHOST_HOSTNAMES = frozenset({"localhost", "localhost."})
@@ -95,6 +105,28 @@ _LOCALHOST_HOSTNAMES = frozenset({"localhost", "localhost."})
 _ACTIVE_UI_LOG: ContextVar[list[tuple[str, Any]] | None] = ContextVar(
     "_ACTIVE_UI_LOG", default=None
 )
+_ACTIVE_PAIR_BATCH_CAPTURE: ContextVar[list[pl.DataFrame] | None] = ContextVar(
+    "_ACTIVE_PAIR_BATCH_CAPTURE", default=None
+)
+_ACTIVE_FAILED_COMPANY_LOOKUPS: ContextVar[set[str] | None] = ContextVar(
+    "_ACTIVE_FAILED_COMPANY_LOOKUPS", default=None
+)
+
+
+@contextmanager
+def _failed_company_lookup_scope() -> Generator[set[str]]:
+    """Scope failed company-name memoisation to a single selection run."""
+    existing = _ACTIVE_FAILED_COMPANY_LOOKUPS.get()
+    if existing is not None:
+        yield existing
+        return
+
+    failed: set[str] = set()
+    token = _ACTIVE_FAILED_COMPANY_LOOKUPS.set(failed)
+    try:
+        yield failed
+    finally:
+        _ACTIVE_FAILED_COMPANY_LOOKUPS.reset(token)
 
 
 class _BacktestRunBundle(TypedDict):
@@ -218,6 +250,124 @@ def _has_valid_two_ticker_frame(df: pl.DataFrame) -> bool:
     return bool(df.select((expr_1 & expr_2).all()).item())
 
 
+def _has_valid_batch_ticker_column(df: pl.DataFrame, col: str) -> bool:
+    """Return True if a batch column has valid positive finite close prices.
+
+    Allow legitimate null exchange-calendar gaps, while rejecting missing,
+    non-numeric, all-null, NaN, infinite, or non-positive values.
+    """
+    if df.is_empty() or col not in df.columns:
+        return False
+    series = df[col]
+    dtype = series.dtype
+    if not dtype.is_numeric():
+        return False
+    non_null = series.drop_nulls()
+    if non_null.is_empty():
+        return False
+    if dtype.is_float():
+        return (non_null.is_finite() & (non_null > 0.0)).all()
+    return (non_null > 0).all()
+
+
+def _has_valid_many_ticker_frame(
+    df: pl.DataFrame,
+    requested_tickers: Sequence[str],
+) -> bool:
+    """Return True if df is a complete, valid multi-ticker batch frame."""
+    normalised = tuple(
+        dict.fromkeys(
+            cleaned
+            for ticker in requested_tickers
+            if (cleaned := ticker.strip().upper())
+        )
+    )
+    if not normalised or df.is_empty() or not _has_valid_date_column(df):
+        return False
+    return all(_has_valid_batch_ticker_column(df, ticker) for ticker in normalised)
+
+
+def _sanitise_many_ticker_result(
+    result: pl.DataFrame,
+    requested_tickers: Sequence[str],
+) -> pl.DataFrame:
+    """Drop ticker columns with corrupt training prices without look-ahead.
+
+    Validate each requested ticker column strictly on the training-period
+    prefix (matching the 70% unique-date split boundary) so held-out
+    validation corruption never alters training-period winner selection.
+    """
+    if result.is_empty() or not _has_valid_date_column(result):
+        return pl.DataFrame()
+
+    normalised_tickers = tuple(
+        dict.fromkeys(
+            cleaned
+            for ticker in requested_tickers
+            if (cleaned := ticker.strip().upper())
+        )
+    )
+    if not normalised_tickers:
+        return pl.DataFrame()
+
+    unique_dates = result["Date"].dt.date().unique().sort()
+    split_idx = int(len(unique_dates) * DEFAULT_TRAIN_RATIO)
+    if split_idx > 0:
+        cutoff_date = unique_dates[split_idx]
+        training_rows = result.filter(pl.col("Date").dt.date() < cutoff_date)
+    else:
+        training_rows = result
+
+    valid_columns = [
+        ticker
+        for ticker in normalised_tickers
+        if _has_valid_batch_ticker_column(training_rows, ticker)
+    ]
+    if not valid_columns:
+        return pl.DataFrame()
+
+    return result.select(["Date", *valid_columns])
+
+
+def _valid_company_name(name: str | None, ticker: str) -> str | None:
+    """Return a stripped resolved company name, or None on missing/fallback."""
+    if not isinstance(name, str):
+        return None
+    cleaned = name.strip()
+    normalised_ticker = ticker.strip().upper()
+    if not cleaned or cleaned.upper() == normalised_ticker:
+        return None
+    return cleaned
+
+
+class _EmptyCachedResultError(Exception):
+    """Signal an empty or invalid loader output that must not be cached."""
+
+    def __init__(self, value: Any) -> None:
+        super().__init__("Refusing to cache empty or invalid loader result")
+        self.value = value
+
+
+class _CachedCall[**P, R]:
+    """Wrap a cached loader callable while exposing a compatible .clear()."""
+
+    def __init__(
+        self,
+        func: Callable[P, R],
+        clear_fn: Callable[..., None],
+    ) -> None:
+        self._func = func
+        self._clear_fn = clear_fn
+        functools.update_wrapper(self, func)
+
+    def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:
+        return self._func(*args, **kwargs)
+
+    def clear(self, *args: Any, **kwargs: Any) -> None:
+        """Evict cached entries for the wrapped loader."""
+        self._clear_fn(*args, **kwargs)
+
+
 def _has_held_out_validation_rows(
     data: pl.DataFrame,
     cutoff_date: datetime.date | None,
@@ -244,68 +394,280 @@ def _clear_ticker_download_cache(
         _cached_load_yfinance_data_one_ticker.clear(tickers, start_date, end_date)
 
 
-@st.cache_data
-def _cached_load_yfinance_data_one_ticker(
-    ticker: str, start_date: datetime.date, end_date: datetime.date
+@st.cache_data(ttl=MARKET_DATA_CACHE_TTL_SECONDS, max_entries=128)
+def _load_yfinance_data_one_ticker_cached_impl(
+    ticker: str,
+    start_date: datetime.date,
+    end_date: datetime.date,
 ) -> pl.DataFrame:
-    """Cache single-ticker Yahoo Finance downloads across Streamlit reruns."""
-    return load_yfinance_data_one_ticker(ticker, start_date, end_date)
+    """Cache valid single-ticker Yahoo Finance downloads across reruns."""
+    result = load_yfinance_data_one_ticker(ticker, start_date, end_date)
+    if not _has_valid_one_ticker_frame(result):
+        raise _EmptyCachedResultError(result)
+    return result
 
 
-@st.cache_data
-def _cached_load_yfinance_data_two_tickers(
+def _load_yfinance_data_one_ticker_uncached_empty(
+    ticker: str,
+    start_date: datetime.date,
+    end_date: datetime.date,
+) -> pl.DataFrame:
+    """Return single-ticker data without caching empty or invalid frames."""
+    try:
+        return _load_yfinance_data_one_ticker_cached_impl(ticker, start_date, end_date)
+    except _EmptyCachedResultError as exc:
+        return cast(pl.DataFrame, exc.value)
+
+
+_cached_load_yfinance_data_one_ticker = _CachedCall(
+    _load_yfinance_data_one_ticker_uncached_empty,
+    _load_yfinance_data_one_ticker_cached_impl.clear,
+)
+
+
+@st.cache_data(ttl=MARKET_DATA_CACHE_TTL_SECONDS, max_entries=128)
+def _load_yfinance_data_two_tickers_cached_impl(
     ticker1: str,
     ticker2: str,
     start_date: datetime.date,
     end_date: datetime.date,
 ) -> pl.DataFrame:
-    """Cache two-ticker Yahoo Finance downloads across Streamlit reruns."""
-    return load_yfinance_data_two_tickers(ticker1, ticker2, start_date, end_date)
+    """Cache valid two-ticker Yahoo Finance downloads across reruns."""
+    result = load_yfinance_data_two_tickers(ticker1, ticker2, start_date, end_date)
+    if not _has_valid_two_ticker_frame(result):
+        raise _EmptyCachedResultError(result)
+    return result
 
 
-@st.cache_data
-def _cached_load_yfinance_data_many_tickers(
+def _load_yfinance_data_two_tickers_uncached_empty(
+    ticker1: str,
+    ticker2: str,
+    start_date: datetime.date,
+    end_date: datetime.date,
+) -> pl.DataFrame:
+    """Return two-ticker data without caching empty or invalid frames."""
+    try:
+        return _load_yfinance_data_two_tickers_cached_impl(
+            ticker1, ticker2, start_date, end_date
+        )
+    except _EmptyCachedResultError as exc:
+        return cast(pl.DataFrame, exc.value)
+
+
+_cached_load_yfinance_data_two_tickers = _CachedCall(
+    _load_yfinance_data_two_tickers_uncached_empty,
+    _load_yfinance_data_two_tickers_cached_impl.clear,
+)
+
+
+@st.cache_data(ttl=MARKET_DATA_CACHE_TTL_SECONDS, max_entries=32)
+def _load_yfinance_data_many_tickers_cached_impl(
+    tickers: tuple[str, ...],
+    start_date: datetime.date,
+    end_date: datetime.date,
+) -> pl.DataFrame:
+    """Cache complete, valid batched multi-ticker Yahoo Finance downloads."""
+    result = load_yfinance_data_many_tickers(tickers, start_date, end_date)
+    if not _has_valid_many_ticker_frame(result, tickers):
+        raise _EmptyCachedResultError(result)
+    return result
+
+
+def _load_yfinance_data_many_tickers_uncached_empty(
     tickers: Sequence[str],
     start_date: datetime.date,
     end_date: datetime.date,
 ) -> pl.DataFrame:
-    """Cache batched multi-ticker Yahoo Finance downloads across reruns."""
-    return load_yfinance_data_many_tickers(tickers, start_date, end_date)
+    """Return multi-ticker data without caching incomplete or corrupt batches."""
+    normalised_tickers = tuple(
+        dict.fromkeys(
+            cleaned for ticker in tickers if (cleaned := ticker.strip().upper())
+        )
+    )
+    try:
+        result = _load_yfinance_data_many_tickers_cached_impl(
+            normalised_tickers, start_date, end_date
+        )
+    except _EmptyCachedResultError as exc:
+        return _sanitise_many_ticker_result(
+            cast(pl.DataFrame, exc.value), normalised_tickers
+        )
+
+    captured_batches = _ACTIVE_PAIR_BATCH_CAPTURE.get()
+    if captured_batches is not None:
+        captured_batches.append(result)
+    return result
 
 
-@st.cache_data
-def _cached_get_top_sp500_companies(
+_cached_load_yfinance_data_many_tickers = _CachedCall(
+    _load_yfinance_data_many_tickers_uncached_empty,
+    _load_yfinance_data_many_tickers_cached_impl.clear,
+)
+
+
+@st.cache_data(ttl=MARKET_DATA_CACHE_TTL_SECONDS, max_entries=4)
+def _get_all_sp500_companies_cached_impl(
+    _min_companies: int = 1,
+) -> list[tuple[str, float]]:
+    """Cache the full S&P 500 market-cap ranking only when complete."""
+    clear_sp500_cik_cache()
+    _cached_get_sp500_company_ciks.clear()
+    companies = get_top_sp500_companies(0)
+    expected_constituents = get_last_sp500_constituents()
+    normalised_companies = {ticker.strip().upper() for ticker, _ in companies}
+    normalised_expected = {ticker.strip().upper() for ticker in expected_constituents}
+    if (
+        len(companies) < _min_companies
+        or not normalised_expected
+        or normalised_companies != normalised_expected
+    ):
+        raise _EmptyCachedResultError(companies)
+    return companies
+
+
+def _get_top_sp500_companies_uncached_empty(
     num_companies: int,
 ) -> list[tuple[str, float]]:
-    """Cache top S&P 500 market-cap rankings across Streamlit reruns."""
-    return get_top_sp500_companies(num_companies)
+    """Return top S&P 500 companies without caching incomplete rankings."""
+    if num_companies < 0:
+        raise ValueError("num_companies must be non-negative")
+    try:
+        companies = _get_all_sp500_companies_cached_impl(
+            _min_companies=max(num_companies, 1)
+        )
+    except _EmptyCachedResultError as exc:
+        companies = cast(list[tuple[str, float]], exc.value)
+    return companies[:num_companies] if num_companies > 0 else list(companies)
 
 
-@st.cache_data
-def _cached_get_full_company_name(ticker: str) -> str | None:
-    """Cache Yahoo Finance company name lookups across Streamlit reruns."""
-    return get_full_company_name(ticker)
+_cached_get_top_sp500_companies = _CachedCall(
+    _get_top_sp500_companies_uncached_empty,
+    _get_all_sp500_companies_cached_impl.clear,
+)
 
 
-@st.cache_data
-def _cached_get_sp500_company_ciks() -> dict[str, str]:
-    """Cache Wikipedia S&P 500 ticker-to-CIK mappings across reruns."""
-    return get_sp500_company_ciks()
+@st.cache_data(ttl=STATIC_METADATA_CACHE_TTL_SECONDS, max_entries=512)
+def _get_full_company_name_cached_impl(ticker: str) -> str:
+    """Cache resolved Yahoo Finance company names across Streamlit reruns."""
+    raw_name = get_full_company_name(ticker)
+    resolved = _valid_company_name(raw_name, ticker)
+    if resolved is None:
+        raise _EmptyCachedResultError(raw_name)
+    return resolved
+
+
+def _get_full_company_name_uncached_empty(ticker: str) -> str | None:
+    """Return a company name without caching failed or fallback lookups."""
+    normalised = ticker.strip().upper()
+    if not normalised:
+        return None
+    try:
+        return _get_full_company_name_cached_impl(normalised)
+    except _EmptyCachedResultError as exc:
+        return cast(str | None, exc.value)
+
+
+_cached_get_full_company_name = _CachedCall(
+    _get_full_company_name_uncached_empty,
+    _get_full_company_name_cached_impl.clear,
+)
+
+
+@st.cache_data(ttl=STATIC_METADATA_CACHE_TTL_SECONDS, max_entries=4)
+def _get_sp500_company_ciks_cached_impl() -> dict[str, str]:
+    """Cache non-empty Wikipedia S&P 500 ticker-to-CIK mappings."""
+    ciks = get_sp500_company_ciks(force_refresh=True)
+    if not ciks:
+        raise _EmptyCachedResultError({})
+    return ciks
+
+
+def _get_sp500_company_ciks_uncached_empty() -> dict[str, str]:
+    """Return cached S&P 500 CIKs without retaining transient empty results."""
+    try:
+        return _get_sp500_company_ciks_cached_impl()
+    except _EmptyCachedResultError:
+        return {}
+
+
+def _clear_sp500_company_ciks_cache(*args: Any, **kwargs: Any) -> None:
+    """Clear both Streamlit and data-module S&P 500 CIK caches."""
+    _get_sp500_company_ciks_cached_impl.clear(*args, **kwargs)
+    clear_sp500_cik_cache()
+
+
+_cached_get_sp500_company_ciks = _CachedCall(
+    _get_sp500_company_ciks_uncached_empty,
+    _clear_sp500_company_ciks_cache,
+)
 
 
 def _get_sp500_company_ciks_cached() -> dict[str, str]:
     """Return cached S&P 500 CIKs without retaining transient empty results."""
-    ciks = _cached_get_sp500_company_ciks()
-    if not ciks:
-        _cached_get_sp500_company_ciks.clear()
-    return ciks
+    return _cached_get_sp500_company_ciks()
 
 
-@st.cache_data
-def _cached_is_same_company(ticker1: str, ticker2: str) -> bool:
-    """Cache same-company checks across Streamlit reruns."""
-    company_ciks = _get_sp500_company_ciks_cached()
-    return is_same_company(ticker1, ticker2, company_ciks=company_ciks)
+def _lookup_cik_in_mapping(
+    company_ciks: Mapping[str, str],
+    ticker: str,
+) -> str | None:
+    """Look up a ticker's CIK using stripped and Yahoo-normalised keys."""
+    stripped = ticker.strip().upper()
+    if stripped in company_ciks:
+        return company_ciks[stripped]
+    return company_ciks.get(normalise_yfinance_ticker(stripped))
+
+
+def _lookup_company_name_for_identity(ticker: str) -> str | None:
+    """Resolve a ticker's company name while memoising per-run failures."""
+    normalised = ticker.strip().upper()
+    if not normalised:
+        return None
+
+    failed_lookups = _ACTIVE_FAILED_COMPANY_LOOKUPS.get()
+    if failed_lookups is not None and normalised in failed_lookups:
+        return None
+
+    resolved = _valid_company_name(
+        _cached_get_full_company_name(normalised), normalised
+    )
+    if resolved is None:
+        if failed_lookups is not None:
+            failed_lookups.add(normalised)
+        return None
+    return resolved
+
+
+def _is_same_company_uncached(ticker1: str, ticker2: str) -> bool:
+    """Determine whether two tickers represent the same underlying company."""
+    t1 = ticker1.strip().upper()
+    t2 = ticker2.strip().upper()
+    if not t1 or not t2:
+        return False
+    if t1 == t2:
+        return True
+
+    company_ciks = _cached_get_sp500_company_ciks()
+    cik1 = _lookup_cik_in_mapping(company_ciks, t1)
+    cik2 = _lookup_cik_in_mapping(company_ciks, t2)
+    if cik1 is not None and cik2 is not None:
+        return is_same_company(t1, t2, company_ciks=company_ciks)
+
+    name1 = _lookup_company_name_for_identity(t1)
+    name2 = _lookup_company_name_for_identity(t2)
+    return bool(name1 and name2 and name1.lower() == name2.lower())
+
+
+def _clear_same_company_caches(*_args: Any, **_kwargs: Any) -> None:
+    """Clear CIK and company-name caches backing same-company checks."""
+    _cached_get_sp500_company_ciks.clear()
+    _cached_get_full_company_name.clear()
+
+
+_cached_is_same_company = _CachedCall(
+    _is_same_company_uncached,
+    _clear_same_company_caches,
+)
 
 
 @contextmanager
@@ -349,7 +711,7 @@ def _run_optimisation_with_ui(
     st.info("Optimising strategy. This may take a while...")
     start_time = time.time()
 
-    with _streamlit_progress() as progress_callback:
+    with _failed_company_lookup_scope(), _streamlit_progress() as progress_callback:
         optimised_params, metrics = run_optimisation(
             data,
             strategy_type,
@@ -412,7 +774,7 @@ def _run_walk_forward_optimisation_with_ui(
     return best_params, stitched_results, stitched_metrics
 
 
-@st.cache_data
+@st.cache_data(max_entries=128)
 def _cached_run_backtest(
     data: pl.DataFrame,
     strategy_type: str,
@@ -434,7 +796,7 @@ def _cached_run_backtest(
     )
 
 
-@st.cache_data
+@st.cache_data(max_entries=128)
 def _cached_evaluate_validation_period(
     context_data: pl.DataFrame,
     validation_data: pl.DataFrame,
@@ -1014,28 +1376,39 @@ def prepare_pairs_trading_strategy_with_optimisation(
             cutoff_callback(cutoff_date)
 
     # Optimise ticker pair selection and strategy parameters.
-    with _streamlit_progress() as progress_callback:
-        ticker, selected_strategy_params, _ = optimise_pairs_trading_tickers(
-            top_companies,
-            start_date,
-            end_date,
-            strategy_params,
-            optimise,
-            progress_callback=progress_callback,
-            status_callback=_display_status_message,
-            load_many_tickers=_cached_load_yfinance_data_many_tickers,
-            same_company_check=_cached_is_same_company,
-            initial_capital=initial_capital,
-            transaction_cost_bps=transaction_cost_bps,
-            slippage_bps=slippage_bps,
-            cutoff_callback=_capture_cutoff,
-        )
+    captured_pair_batches: list[pl.DataFrame] = []
+    pair_batch_token = _ACTIVE_PAIR_BATCH_CAPTURE.set(captured_pair_batches)
+    try:
+        with _failed_company_lookup_scope(), _streamlit_progress() as progress_callback:
+            ticker, selected_strategy_params, _ = optimise_pairs_trading_tickers(
+                top_companies,
+                start_date,
+                end_date,
+                strategy_params,
+                optimise,
+                progress_callback=progress_callback,
+                status_callback=_display_status_message,
+                load_many_tickers=_cached_load_yfinance_data_many_tickers,
+                same_company_check=_cached_is_same_company,
+                initial_capital=initial_capital,
+                transaction_cost_bps=transaction_cost_bps,
+                slippage_bps=slippage_bps,
+                cutoff_callback=_capture_cutoff,
+            )
+    finally:
+        _ACTIVE_PAIR_BATCH_CAPTURE.reset(pair_batch_token)
     ticker1, ticker2 = ticker
 
-    # Load historical data for the selected pair.
-    data = _cached_load_yfinance_data_two_tickers(
-        ticker1, ticker2, start_date, end_date
+    # Reuse the validated pair batch when available; otherwise download cleanly.
+    data = (
+        extract_pair_close_data(captured_pair_batches[-1], ticker1, ticker2)
+        if captured_pair_batches
+        else pl.DataFrame()
     )
+    if not _has_valid_two_ticker_frame(data):
+        data = _cached_load_yfinance_data_two_tickers(
+            ticker1, ticker2, start_date, end_date
+        )
     ticker_display = f"{ticker1} vs. {ticker2}"
     strategy_params = selected_strategy_params
     if not _has_valid_two_ticker_frame(data) or not _has_held_out_validation_rows(
@@ -1595,6 +1968,7 @@ def _execute_active_config(
 
     ui_events: list[tuple[str, Any]] = []
     log_token = _ACTIVE_UI_LOG.set(ui_events)
+    failed_lookups_token = _ACTIVE_FAILED_COMPANY_LOOKUPS.set(set())
     try:
         walk_forward_oos: tuple[pl.DataFrame, dict[str, float]] | None = None
         selection_cutoff_date: datetime.date | None = None
@@ -1780,6 +2154,7 @@ def _execute_active_config(
             "ui_events": tuple(ui_events),
         }
     finally:
+        _ACTIVE_FAILED_COMPANY_LOOKUPS.reset(failed_lookups_token)
         _ACTIVE_UI_LOG.reset(log_token)
 
 
