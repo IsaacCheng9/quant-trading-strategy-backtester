@@ -3,13 +3,24 @@ Contains functions to display backtest results using Streamlit and Plotly.
 """
 
 import math
-from typing import Any
+from collections.abc import Mapping
+from typing import Any, cast
 
 import plotly.graph_objects as go
 import polars as pl
 import streamlit as st
 
 from quant_trading_strategy_backtester.backtester import build_trade_ledger
+
+_PARAM_LABELS: dict[str, str] = {
+    "short_window": "Short Window",
+    "long_window": "Long Window",
+    "window": "Window",
+    "std_dev": "Standard Deviation",
+    "entry_z_score": "Entry Z-Score",
+    "exit_z_score": "Exit Z-Score",
+}
+_HEATMAP_METRIC_KEYS = frozenset({"Total Return", "Sharpe Ratio"})
 
 
 def _format_metric(value: float, format_spec: str) -> str:
@@ -18,6 +29,68 @@ def _format_metric(value: float, format_spec: str) -> str:
         return "N/A"
 
     return f"{value:{format_spec}}"
+
+
+def _format_profit_factor(value: float) -> str:
+    """Format Profit Factor, displaying positive infinity as 'Inf'."""
+    if math.isinf(value) and value > 0.0:
+        return "Inf"
+    return _format_metric(value, ".2f")
+
+
+def _normalise_date_expr(date_dtype: pl.DataType) -> pl.Expr:
+    """Return a Polars expression that normalises Date to pl.Date."""
+    if date_dtype == pl.Date:
+        return pl.col("Date")
+    if isinstance(date_dtype, pl.Datetime):
+        return pl.col("Date").dt.date()
+    if date_dtype == pl.String:
+        return pl.col("Date").str.to_date()
+    return pl.col("Date").cast(pl.Date)
+
+
+def _format_param_label(param_name: str) -> str:
+    """Convert a snake_case parameter name to a Title Case chart label."""
+    if param_name in _PARAM_LABELS:
+        return _PARAM_LABELS[param_name]
+    return " ".join(part.capitalize() for part in param_name.split("_") if part)
+
+
+def display_trade_analytics(trade_analytics: Mapping[str, float]) -> None:
+    """Display closed round-trip trade analytics in the Streamlit UI.
+
+    Args:
+        trade_analytics: Dictionary returned by
+            ``calculate_round_trip_trade_analytics``.
+    """
+    st.subheader("Trade Analytics")
+    closed_col, win_rate_col, profit_factor_col = st.columns(3)
+    closed_col.metric(
+        "Closed Trades",
+        _format_metric(trade_analytics["Closed Trades"], ".0f"),
+    )
+    win_rate_col.metric(
+        "Win Rate",
+        _format_metric(trade_analytics["Win Rate"], ".2%"),
+    )
+    profit_factor_col.metric(
+        "Profit Factor",
+        _format_profit_factor(trade_analytics["Profit Factor"]),
+    )
+
+    avg_win_col, avg_loss_col, holding_col = st.columns(3)
+    avg_win_col.metric(
+        "Average Win",
+        _format_metric(trade_analytics["Average Win"], ".2%"),
+    )
+    avg_loss_col.metric(
+        "Average Loss",
+        _format_metric(trade_analytics["Average Loss"], ".2%"),
+    )
+    holding_col.metric(
+        "Median Holding Period (Bars)",
+        _format_metric(trade_analytics["Median Holding Period (Bars)"], ".1f"),
+    )
 
 
 def display_performance_metrics(
@@ -144,14 +217,121 @@ def _split_trade_markers(
     return longs, shorts, exits
 
 
+def _resolve_baseline_capital(
+    results: pl.DataFrame, initial_capital: float | None
+) -> float:
+    """Return starting capital for equity normalisation and percentage mode."""
+    if (
+        initial_capital is not None
+        and math.isfinite(initial_capital)
+        and initial_capital > 0.0
+    ):
+        return float(initial_capital)
+
+    if not results.is_empty() and "equity_curve" in results.columns:
+        eq0 = results["equity_curve"].cast(pl.Float64)[0]
+        if eq0 is not None and math.isfinite(float(eq0)) and float(eq0) > 0.0:
+            if "cumulative_returns" in results.columns:
+                cum0 = results["cumulative_returns"].cast(pl.Float64)[0]
+                if (
+                    cum0 is not None
+                    and math.isfinite(float(cum0))
+                    and float(cum0) > 0.0
+                ):
+                    candidate = float(eq0) / float(cum0)
+                    if math.isfinite(candidate) and candidate > 0.0:
+                        return candidate
+            return float(eq0)
+
+    return 1.0
+
+
+def _align_benchmark_overlay(
+    results: pl.DataFrame,
+    benchmark_data: pl.DataFrame | None,
+    base_capital: float,
+    percentage_mode: bool,
+) -> tuple[list[Any], list[float]] | None:
+    """Align and normalise benchmark closes to backtest dates for overlay.
+
+    Args:
+        results: Backtest results containing a ``Date`` column.
+        benchmark_data: Optional benchmark DataFrame with ``Date`` and
+            ``Close``.
+        base_capital: Starting portfolio capital for dollar-mode scaling.
+        percentage_mode: Whether to express benchmark values as cumulative
+            percentage returns starting at 0%.
+
+    Returns:
+        Tuple of ``(dates, values)`` when at least 2 valid shared trading
+        dates exist, otherwise None.
+    """
+    if (
+        benchmark_data is None
+        or benchmark_data.is_empty()
+        or results.is_empty()
+        or "Date" not in results.columns
+        or not {"Date", "Close"}.issubset(benchmark_data.columns)
+    ):
+        return None
+
+    benchmark_clean = (
+        benchmark_data.select(
+            [
+                _normalise_date_expr(benchmark_data["Date"].dtype).alias("_norm_date"),
+                pl.col("Close").cast(pl.Float64).alias("Close"),
+            ]
+        )
+        .filter(
+            pl.col("_norm_date").is_not_null()
+            & pl.col("Close").is_not_null()
+            & pl.col("Close").is_finite()
+            & (pl.col("Close") > 0.0)
+        )
+        .sort("_norm_date", maintain_order=True)
+        .group_by("_norm_date", maintain_order=True)
+        .agg(pl.col("Close").last())
+    )
+    if benchmark_clean.height < 2:
+        return None
+
+    results_dates = (
+        results.select(
+            [
+                pl.col("Date"),
+                _normalise_date_expr(results["Date"].dtype).alias("_norm_date"),
+            ]
+        )
+        .filter(pl.col("_norm_date").is_not_null())
+        .unique(subset=["_norm_date"], keep="last", maintain_order=True)
+    )
+    aligned = results_dates.join(benchmark_clean, on="_norm_date", how="inner")
+    if aligned.height < 2:
+        return None
+
+    first_close = float(aligned["Close"][0])
+    if not math.isfinite(first_close) or first_close <= 0.0:
+        return None
+
+    if percentage_mode:
+        y_values = ((aligned["Close"] / first_close - 1.0) * 100.0).to_list()
+    else:
+        y_values = (base_capital * (aligned["Close"] / first_close)).to_list()
+
+    return aligned["Date"].to_list(), [float(v) for v in y_values]
+
+
 def plot_equity_curve(
     results: pl.DataFrame,
     ticker_display: str,
     company_name: str | None,
     is_pairs: bool = False,
+    benchmark_data: pl.DataFrame | None = None,
+    benchmark_ticker: str = "SPY",
+    initial_capital: float | None = None,
+    percentage_mode: bool = False,
 ) -> None:
-    """
-    Plots the equity curve with trade markers overlaid.
+    """Plot the equity curve with trade markers and optional benchmark overlay.
 
     Args:
         results: The backtest results DataFrame.
@@ -159,30 +339,66 @@ def plot_equity_curve(
         company_name: The full name of the company or companies.
         is_pairs: Whether this is a pairs trading strategy. Changes
             marker labels from Buy/Sell/Exit to Flat to Long/Short/Exit Spread.
+        benchmark_data: Optional benchmark DataFrame with ``Date`` and
+            ``Close`` columns. Skipped cleanly when None, empty, or sharing
+            fewer than 2 valid dates with ``results``.
+        benchmark_ticker: Ticker label used for the benchmark overlay trace.
+        initial_capital: Optional starting capital used to normalise the
+            benchmark overlay and percentage-mode curve.
+        percentage_mode: When True, display cumulative percentage returns
+            starting at 0% instead of portfolio dollar values.
     """
     st.subheader("Equity Curve")
     fig = go.Figure()
 
+    base_capital = _resolve_baseline_capital(results, initial_capital)
+    if percentage_mode and not results.is_empty():
+        plot_results = results.with_columns(
+            (
+                ((pl.col("equity_curve").cast(pl.Float64) / base_capital) - 1.0) * 100.0
+            ).alias("_plot_y")
+        )
+    else:
+        plot_results = results.with_columns(
+            pl.col("equity_curve").cast(pl.Float64).alias("_plot_y")
+        )
+
     fig.add_trace(
         go.Scatter(
-            x=results["Date"].to_list(),
-            y=results["equity_curve"].to_list(),
+            x=plot_results["Date"].to_list(),
+            y=plot_results["_plot_y"].to_list(),
             mode="lines",
             name="Equity",
         )
     )
 
+    overlay = _align_benchmark_overlay(
+        results, benchmark_data, base_capital, percentage_mode
+    )
+    if overlay is not None:
+        bench_dates, bench_values = overlay
+        resolved_benchmark = benchmark_ticker.strip().upper() or "SPY"
+        fig.add_trace(
+            go.Scatter(
+                x=bench_dates,
+                y=bench_values,
+                mode="lines",
+                line={"dash": "dash", "color": "#7f8c8d"},
+                name=f"{resolved_benchmark} Benchmark",
+            )
+        )
+
     # Overlay trade markers where position changes, separating exits to flat.
     long_label = "Long Spread" if is_pairs else "Buy"
     short_label = "Short Spread" if is_pairs else "Sell"
     exit_label = "Exit Spread" if is_pairs else "Exit to Flat"
-    longs, shorts, exits = _split_trade_markers(results)
+    longs, shorts, exits = _split_trade_markers(plot_results)
 
     if not longs.is_empty():
         fig.add_trace(
             go.Scatter(
                 x=longs["Date"].to_list(),
-                y=longs["equity_curve"].to_list(),
+                y=longs["_plot_y"].to_list(),
                 mode="markers",
                 marker={"size": 6, "color": "green", "opacity": 0.7},
                 name=long_label,
@@ -192,7 +408,7 @@ def plot_equity_curve(
         fig.add_trace(
             go.Scatter(
                 x=shorts["Date"].to_list(),
-                y=shorts["equity_curve"].to_list(),
+                y=shorts["_plot_y"].to_list(),
                 mode="markers",
                 marker={"size": 6, "color": "red", "opacity": 0.7},
                 name=short_label,
@@ -202,7 +418,7 @@ def plot_equity_curve(
         fig.add_trace(
             go.Scatter(
                 x=exits["Date"].to_list(),
-                y=exits["equity_curve"].to_list(),
+                y=exits["_plot_y"].to_list(),
                 mode="markers",
                 marker={"size": 6, "color": "orange", "symbol": "x", "opacity": 0.8},
                 name=exit_label,
@@ -212,9 +428,220 @@ def plot_equity_curve(
     fig.update_layout(
         title=f"{company_name} ({ticker_display}) Equity Curve",
         xaxis_title="Date",
-        yaxis_title="Portfolio Value",
+        yaxis_title="Cumulative Return (%)" if percentage_mode else "Portfolio Value",
     )
     st.plotly_chart(fig)
+
+
+def plot_underwater_drawdown(
+    results: pl.DataFrame,
+    initial_capital: float,
+    ticker_label: str,
+) -> go.Figure:
+    """Build an underwater percentage drawdown figure from backtest results.
+
+    Compute percentage drawdown as ``(equity_curve / running_peak - 1.0) * 100``
+    where ``running_peak = equity_curve.cum_max().clip(lower_bound=initial_capital)``,
+    matching ``Backtester.get_performance_metrics``.
+
+    Args:
+        results: Backtest results DataFrame containing ``Date`` and
+            ``equity_curve`` columns.
+        initial_capital: Starting portfolio capital for running-peak baseline.
+        ticker_label: Label appended to the Title Case chart title.
+
+    Returns:
+        A Plotly ``Figure`` showing the filled underwater drawdown curve with
+        y-axis capped at or below 0%.
+
+    Raises:
+        ValueError: If ``initial_capital`` is not finite and positive, or if
+            required columns are missing.
+    """
+    if not math.isfinite(initial_capital) or initial_capital <= 0.0:
+        raise ValueError("initial_capital must be finite and greater than 0")
+    missing_columns = {"Date", "equity_curve"} - set(results.columns)
+    if missing_columns:
+        raise ValueError(
+            f"Underwater drawdown requires columns: {sorted(missing_columns)}"
+        )
+
+    fig = go.Figure()
+    if results.is_empty():
+        fig.update_layout(
+            title=f"Underwater Drawdown ({ticker_label})",
+            xaxis_title="Date",
+            yaxis_title="Drawdown (%)",
+            yaxis={"range": [-100.0, 0.0]},
+        )
+        return fig
+
+    equity_curve = results["equity_curve"].cast(pl.Float64)
+    running_peak = equity_curve.cum_max().clip(lower_bound=initial_capital)
+    drawdown_pct = ((equity_curve / running_peak - 1.0) * 100.0).clip(upper_bound=0.0)
+    min_dd_raw = drawdown_pct.min()
+    min_dd = (
+        float(cast(float, min_dd_raw))
+        if min_dd_raw is not None and math.isfinite(float(cast(float, min_dd_raw)))
+        else 0.0
+    )
+    y_lower = min(min_dd * 1.05, -1.0) if min_dd < 0.0 else -1.0
+
+    fig.add_trace(
+        go.Scatter(
+            x=results["Date"].to_list(),
+            y=drawdown_pct.to_list(),
+            mode="lines",
+            fill="tozeroy",
+            line={"color": "#c0392b"},
+            fillcolor="rgba(192, 57, 43, 0.25)",
+            name="Drawdown (%)",
+        )
+    )
+    fig.update_layout(
+        title=f"Underwater Drawdown ({ticker_label})",
+        xaxis_title="Date",
+        yaxis_title="Drawdown (%)",
+        yaxis={"range": [y_lower, 0.0]},
+    )
+    return fig
+
+
+def plot_parameter_sensitivity_heatmap(
+    grid_results: list[dict[str, Any]],
+    strategy_type: str,
+    metric: str = "Sharpe Ratio",
+    best_params: Mapping[str, Any] | None = None,
+) -> go.Figure | None:
+    """Build a 2D parameter sensitivity heatmap from grid-search evaluations.
+
+    For 2 varying parameters, plots the full 2D grid directly. For 3 or more
+    varying parameters (such as Pairs Trading with ``window``,
+    ``entry_z_score``, and ``exit_z_score``), slices fixed values for the
+    remaining parameter(s) at ``best_params`` (falling back to the highest
+    finite ``metric`` row) and includes the fixed slice value(s) in the Title
+    Case chart title.
+
+    Args:
+        grid_results: List of parameter-and-metric dictionaries emitted by
+            in-sample grid search.
+        strategy_type: Strategy name included in the Title Case chart title.
+        metric: Metric key to plot on the color scale (default
+            ``"Sharpe Ratio"``).
+        best_params: Optional winning parameter dictionary used to select
+            slice values when 3 or more parameters vary.
+
+    Returns:
+        A Plotly ``Figure`` containing a ``go.Heatmap``, or None when
+        ``grid_results`` is empty or has fewer than 2 varying parameters.
+    """
+    if not grid_results:
+        return None
+
+    excluded_keys = _HEATMAP_METRIC_KEYS | {metric}
+    param_keys: list[str] = []
+    seen_keys: set[str] = set()
+    for row in grid_results:
+        for key in row:
+            if key not in excluded_keys and key not in seen_keys:
+                seen_keys.add(key)
+                param_keys.append(key)
+
+    distinct_values: dict[str, list[Any]] = {}
+    for key in param_keys:
+        values = list(dict.fromkeys(row[key] for row in grid_results if key in row))
+        distinct_values[key] = values
+
+    varying_params = [key for key in param_keys if len(distinct_values[key]) >= 2]
+    if len(varying_params) < 2:
+        return None
+
+    if len(varying_params) == 2:
+        x_param, y_param = varying_params[0], varying_params[1]
+        slice_params: list[str] = []
+    else:
+        if "entry_z_score" in varying_params and "exit_z_score" in varying_params:
+            x_param, y_param = "entry_z_score", "exit_z_score"
+        else:
+            ranked = sorted(
+                varying_params,
+                key=lambda key: (-len(distinct_values[key]), varying_params.index(key)),
+            )
+            x_param, y_param = ranked[0], ranked[1]
+        slice_params = [key for key in varying_params if key not in (x_param, y_param)]
+
+    fixed_values: dict[str, Any] = {}
+    filtered_rows = list(grid_results)
+    if slice_params:
+        best_row = max(
+            grid_results,
+            key=lambda row: (
+                float(row[metric])
+                if row.get(metric) is not None and math.isfinite(float(row[metric]))
+                else float("-inf")
+            ),
+        )
+        for key in slice_params:
+            if best_params is not None and key in best_params:
+                candidate_val = best_params[key]
+                if any(row.get(key) == candidate_val for row in filtered_rows):
+                    fixed_values[key] = candidate_val
+                else:
+                    fixed_values[key] = best_row[key]
+            else:
+                fixed_values[key] = best_row[key]
+            filtered_rows = [
+                row for row in filtered_rows if row.get(key) == fixed_values[key]
+            ]
+
+    if not filtered_rows:
+        return None
+
+    x_vals = sorted({row[x_param] for row in filtered_rows if x_param in row})
+    y_vals = sorted({row[y_param] for row in filtered_rows if y_param in row})
+    if not x_vals or not y_vals:
+        return None
+
+    x_index = {val: idx for idx, val in enumerate(x_vals)}
+    y_index = {val: idx for idx, val in enumerate(y_vals)}
+    z_matrix: list[list[float]] = [[float("nan") for _ in x_vals] for _ in y_vals]
+
+    for row in filtered_rows:
+        if x_param not in row or y_param not in row:
+            continue
+        raw_val = row.get(metric)
+        if raw_val is None:
+            continue
+        numeric_val = float(raw_val)
+        if math.isfinite(numeric_val):
+            z_matrix[y_index[row[y_param]]][x_index[row[x_param]]] = numeric_val
+
+    if slice_params:
+        slice_desc = ", ".join(
+            f"{_format_param_label(key)} = {fixed_values[key]}" for key in slice_params
+        )
+        title = (
+            f"{strategy_type}: Parameter Sensitivity Heatmap ({metric}, {slice_desc})"
+        )
+    else:
+        title = f"{strategy_type}: Parameter Sensitivity Heatmap ({metric})"
+
+    fig = go.Figure(
+        data=go.Heatmap(
+            x=x_vals,
+            y=y_vals,
+            z=z_matrix,
+            colorscale="RdYlGn",
+            colorbar={"title": metric},
+            hoverongaps=False,
+        )
+    )
+    fig.update_layout(
+        title=title,
+        xaxis_title=_format_param_label(x_param),
+        yaxis_title=_format_param_label(y_param),
+    )
+    return fig
 
 
 def plot_strategy_returns(

@@ -351,3 +351,369 @@ def test_plot_pairs_spread_separates_exit_spread_from_short_spread(
     assert traces["Long Spread"] == [dates[0]]
     assert traces["Short Spread"] == [dates[2]]
     assert traces["Exit Spread"] == [dates[1], dates[3]]
+
+
+def test_plot_equity_curve_benchmark_overlay_dollar_and_percentage_modes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify benchmark overlay normalises cleanly in dollar and % modes."""
+    figs: list[object] = []
+    monkeypatch.setattr(visualisation.st, "subheader", lambda *_a, **_k: None)
+    monkeypatch.setattr(visualisation.st, "plotly_chart", figs.append)
+
+    dates = [datetime.date(2024, 1, day) for day in range(1, 5)]
+    # Mix timezone-aware Datetime in results with plain Date in benchmark.
+    dt_dates = [
+        datetime.datetime(d.year, d.month, d.day, 0, 0, tzinfo=datetime.UTC)
+        for d in dates
+    ]
+    results = pl.DataFrame(
+        {
+            "Date": dt_dates,
+            "equity_curve": [10_000.0, 10_500.0, 10_200.0, 11_000.0],
+            "cumulative_returns": [1.0, 1.05, 1.02, 1.10],
+            "signal": [1.0, 1.0, 1.0, 1.0],
+            "position_change": [1.0, 0.0, 0.0, 0.0],
+        }
+    )
+    benchmark_data = pl.DataFrame(
+        {
+            "Date": [datetime.date(2023, 12, 29), *dates],
+            "Close": [95.0, 100.0, 102.0, 101.0, 110.0],
+        }
+    )
+
+    # Dollar mode normalises benchmark to initial_capital on first aligned date.
+    visualisation.plot_equity_curve(
+        results,
+        "AAPL",
+        "Apple Inc.",
+        benchmark_data=benchmark_data,
+        benchmark_ticker="qqq",
+        initial_capital=10_000.0,
+        percentage_mode=False,
+    )
+    dollar_fig = figs[0]
+    dollar_traces = {t.name: t for t in dollar_fig.data}  # type: ignore[attr-defined]
+    assert "QQQ Benchmark" in dollar_traces
+    bench_trace = dollar_traces["QQQ Benchmark"]
+    assert bench_trace.line.dash == "dash"
+    assert list(bench_trace.y) == pytest.approx(
+        [10_000.0, 10_200.0, 10_100.0, 11_000.0]
+    )
+    assert dollar_fig.layout.yaxis.title.text == "Portfolio Value"  # type: ignore[attr-defined]
+
+    # Percentage mode normalises both strategy and benchmark to start at 0%.
+    visualisation.plot_equity_curve(
+        results,
+        "AAPL",
+        "Apple Inc.",
+        benchmark_data=benchmark_data,
+        benchmark_ticker="QQQ",
+        initial_capital=10_000.0,
+        percentage_mode=True,
+    )
+    pct_fig = figs[1]
+    pct_traces = {t.name: t for t in pct_fig.data}  # type: ignore[attr-defined]
+    assert list(pct_traces["Equity"].y) == pytest.approx([0.0, 5.0, 2.0, 10.0])
+    assert list(pct_traces["QQQ Benchmark"].y) == pytest.approx([0.0, 2.0, 1.0, 10.0])
+    assert pct_fig.layout.yaxis.title.text == "Cumulative Return (%)"  # type: ignore[attr-defined]
+
+
+def test_plot_equity_curve_skips_empty_or_disjoint_benchmark(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify missing, empty, or disjoint benchmark data skips overlay cleanly."""
+    figs: list[object] = []
+    monkeypatch.setattr(visualisation.st, "subheader", lambda *_a, **_k: None)
+    monkeypatch.setattr(visualisation.st, "plotly_chart", figs.append)
+
+    dates = [datetime.date(2024, 1, day) for day in range(1, 4)]
+    results = pl.DataFrame(
+        {
+            "Date": dates,
+            "equity_curve": [10_000.0, 10_100.0, 10_200.0],
+            "signal": [1.0, 1.0, 1.0],
+            "position_change": [1.0, 0.0, 0.0],
+        }
+    )
+    empty_bench = pl.DataFrame(schema={"Date": pl.Date, "Close": pl.Float64})
+    disjoint_bench = pl.DataFrame(
+        {
+            "Date": [datetime.date(2020, 1, 1), datetime.date(2020, 1, 2)],
+            "Close": [100.0, 101.0],
+        }
+    )
+    single_overlap = pl.DataFrame(
+        {
+            "Date": [dates[0], datetime.date(2024, 2, 1)],
+            "Close": [100.0, 105.0],
+        }
+    )
+
+    for bench in (None, empty_bench, disjoint_bench, single_overlap):
+        visualisation.plot_equity_curve(
+            results,
+            "AAPL",
+            "Apple Inc.",
+            benchmark_data=bench,
+            benchmark_ticker="SPY",
+        )
+
+    for fig in figs:
+        trace_names = [t.name for t in fig.data]  # type: ignore[attr-defined]
+        assert "SPY Benchmark" not in trace_names
+
+
+def test_plot_underwater_drawdown_matches_peak_drawdown_and_caps_at_zero() -> None:
+    """Verify underwater drawdown values stay <= 0% and match peak drawdown."""
+    dates = [datetime.date(2024, 1, day) for day in range(1, 6)]
+    # Bar 0 dips below initial_capital=10_000 due to entry cost; bar 2 peaks at
+    # 12_000; bar 3 falls 25% to 9_000; bar 4 recovers to 10_800 (-10%).
+    results = pl.DataFrame(
+        {
+            "Date": dates,
+            "equity_curve": [9_900.0, 10_500.0, 12_000.0, 9_000.0, 10_800.0],
+        }
+    )
+
+    fig = visualisation.plot_underwater_drawdown(
+        results, initial_capital=10_000.0, ticker_label="AAPL"
+    )
+    fig_dict = fig.to_dict()
+    assert fig_dict["layout"]["title"]["text"] == "Underwater Drawdown (AAPL)"
+    assert fig_dict["layout"]["xaxis"]["title"]["text"] == "Date"
+    assert fig_dict["layout"]["yaxis"]["title"]["text"] == "Drawdown (%)"
+    assert fig_dict["layout"]["yaxis"]["range"][1] == 0.0
+    assert len(fig_dict["data"]) == 1
+    trace = fig_dict["data"][0]
+    assert trace["fill"] == "tozeroy"
+    y_vals = list(trace["y"])
+    assert all(val <= 0.0 for val in y_vals)
+    assert y_vals == pytest.approx([-1.0, 0.0, 0.0, -25.0, -10.0])
+
+    # Empty frame returns a valid figure without crashing.
+    empty_fig = visualisation.plot_underwater_drawdown(
+        pl.DataFrame(schema={"Date": pl.Date, "equity_curve": pl.Float64}),
+        initial_capital=10_000.0,
+        ticker_label="AAPL",
+    )
+    empty_dict = empty_fig.to_dict()
+    assert empty_dict["layout"]["title"]["text"] == "Underwater Drawdown (AAPL)"
+    assert empty_dict["layout"]["yaxis"]["range"][1] == 0.0
+
+    with pytest.raises(ValueError, match="initial_capital"):
+        visualisation.plot_underwater_drawdown(results, 0.0, "AAPL")
+    with pytest.raises(ValueError, match="Underwater drawdown requires"):
+        visualisation.plot_underwater_drawdown(
+            pl.DataFrame({"Date": dates}), 10_000.0, "AAPL"
+        )
+
+
+def test_plot_parameter_sensitivity_heatmap_2d_3d_and_degenerate() -> None:
+    """Verify 2D, 3D sliced, and degenerate parameter sensitivity heatmaps."""
+    # Degenerate: empty or fewer than 2 varying parameters -> None.
+    assert (
+        visualisation.plot_parameter_sensitivity_heatmap([], "Mean Reversion") is None
+    )
+    single_axis = [
+        {"window": 10, "std_dev": 2.0, "Sharpe Ratio": 0.5, "Total Return": 0.1},
+        {"window": 20, "std_dev": 2.0, "Sharpe Ratio": 0.8, "Total Return": 0.2},
+    ]
+    assert (
+        visualisation.plot_parameter_sensitivity_heatmap(single_axis, "Mean Reversion")
+        is None
+    )
+
+    # 2D grid (Moving Average Crossover).
+    grid_2d = [
+        {
+            "short_window": 5,
+            "long_window": 20,
+            "Sharpe Ratio": 0.7,
+            "Total Return": 0.12,
+        },
+        {
+            "short_window": 5,
+            "long_window": 40,
+            "Sharpe Ratio": 1.1,
+            "Total Return": 0.22,
+        },
+        {
+            "short_window": 10,
+            "long_window": 20,
+            "Sharpe Ratio": 0.9,
+            "Total Return": 0.15,
+        },
+        {
+            "short_window": 10,
+            "long_window": 40,
+            "Sharpe Ratio": 1.4,
+            "Total Return": 0.30,
+        },
+    ]
+    fig_2d = visualisation.plot_parameter_sensitivity_heatmap(
+        grid_2d, "Moving Average Crossover"
+    )
+    assert fig_2d is not None
+    fig_2d_dict = fig_2d.to_dict()
+    assert (
+        fig_2d_dict["layout"]["title"]["text"]
+        == "Moving Average Crossover: Parameter Sensitivity Heatmap (Sharpe Ratio)"
+    )
+    assert fig_2d_dict["layout"]["xaxis"]["title"]["text"] == "Short Window"
+    assert fig_2d_dict["layout"]["yaxis"]["title"]["text"] == "Long Window"
+    heatmap_2d = fig_2d_dict["data"][0]
+    assert list(heatmap_2d["x"]) == [5, 10]
+    assert list(heatmap_2d["y"]) == [20, 40]
+    assert [list(row) for row in heatmap_2d["z"]][0] == pytest.approx([0.7, 0.9])
+    assert [list(row) for row in heatmap_2d["z"]][1] == pytest.approx([1.1, 1.4])
+
+    # 3D grid (Pairs Trading): slices window at best_params and plots entry vs exit.
+    grid_3d = [
+        {
+            "window": 20,
+            "entry_z_score": 1.5,
+            "exit_z_score": 0.5,
+            "Sharpe Ratio": 0.6,
+            "Total Return": 0.08,
+        },
+        {
+            "window": 20,
+            "entry_z_score": 2.0,
+            "exit_z_score": 0.5,
+            "Sharpe Ratio": 0.9,
+            "Total Return": 0.12,
+        },
+        {
+            "window": 20,
+            "entry_z_score": 2.0,
+            "exit_z_score": 1.0,
+            "Sharpe Ratio": 0.8,
+            "Total Return": 0.10,
+        },
+        {
+            "window": 40,
+            "entry_z_score": 1.5,
+            "exit_z_score": 0.5,
+            "Sharpe Ratio": 1.2,
+            "Total Return": 0.18,
+        },
+        {
+            "window": 40,
+            "entry_z_score": 2.0,
+            "exit_z_score": 0.5,
+            "Sharpe Ratio": 1.6,
+            "Total Return": 0.25,
+        },
+        {
+            "window": 40,
+            "entry_z_score": 2.0,
+            "exit_z_score": 1.0,
+            "Sharpe Ratio": 1.3,
+            "Total Return": 0.20,
+        },
+    ]
+    fig_3d = visualisation.plot_parameter_sensitivity_heatmap(
+        grid_3d,
+        "Pairs Trading",
+        best_params={"window": 40, "entry_z_score": 2.0, "exit_z_score": 0.5},
+    )
+    assert fig_3d is not None
+    fig_3d_dict = fig_3d.to_dict()
+    assert "Window = 40" in fig_3d_dict["layout"]["title"]["text"]
+    assert (
+        "Parameter Sensitivity Heatmap (Sharpe Ratio"
+        in fig_3d_dict["layout"]["title"]["text"]
+    )
+    assert fig_3d_dict["layout"]["xaxis"]["title"]["text"] == "Entry Z-Score"
+    assert fig_3d_dict["layout"]["yaxis"]["title"]["text"] == "Exit Z-Score"
+    heatmap_3d = fig_3d_dict["data"][0]
+    assert list(heatmap_3d["x"]) == [1.5, 2.0]
+    assert list(heatmap_3d["y"]) == [0.5, 1.0]
+    # (1.5, 1.0) was not in grid_3d so it must remain NaN; valid cells match.
+    z_rows = [list(row) for row in heatmap_3d["z"]]
+    assert z_rows[0] == pytest.approx([1.2, 1.6])
+    assert math.isnan(z_rows[1][0])
+    assert z_rows[1][1] == pytest.approx(1.3)
+
+    # Generic 3D non-pairs grid without best_params slices at highest finite
+    # metric and chooses the two axes with the most distinct values.
+    generic_3d = [
+        {"alpha_param": 1, "beta_param": 10, "gamma_param": 100, "Sharpe Ratio": 0.4},
+        {"alpha_param": 2, "beta_param": 10, "gamma_param": 100, "Sharpe Ratio": 0.6},
+        {"alpha_param": 3, "beta_param": 20, "gamma_param": 100, "Sharpe Ratio": 0.9},
+        {"alpha_param": 1, "beta_param": 10, "gamma_param": 200, "Sharpe Ratio": 1.8},
+        {"alpha_param": 2, "beta_param": 20, "gamma_param": 200, "Sharpe Ratio": 1.5},
+        {
+            "alpha_param": 3,
+            "beta_param": 20,
+            "gamma_param": 200,
+            "Sharpe Ratio": float("nan"),
+        },
+    ]
+    fig_generic = visualisation.plot_parameter_sensitivity_heatmap(
+        generic_3d, "Custom Strategy"
+    )
+    assert fig_generic is not None
+    gen_dict = fig_generic.to_dict()
+    assert "Gamma Param = 200" in gen_dict["layout"]["title"]["text"]
+    assert gen_dict["layout"]["xaxis"]["title"]["text"] == "Alpha Param"
+    assert gen_dict["layout"]["yaxis"]["title"]["text"] == "Beta Param"
+
+    # Benchmark overlay also handles ISO date strings and inferred baseline.
+    iso_dates = ["2024-01-01", "2024-01-02", "2024-01-03"]
+    iso_results = pl.DataFrame(
+        {
+            "Date": [datetime.date(2024, 1, d) for d in range(1, 4)],
+            "equity_curve": [9_990.0, 10_090.0, 10_190.0],
+            "cumulative_returns": [0.999, 1.009, 1.019],
+            "signal": [1.0, 1.0, 1.0],
+            "position_change": [1.0, 0.0, 0.0],
+        }
+    )
+    iso_bench = pl.DataFrame({"Date": iso_dates, "Close": [100.0, 102.0, 105.0]})
+    overlay = visualisation._align_benchmark_overlay(
+        iso_results,
+        iso_bench,
+        visualisation._resolve_baseline_capital(iso_results, None),
+        percentage_mode=False,
+    )
+    assert overlay is not None
+    assert overlay[1] == pytest.approx([10_000.0, 10_200.0, 10_500.0])
+
+
+def test_display_trade_analytics_formats_inf_and_nan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify display_trade_analytics formats NaN as N/A and inf as Inf."""
+    recorded: dict[str, str] = {}
+
+    class _FakeCol:
+        def metric(self, label: str, value: str) -> None:
+            recorded[label] = value
+
+    monkeypatch.setattr(visualisation.st, "subheader", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        visualisation.st, "columns", lambda n: [_FakeCol() for _ in range(n)]
+    )
+
+    visualisation.display_trade_analytics(
+        {
+            "Closed Trades": 4.0,
+            "Win Rate": 1.0,
+            "Profit Factor": float("inf"),
+            "Average Win": 0.0525,
+            "Average Loss": float("nan"),
+            "Median Holding Period (Bars)": 3.5,
+        }
+    )
+
+    assert recorded == {
+        "Closed Trades": "4",
+        "Win Rate": "100.00%",
+        "Profit Factor": "Inf",
+        "Average Win": "5.25%",
+        "Average Loss": "N/A",
+        "Median Holding Period (Bars)": "3.5",
+    }
