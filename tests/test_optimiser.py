@@ -4256,12 +4256,12 @@ def test_optimise_buy_and_hold_ticker_skips_candidate_value_error(
     attempted_tickers: list[str] = []
 
     class FlakyBacktester(Backtester):
-        def run(self) -> pl.DataFrame:
+        def run(self, *, freeze_post_bankruptcy: bool = True) -> pl.DataFrame:
             ticker = str(self.tickers)
             attempted_tickers.append(ticker)
             if ticker == "BAD":
                 raise ValueError("Untradable candidate")
-            return super().run()
+            return super().run(freeze_post_bankruptcy=freeze_post_bankruptcy)
 
     monkeypatch.setattr(
         "quant_trading_strategy_backtester.optimiser.Backtester",
@@ -4303,3 +4303,62 @@ def test_optimise_pairs_trading_tickers_rejects_invalid_grid_before_loading() ->
                 "same_company_check must not be called for invalid parameter grids"
             ),
         )
+
+
+def test_run_optimisation_respects_cutoff_date_and_cutoff_callback() -> None:
+    """Verify run_optimisation honours cutoff_date and forwards cutoff_callback."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(40)]
+    prices = [100.0 + 4.0 * (1 if (i // 3) % 2 == 0 else -1) for i in range(40)]
+    data = pl.DataFrame({"Date": dates, "Close": prices})
+    cutoff = dates[30]
+
+    # Standard parameter optimisation splits on cutoff_date rather than 70/30.
+    params_a, _ = run_optimisation(
+        data,
+        "Mean Reversion",
+        {"window": [3, 5], "std_dev": [0.5, 1.5]},
+        dates[0],
+        dates[-1],
+        "AAPL",
+        walk_forward=False,
+        cutoff_date=cutoff,
+    )
+    perturbed = data.with_columns(
+        pl.when(pl.col("Date") >= cutoff)
+        .then(pl.lit(1.0))
+        .otherwise(pl.col("Close"))
+        .alias("Close")
+    )
+    params_b, _ = run_optimisation(
+        perturbed,
+        "Mean Reversion",
+        {"window": [3, 5], "std_dev": [0.5, 1.5]},
+        dates[0],
+        dates[-1],
+        "AAPL",
+        walk_forward=False,
+        cutoff_date=cutoff,
+    )
+    assert params_a == params_b
+
+    # Buy and Hold branch forwards cutoff_callback.
+    captured_cutoffs: list[datetime.date] = []
+    batch = pl.DataFrame(
+        {
+            "Date": dates,
+            "AAPL": [100.0 + i for i in range(40)],
+            "MSFT": [100.0 + i * 0.5 for i in range(40)],
+        }
+    )
+    run_optimisation(
+        data,
+        "Buy and Hold",
+        {},
+        dates[0],
+        dates[-1],
+        "AAPL",
+        get_top_companies=lambda _n: [("AAPL", 2.0), ("MSFT", 1.0)],
+        load_many_tickers=lambda *_a, **_k: batch,
+        cutoff_callback=captured_cutoffs.append,
+    )
+    assert captured_cutoffs == [dates[int(40 * 0.7)]]

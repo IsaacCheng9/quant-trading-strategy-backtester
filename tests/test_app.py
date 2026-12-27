@@ -1,6 +1,7 @@
 """Tests for Streamlit app helpers."""
 
 import datetime
+import random
 from typing import Any
 
 import polars as pl
@@ -1036,3 +1037,365 @@ def test_cached_cik_loader_does_not_stick_on_transient_empty_result(
         "GOOG": "0001652044",
         "GOOGL": "0001652044",
     }
+
+
+def test_app_single_ticker_prep_injects_batch_loader_and_cutoff_callback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify single-ticker and Buy-and-Hold prep use batch loader and cutoff."""
+    bh_captured: dict[str, object] = {}
+    single_captured: dict[str, object] = {}
+    expected_cutoff = datetime.date(2020, 3, 11)
+    sample_data = pl.DataFrame(
+        {
+            "Date": [datetime.date(2020, 1, 1), datetime.date(2020, 1, 2)],
+            "Close": [100.0, 101.0],
+        }
+    )
+
+    def fake_bh_opt(*_args: object, **kwargs: object):
+        bh_captured.update(kwargs)
+        cb = kwargs.get("cutoff_callback")
+        if callable(cb):
+            cb(expected_cutoff)
+        return "AAPL", {}, {}
+
+    def fake_single_opt(*_args: object, **kwargs: object):
+        single_captured.update(kwargs)
+        cb = kwargs.get("cutoff_callback")
+        if callable(cb):
+            cb(expected_cutoff)
+        return "AAPL"
+
+    monkeypatch.setattr(
+        app,
+        "_cached_get_top_sp500_companies",
+        lambda _n: [("AAPL", 2.0), ("MSFT", 1.0)],
+    )
+    monkeypatch.setattr(app, "optimise_buy_and_hold_ticker", fake_bh_opt)
+    monkeypatch.setattr(app, "optimise_single_ticker_strategy_ticker", fake_single_opt)
+    monkeypatch.setattr(
+        app, "_cached_load_yfinance_data_one_ticker", lambda *_a, **_k: sample_data
+    )
+
+    bh_cutoffs: list[datetime.date] = []
+    app.prepare_buy_and_hold_strategy_with_optimisation(
+        datetime.date(2020, 1, 1),
+        datetime.date(2020, 4, 10),
+        cutoff_callback=bh_cutoffs.append,
+    )
+    assert bh_captured.get("load_one_ticker") is None
+    assert (
+        bh_captured.get("load_many_tickers")
+        is app._cached_load_yfinance_data_many_tickers
+    )
+    assert bh_cutoffs == [expected_cutoff]
+
+    single_cutoffs: list[datetime.date] = []
+    app.prepare_single_ticker_strategy_with_optimisation(
+        datetime.date(2020, 1, 1),
+        datetime.date(2020, 4, 10),
+        "Mean Reversion",
+        {"window": 5, "std_dev": 1.0},
+        optimise=False,
+        cutoff_callback=single_cutoffs.append,
+    )
+    assert single_captured.get("load_one_ticker") is None
+    assert (
+        single_captured.get("load_many_tickers")
+        is app._cached_load_yfinance_data_many_tickers
+    )
+    assert single_cutoffs == [expected_cutoff]
+
+
+def test_single_ticker_auto_selection_cutoff_eliminates_validation_leakage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify 99-row winner on a 100-date calendar has zero train/val overlap."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(100)]
+    expected_cutoff = dates[70]
+
+    # FULL covers all 100 dates with a gentle decline; SHORT is missing the
+    # final date (99 rows) and oscillates profitably on dates[0..69].
+    full_prices = [100.0 - 0.1 * i + (0.2 if i % 2 else -0.2) for i in range(100)]
+    base_short_prices: list[float | None] = [
+        100.0 + 5.0 * (1 if (i // 3) % 2 == 0 else -1) for i in range(99)
+    ] + [None]
+
+    def make_batch(first_val_close: float) -> pl.DataFrame:
+        short_prices = list(base_short_prices)
+        short_prices[70] = first_val_close
+        return pl.DataFrame(
+            {
+                "Date": dates,
+                "FULL": full_prices,
+                "SHORT": short_prices,
+            }
+        )
+
+    def make_single(batch: pl.DataFrame, ticker: str) -> pl.DataFrame:
+        return (
+            batch.select(["Date", pl.col(ticker).alias("Close")])
+            .drop_nulls(subset=["Close"])
+            .sort("Date")
+        )
+
+    monkeypatch.setattr(
+        app,
+        "_cached_get_top_sp500_companies",
+        lambda _n: [("FULL", 2.0), ("SHORT", 1.0)],
+    )
+
+    param_ranges = {
+        "window": [3, 5],
+        "std_dev": [0.5, 1.5],
+    }
+
+    def run_once(
+        first_val_close: float,
+    ) -> tuple[str, dict[str, Any], pl.DataFrame, datetime.date, list[datetime.date]]:
+        batch = make_batch(first_val_close)
+        monkeypatch.setattr(
+            app,
+            "_cached_load_yfinance_data_many_tickers",
+            lambda *_a, **_k: batch,
+        )
+        monkeypatch.setattr(
+            app,
+            "_cached_load_yfinance_data_one_ticker",
+            lambda ticker, *_a, **_k: make_single(batch, ticker),
+        )
+        cutoffs: list[datetime.date] = []
+        opt_train_dates: list[datetime.date] = []
+        orig_optimise_params = optimiser.optimise_strategy_params
+
+        def spy_optimise_params(train_df: pl.DataFrame, *args: Any, **kwargs: Any):
+            if kwargs.get("test_data") is not None:
+                opt_train_dates.extend(train_df["Date"].to_list())
+            return orig_optimise_params(train_df, *args, **kwargs)
+
+        monkeypatch.setattr(optimiser, "optimise_strategy_params", spy_optimise_params)
+
+        winner_data, winner_ticker, best_params = (
+            app.prepare_single_ticker_strategy_with_optimisation(
+                dates[0],
+                dates[-1],
+                "Mean Reversion",
+                param_ranges,
+                optimise=True,
+                cutoff_callback=cutoffs.append,
+            )
+        )
+        assert cutoffs == [expected_cutoff]
+        val_data = _get_final_backtest_data(
+            winner_data,
+            use_validation_data=True,
+            walk_forward=False,
+            selection_cutoff_date=cutoffs[0],
+        )
+        return winner_ticker, best_params, val_data, cutoffs[0], opt_train_dates
+
+    winner_a, params_a, val_a, cutoff_a, train_dates_a = run_once(105.0)
+    assert winner_a == "SHORT"
+    assert cutoff_a == expected_cutoff
+    # 70 training rows (dates[0..69]) and 29 held-out rows (dates[70..98]).
+    assert train_dates_a == dates[:70]
+    assert val_a["Date"].to_list() == dates[70:99]
+    assert set(train_dates_a).isdisjoint(set(val_a["Date"].to_list()))
+
+    # Perturbing the first displayed validation close (dates[70]) must not
+    # alter the winning ticker or the optimised parameters.
+    winner_b, params_b, val_b, _, _ = run_once(1.0)
+    assert winner_b == winner_a
+    assert params_b == params_a
+    assert val_b["Date"].to_list() == dates[70:99]
+
+
+def test_pairs_auto_selection_cutoff_aligns_cointegration_and_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify 99-row pair winner uses shared cutoff for cointegration and OOS."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(100)]
+    expected_cutoff = dates[70]
+
+    # AAA and BBB are strongly cointegrated on dates[0..98] and missing the
+    # final date (99 rows). CCC covers all 100 dates so the union calendar has
+    # 100 dates (cutoff = dates[70]).
+    rng = random.Random(42)
+    base_trend: list[float] = [100.0]
+    ccc_prices: list[float] = [100.0]
+    for _ in range(99):
+        base_trend.append(max(20.0, base_trend[-1] + rng.gauss(0.1, 1.5)))
+        ccc_prices.append(max(20.0, ccc_prices[-1] + rng.gauss(0.2, 2.5)))
+    aaa_base: list[float | None] = [
+        base_trend[i] + rng.gauss(0.0, 0.8) for i in range(99)
+    ] + [None]
+    bbb_base: list[float | None] = [base_trend[i] for i in range(99)] + [None]
+
+    def make_batch(first_val_aaa: float) -> pl.DataFrame:
+        aaa = list(aaa_base)
+        aaa[70] = first_val_aaa
+        return pl.DataFrame(
+            {
+                "Date": dates,
+                "AAA": aaa,
+                "BBB": bbb_base,
+                "CCC": ccc_prices,
+            }
+        )
+
+    def make_pair(batch: pl.DataFrame, t1: str, t2: str) -> pl.DataFrame:
+        return (
+            batch.select(
+                [
+                    "Date",
+                    pl.col(t1).alias("Close_1"),
+                    pl.col(t2).alias("Close_2"),
+                ]
+            )
+            .drop_nulls(subset=["Close_1", "Close_2"])
+            .sort("Date")
+        )
+
+    monkeypatch.setattr(
+        app,
+        "_cached_get_top_sp500_companies",
+        lambda _n: [("AAA", 3.0), ("BBB", 2.0), ("CCC", 1.0)],
+    )
+    monkeypatch.setattr(app, "_cached_is_same_company", lambda *_a: False)
+
+    def run_once(
+        first_val_aaa: float,
+    ) -> tuple[str, pl.DataFrame, pl.DataFrame, datetime.date]:
+        batch = make_batch(first_val_aaa)
+        coint_frames: list[pl.DataFrame] = []
+        cutoffs: list[datetime.date] = []
+
+        monkeypatch.setattr(
+            app,
+            "_cached_load_yfinance_data_many_tickers",
+            lambda *_a, **_k: batch,
+        )
+        monkeypatch.setattr(
+            app,
+            "_cached_load_yfinance_data_two_tickers",
+            lambda t1, t2, *_a, **_k: make_pair(batch, t1, t2),
+        )
+        monkeypatch.setattr(
+            app,
+            "_display_cointegration_result",
+            lambda df, _ctx: coint_frames.append(df),
+        )
+
+        pair_data, ticker_display, _ = (
+            app.prepare_pairs_trading_strategy_with_optimisation(
+                dates[0],
+                dates[-1],
+                {"window": 5, "entry_z_score": 1.0, "exit_z_score": 0.2},
+                optimise=False,
+                cutoff_callback=cutoffs.append,
+            )
+        )
+        assert cutoffs == [expected_cutoff]
+        assert len(coint_frames) == 1
+        val_data = _get_final_backtest_data(
+            pair_data,
+            use_validation_data=True,
+            walk_forward=False,
+            selection_cutoff_date=cutoffs[0],
+        )
+        return ticker_display, coint_frames[0], val_data, cutoffs[0]
+
+    display_a, coint_a, val_a, cutoff_a = run_once(float(aaa_base[70] or 135.0))
+    assert display_a == "AAA vs. BBB"
+    assert cutoff_a == expected_cutoff
+    # Cointegration diagnostic uses the exact 70-row selection training split
+    # (dates[0..69]) and held-out validation starts at dates[70] (29 rows).
+    assert coint_a["Date"].to_list() == dates[:70]
+    assert val_a["Date"].to_list() == dates[70:99]
+    assert set(coint_a["Date"].to_list()).isdisjoint(set(val_a["Date"].to_list()))
+
+    # Perturbing the first displayed validation close (dates[70]) must not
+    # change the selected pair or the training cointegration split.
+    display_b, coint_b, val_b, _ = run_once(500.0)
+    assert display_b == display_a
+    assert coint_b.equals(coint_a)
+    assert val_b["Date"].to_list() == dates[70:99]
+
+
+def test_main_auto_select_threads_selection_cutoff_to_final_backtest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify app.main threads captured selection cutoff into final OOS run."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(100)]
+    full_prices = [100.0 - 0.1 * i for i in range(100)]
+    short_prices: list[float | None] = [
+        100.0 + 5.0 * (1 if (i // 3) % 2 == 0 else -1) for i in range(99)
+    ] + [None]
+    batch = pl.DataFrame(
+        {
+            "Date": dates,
+            "FULL": full_prices,
+            "SHORT": short_prices,
+        }
+    )
+
+    config = BacktestConfig(
+        ticker="",
+        start_date=dates[0],
+        end_date=dates[-1],
+        strategy_type="Mean Reversion",
+        auto_select_tickers=True,
+        optimise=False,
+        walk_forward=False,
+        strategy_params={"window": 3, "std_dev": 0.5},
+    )
+    captured: dict[str, Any] = {}
+
+    monkeypatch.setattr(app.st, "session_state", {})
+    monkeypatch.setattr(app, "get_sidebar_inputs", lambda: (config, True))
+    monkeypatch.setattr(
+        app,
+        "_cached_get_top_sp500_companies",
+        lambda _n: [("FULL", 2.0), ("SHORT", 1.0)],
+    )
+    monkeypatch.setattr(
+        app,
+        "_cached_load_yfinance_data_many_tickers",
+        lambda *_a, **_k: batch,
+    )
+    monkeypatch.setattr(
+        app,
+        "_cached_load_yfinance_data_one_ticker",
+        lambda ticker, *_a, **_k: (
+            batch.select(["Date", pl.col(ticker).alias("Close")])
+            .drop_nulls(subset=["Close"])
+            .sort("Date")
+        ),
+    )
+    monkeypatch.setattr(app, "_cached_get_full_company_name", lambda t: f"{t} Corp")
+    monkeypatch.setattr(app, "display_performance_metrics", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "_display_benchmark_comparison", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        app,
+        "plot_equity_curve",
+        lambda results, *_a, **_k: captured.__setitem__(
+            "plotted_dates", results["Date"].to_list()
+        ),
+    )
+    monkeypatch.setattr(app, "plot_strategy_returns", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "display_returns_by_month", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "display_trade_ledger", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "display_historical_results", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        app.Backtester,
+        "save_results",
+        lambda self, store=None: captured.__setitem__(
+            "saved_dates", self.data["Date"].to_list()
+        ),
+    )
+
+    app.main()
+
+    assert captured["plotted_dates"] == dates[70:99]
+    assert captured["saved_dates"] == dates[70:99]

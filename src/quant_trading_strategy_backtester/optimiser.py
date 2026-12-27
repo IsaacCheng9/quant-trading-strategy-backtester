@@ -944,6 +944,9 @@ def run_optimisation(
         [Sequence[str], datetime.date, datetime.date], pl.DataFrame | None
     ]
     | None = None,
+    *,
+    cutoff_date: datetime.date | None = None,
+    cutoff_callback: CutoffCallback | None = None,
 ) -> tuple[dict[str, Any], dict[str, float]]:
     """Run optimisation for strategy parameters or ticker selection.
 
@@ -968,6 +971,11 @@ def run_optimisation(
         transaction_cost_bps: Transaction cost per trade in basis points.
         slippage_bps: Slippage per trade in basis points.
         load_many_tickers: Optional batched multi-ticker loader override.
+        cutoff_date: Optional first validation date (inclusive) for standard
+            parameter optimisation. When set and ``walk_forward`` is False,
+            split ``data`` via ``split_data_by_cutoff_date``.
+        cutoff_callback: Optional callback forwarded to Buy and Hold ticker
+            selection to capture its shared calendar cutoff date.
 
     Returns:
         A tuple containing:
@@ -992,6 +1000,7 @@ def run_optimisation(
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
             load_many_tickers=load_many_tickers,
+            cutoff_callback=cutoff_callback,
         )
         if status_callback is not None:
             status_callback(f"Best ticker for Buy and Hold: {best_ticker}")
@@ -1010,7 +1019,15 @@ def run_optimisation(
         if fold_results_callback is not None:
             fold_results_callback(fold_results)
     else:
-        train_data, test_data = _split_data(data)
+        if cutoff_date is not None:
+            train_data = get_training_data(
+                data, walk_forward=False, cutoff_date=cutoff_date
+            )
+            test_data = get_validation_data(
+                data, walk_forward=False, cutoff_date=cutoff_date
+            )
+        else:
+            train_data, test_data = _split_data(data)
         strategy_params, metrics = optimise_strategy_params(
             train_data,
             strategy_type,
