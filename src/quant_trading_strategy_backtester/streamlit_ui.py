@@ -6,6 +6,11 @@ from typing import Any
 
 import streamlit as st
 
+from quant_trading_strategy_backtester.backtester import (
+    DEFAULT_EXECUTION_PRICE,
+    DEFAULT_OPTIMISATION_METRIC,
+    OPTIMISATION_METRICS,
+)
 from quant_trading_strategy_backtester.benchmark import BENCHMARK_TICKER
 from quant_trading_strategy_backtester.strategies.base import TRADING_STRATEGIES
 from quant_trading_strategy_backtester.utils import (
@@ -15,6 +20,11 @@ from quant_trading_strategy_backtester.utils import (
     NUM_TOP_COMPANIES_ONE_TICKER,
     NUM_TOP_COMPANIES_TWO_TICKERS,
 )
+
+EXECUTION_PRICE_LABELS: dict[str, str] = {
+    "Close": "close",
+    "Next Open": "next_open",
+}
 
 WALK_FORWARD_HELP_DISABLED = (
     "Unavailable with automatic ticker selection because its selection window "
@@ -44,6 +54,19 @@ class BacktestConfig:
     transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS
     benchmark_ticker: str = BENCHMARK_TICKER
+    execution_price: str = DEFAULT_EXECUTION_PRICE
+    optimisation_metric: str = ""
+    min_trades: int = 0
+
+    def __post_init__(self) -> None:
+        """Resolve strategy-appropriate default optimisation metric."""
+        if not self.optimisation_metric:
+            default_metric = (
+                "Total Return"
+                if self.strategy_type == "Buy and Hold"
+                else DEFAULT_OPTIMISATION_METRIC
+            )
+            object.__setattr__(self, "optimisation_metric", default_metric)
 
 
 def _render_auto_select_checkbox(strategy_type: str) -> bool:
@@ -172,6 +195,13 @@ def get_sidebar_inputs() -> tuple[BacktestConfig, bool]:
         )
 
         walk_forward = False
+        default_metric = (
+            "Total Return"
+            if strategy_type == "Buy and Hold"
+            else DEFAULT_OPTIMISATION_METRIC
+        )
+        optimisation_metric = default_metric
+        min_trades = 0
         strategy_params: dict[str, Any]
         if strategy_type == "Buy and Hold":
             strategy_params = {}
@@ -190,9 +220,37 @@ def get_sidebar_inputs() -> tuple[BacktestConfig, bool]:
         else:
             strategy_params = get_fixed_params(strategy_type, container=st)
 
+        if optimise or auto_select_tickers:
+            optimisation_metric = st.selectbox(
+                "Optimisation Metric",
+                list(OPTIMISATION_METRICS),
+                index=OPTIMISATION_METRICS.index(default_metric),
+            )
+        if optimise:
+            min_trades = st.number_input(
+                "Minimum Trades",
+                min_value=0,
+                value=0,
+                step=1,
+                help=(
+                    "Exclude candidate parameter sets with fewer trade "
+                    "events than this threshold during optimisation."
+                ),
+            )
+
         initial_capital, transaction_cost_bps, slippage_bps = get_trading_assumptions(
             container=st
         )
+        execution_price_label = st.selectbox(
+            "Execution Price",
+            list(EXECUTION_PRICE_LABELS.keys()),
+            index=0,
+            help=(
+                "Close fills signals at the bar's closing price. Next Open "
+                "executes close-of-bar signals at the next bar's opening price."
+            ),
+        )
+        execution_price = EXECUTION_PRICE_LABELS[execution_price_label]
         raw_benchmark_ticker = (
             st.text_input("Benchmark Ticker", value=BENCHMARK_TICKER).strip().upper()
         )
@@ -212,6 +270,9 @@ def get_sidebar_inputs() -> tuple[BacktestConfig, bool]:
         transaction_cost_bps=transaction_cost_bps,
         slippage_bps=slippage_bps,
         benchmark_ticker=benchmark_ticker,
+        execution_price=execution_price,
+        optimisation_metric=optimisation_metric,
+        min_trades=min_trades,
     )
     return config, submitted
 

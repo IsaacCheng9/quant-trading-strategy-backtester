@@ -1,5 +1,6 @@
 """Tests for Streamlit app helpers."""
 
+import dataclasses
 import datetime
 import math
 import random
@@ -5471,3 +5472,551 @@ def test_compute_deflated_sharpe_invalidates_bankrupt_non_negative_mean() -> Non
     assert dsr_neg is not None
     assert math.isfinite(dsr_neg)
     assert 0.0 <= dsr_neg < 0.5
+
+
+def test_include_open_validation_and_cache_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify include_open frame validation and separate cache entries."""
+    dates = [datetime.date(2023, 1, 2) + datetime.timedelta(days=i) for i in range(4)]
+    close_only = pl.DataFrame({"Date": dates, "Close": [100.0, 101.0, 102.0, 103.0]})
+    with_open = pl.DataFrame(
+        {
+            "Date": dates,
+            "Open": [99.5, 100.5, 101.5, 102.5],
+            "Close": [100.0, 101.0, 102.0, 103.0],
+        }
+    )
+    bad_open = pl.DataFrame(
+        {
+            "Date": dates,
+            "Open": [99.5, 0.0, 101.5, 102.5],
+            "Close": [100.0, 101.0, 102.0, 103.0],
+        }
+    )
+    assert app._has_valid_one_ticker_frame(close_only) is True
+    assert app._has_valid_one_ticker_frame(close_only, include_open=True) is False
+    assert app._has_valid_one_ticker_frame(bad_open, include_open=True) is False
+    assert app._has_valid_one_ticker_frame(with_open, include_open=True) is True
+
+    pair_close = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close_1": [100.0, 101.0, 102.0, 103.0],
+            "Close_2": [200.0, 201.0, 202.0, 203.0],
+        }
+    )
+    pair_open = pl.DataFrame(
+        {
+            "Date": dates,
+            "Open_1": [99.0, 100.0, 101.0, 102.0],
+            "Open_2": [199.0, 200.0, 201.0, 202.0],
+            "Close_1": [100.0, 101.0, 102.0, 103.0],
+            "Close_2": [200.0, 201.0, 202.0, 203.0],
+        }
+    )
+    assert app._has_valid_two_ticker_frame(pair_close, include_open=True) is False
+    assert app._has_valid_two_ticker_frame(pair_open, include_open=True) is True
+
+    one_calls: list[bool] = []
+
+    def fake_one(
+        _ticker: str,
+        _start: datetime.date,
+        _end: datetime.date,
+        *,
+        include_open: bool = False,
+    ) -> pl.DataFrame:
+        one_calls.append(include_open)
+        return with_open if include_open else close_only
+
+    monkeypatch.setattr(app, "load_yfinance_data_one_ticker", fake_one)
+    assert app._cached_load_yfinance_data_one_ticker(
+        "AAPL", dates[0], dates[-1]
+    ).equals(close_only)
+    assert app._cached_load_yfinance_data_one_ticker(
+        "AAPL", dates[0], dates[-1], include_open=True
+    ).equals(with_open)
+    assert one_calls == [False, True]
+
+    # Targeted clear with include_open=True evicts only the open entry.
+    app._cached_load_yfinance_data_one_ticker.clear(
+        "AAPL", dates[0], dates[-1], include_open=True
+    )
+    app._cached_load_yfinance_data_one_ticker("AAPL", dates[0], dates[-1])
+    app._cached_load_yfinance_data_one_ticker(
+        "AAPL", dates[0], dates[-1], include_open=True
+    )
+    assert one_calls == [False, True, True]
+
+
+def test_config_save_keys_and_strategy_record_persist_new_controls() -> None:
+    """Verify config key, save key, and StrategyRecord distinguish new controls."""
+    dates = [datetime.date(2023, 1, 2), datetime.date(2023, 1, 3)]
+    frame = pl.DataFrame(
+        {"Date": dates, "Open": [100.0, 101.0], "Close": [101.0, 102.0]}
+    )
+    base_cfg = BacktestConfig(
+        ticker="AAPL",
+        start_date=dates[0],
+        end_date=dates[-1],
+        strategy_type="Mean Reversion",
+        auto_select_tickers=False,
+        optimise=True,
+        walk_forward=False,
+        strategy_params={"window": [5, 10], "std_dev": [1.0, 2.0]},
+    )
+    base_key = app._build_config_key(base_cfg)
+    assert (
+        app._build_config_key(
+            dataclasses.replace(base_cfg, execution_price="next_open")
+        )
+        != base_key
+    )
+    assert (
+        app._build_config_key(
+            dataclasses.replace(base_cfg, optimisation_metric="Sortino Ratio")
+        )
+        != base_key
+    )
+    assert (
+        app._build_config_key(dataclasses.replace(base_cfg, min_trades=3)) != base_key
+    )
+
+    metrics = {"Total Return": 0.1, "Sharpe Ratio": 1.2, "Max Drawdown": -0.05}
+    default_record = app._build_app_strategy_record(
+        "Mean Reversion",
+        {"window": 10, "std_dev": 1.5},
+        metrics,
+        "AAPL",
+        frame,
+        optimise=True,
+        walk_forward=False,
+        auto_select_tickers=False,
+    )
+    assert "execution_price" not in default_record.parameters
+    assert "optimisation_metric" not in default_record.parameters
+    assert "min_trades" not in default_record.parameters
+
+    custom_record = app._build_app_strategy_record(
+        "Mean Reversion",
+        {"window": 10, "std_dev": 1.5},
+        metrics,
+        "AAPL",
+        frame,
+        optimise=True,
+        walk_forward=False,
+        auto_select_tickers=False,
+        execution_price="next_open",
+        optimisation_metric="Calmar Ratio",
+        min_trades=4,
+    )
+    assert custom_record.parameters["execution_price"] == "next_open"
+    assert custom_record.parameters["optimisation_metric"] == "Calmar Ratio"
+    assert custom_record.parameters["min_trades"] == 4
+
+
+def test_app_main_wires_next_open_metric_min_trades_heatmap_and_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify app.main threads next_open, objective, min_trades, and heatmap."""
+    n_rows = 90
+    dates = [
+        datetime.date(2023, 1, 2) + datetime.timedelta(days=i) for i in range(n_rows)
+    ]
+    closes = [100.0 + 0.35 * i + 7.0 * math.sin(i / 4.0) for i in range(n_rows)]
+    opens = [closes[0]] + [
+        closes[i - 1] * (1.0 + 0.005 * math.cos(i)) for i in range(1, n_rows)
+    ]
+    asset_ohlc = pl.DataFrame({"Date": dates, "Open": opens, "Close": closes})
+    spy_df = pl.DataFrame(
+        {"Date": dates, "Close": [400.0 + 0.5 * i for i in range(n_rows)]}
+    )
+
+    load_calls: list[tuple[str, bool]] = []
+
+    def fake_load_one(
+        ticker: str,
+        start: datetime.date,
+        end: datetime.date,
+        *,
+        include_open: bool = False,
+    ) -> pl.DataFrame:
+        load_calls.append((ticker, include_open))
+        source = asset_ohlc if ticker == "AAPL" else spy_df
+        return source.filter((pl.col("Date") >= start) & (pl.col("Date") <= end))
+
+    config = BacktestConfig(
+        ticker="AAPL",
+        start_date=dates[0],
+        end_date=dates[-1],
+        strategy_type="Mean Reversion",
+        auto_select_tickers=False,
+        optimise=True,
+        walk_forward=False,
+        strategy_params={"window": [5, 10], "std_dev": [0.8, 1.2]},
+        initial_capital=100_000.0,
+        transaction_cost_bps=5.0,
+        slippage_bps=2.0,
+        execution_price="next_open",
+        optimisation_metric="Sortino Ratio",
+        min_trades=2,
+    )
+    sidebar_calls = iter([(config, True), (config, False)])
+    fake_session_state: dict[str, Any] = {}
+    saved_store = InMemoryStrategyStore()
+    plotly_figs: list[Any] = []
+
+    class _FakeCol:
+        def metric(self, *_a: Any, **_k: Any) -> None:
+            return None
+
+        def download_button(self, *_a: Any, **_k: Any) -> bool:
+            return False
+
+    monkeypatch.setattr(app.st, "session_state", fake_session_state)
+    monkeypatch.setattr(app, "get_sidebar_inputs", lambda: next(sidebar_calls))
+    monkeypatch.setattr(app, "load_yfinance_data_one_ticker", fake_load_one)
+    monkeypatch.setattr(app, "get_full_company_name", lambda t: f"{t} Corp.")
+    monkeypatch.setattr(app, "_get_strategy_store", lambda: saved_store)
+    monkeypatch.setattr(app, "display_performance_metrics", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "display_trade_analytics", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "display_benchmark_metrics", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "plot_equity_curve", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "plot_strategy_returns", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "display_returns_by_month", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "display_trade_ledger", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "display_historical_results", lambda *_a, **_k: None)
+    monkeypatch.setattr(app.st, "plotly_chart", plotly_figs.append)
+    monkeypatch.setattr(app.st, "columns", lambda n: [_FakeCol() for _ in range(n)])
+
+    app.main()
+
+    assert ("AAPL", True) in load_calls
+    assert ("SPY", False) in load_calls
+    bundle = fake_session_state["cached_backtest_bundle"]
+    assert bundle["optimisation_metric"] == "Sortino Ratio"
+    assert "execution_fill_price" in bundle["results"].columns
+
+    # Heatmap renders Sortino Ratio cleanly (without treating Trade Events as a param).
+    fig_dicts = [fig.to_dict() for fig in plotly_figs]
+    heatmap_figs = [
+        d
+        for d in fig_dicts
+        if "Parameter Sensitivity Heatmap" in d["layout"]["title"]["text"]
+    ]
+    assert len(heatmap_figs) == 1
+    assert "Sortino Ratio" in heatmap_figs[0]["layout"]["title"]["text"]
+    assert heatmap_figs[0]["layout"]["xaxis"]["title"]["text"] == "Window"
+    assert heatmap_figs[0]["layout"]["yaxis"]["title"]["text"] == "Standard Deviation"
+
+    # Saved record persists non-default execution, metric, and min_trades.
+    saved = saved_store.list_recent()
+    assert len(saved) == 1
+    assert saved[0].parameters["execution_price"] == "next_open"
+    assert saved[0].parameters["optimisation_metric"] == "Sortino Ratio"
+    assert saved[0].parameters["min_trades"] == 2
+
+    # Replay preserves Sortino Ratio heatmap without re-executing.
+    monkeypatch.setattr(
+        app,
+        "_execute_active_config",
+        lambda *_a, **_k: pytest.fail("Replay must not re-execute active config"),
+    )
+    app.main()
+    replayed_heatmaps = [
+        fig.to_dict()["layout"]["title"]["text"]
+        for fig in plotly_figs[len(fig_dicts) :]
+        if "Parameter Sensitivity Heatmap (Sortino Ratio)"
+        in fig.to_dict()["layout"]["title"]["text"]
+    ]
+    assert len(replayed_heatmaps) == 1
+
+
+def test_prepare_pairs_auto_select_next_open_loads_open_prices(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify auto-select pairs screens on close batch and loads Open for winner."""
+    dates = [datetime.date(2023, 1, 2) + datetime.timedelta(days=i) for i in range(20)]
+    cutoff = dates[12]
+    pair_open_df = pl.DataFrame(
+        {
+            "Date": dates,
+            "Open_1": [100.0 + i for i in range(20)],
+            "Open_2": [200.0 + i for i in range(20)],
+            "Close_1": [100.5 + i for i in range(20)],
+            "Close_2": [200.5 + i for i in range(20)],
+        }
+    )
+    opt_captured: dict[str, Any] = {}
+    two_loader_calls: list[bool] = []
+
+    def fake_opt_pairs(*_a: Any, **kwargs: Any):
+        opt_captured.update(kwargs)
+        cb = kwargs.get("cutoff_callback")
+        if callable(cb):
+            cb(cutoff)
+        return (
+            ("AAPL", "MSFT"),
+            {"window": 10, "entry_z_score": 2.0, "exit_z_score": 0.5},
+            {"Sharpe Ratio": 1.2},
+        )
+
+    def fake_load_two(
+        _t1: str,
+        _t2: str,
+        _s: datetime.date,
+        _e: datetime.date,
+        *,
+        include_open: bool = False,
+    ) -> pl.DataFrame:
+        two_loader_calls.append(include_open)
+        return pair_open_df
+
+    monkeypatch.setattr(
+        app,
+        "_cached_get_top_sp500_companies",
+        lambda _n: [("AAPL", 2.0), ("MSFT", 1.0)],
+    )
+    monkeypatch.setattr(app, "optimise_pairs_trading_tickers", fake_opt_pairs)
+    monkeypatch.setattr(app, "load_yfinance_data_two_tickers", fake_load_two)
+    monkeypatch.setattr(
+        app,
+        "_display_cointegration_result",
+        lambda *_a, **_k: None,
+    )
+
+    loaded_df, display, _ = app.prepare_pairs_trading_strategy_with_optimisation(
+        dates[0],
+        dates[-1],
+        {"window": [10], "entry_z_score": [2.0], "exit_z_score": [0.5]},
+        optimise=True,
+        optimisation_metric="Calmar Ratio",
+        min_trades=3,
+        execution_price="next_open",
+    )
+
+    assert opt_captured["optimisation_metric"] == "Calmar Ratio"
+    assert opt_captured["min_trades"] == 3
+    assert two_loader_calls == [True]
+    assert "Open_1" in loaded_df.columns
+    assert "Open_2" in loaded_df.columns
+    assert display == "AAPL vs. MSFT"
+
+
+def test_clear_ticker_download_cache_evicts_include_open_entries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify targeted cache eviction handles include_open=True for single and pairs."""
+    start = datetime.date(2023, 1, 2)
+    end = datetime.date(2023, 1, 10)
+    one_calls: list[bool] = []
+    two_calls: list[bool] = []
+    one_df = pl.DataFrame(
+        {
+            "Date": [start, end],
+            "Open": [100.0, 101.0],
+            "Close": [100.5, 101.5],
+        }
+    )
+    two_df = pl.DataFrame(
+        {
+            "Date": [start, end],
+            "Open_1": [100.0, 101.0],
+            "Open_2": [200.0, 201.0],
+            "Close_1": [100.5, 101.5],
+            "Close_2": [200.5, 201.5],
+        }
+    )
+
+    def fake_one(_t: str, _s: Any, _e: Any, *, include_open: bool = False):
+        one_calls.append(include_open)
+        return one_df if include_open else one_df.select(["Date", "Close"])
+
+    def fake_two(_t1: str, _t2: str, _s: Any, _e: Any, *, include_open: bool = False):
+        two_calls.append(include_open)
+        return two_df if include_open else two_df.select(["Date", "Close_1", "Close_2"])
+
+    monkeypatch.setattr(app, "load_yfinance_data_one_ticker", fake_one)
+    monkeypatch.setattr(app, "load_yfinance_data_two_tickers", fake_two)
+    app._cached_load_yfinance_data_one_ticker.clear()
+    app._cached_load_yfinance_data_two_tickers.clear()
+
+    app._cached_load_yfinance_data_one_ticker("AAPL", start, end, include_open=True)
+    app._clear_ticker_download_cache(
+        "Mean Reversion", "AAPL", start, end, include_open=True
+    )
+    app._cached_load_yfinance_data_one_ticker("AAPL", start, end, include_open=True)
+    assert one_calls == [True, True]
+
+    app._cached_load_yfinance_data_two_tickers(
+        "AAPL", "MSFT", start, end, include_open=True
+    )
+    app._clear_ticker_download_cache(
+        "Pairs Trading", ["AAPL", "MSFT"], start, end, include_open=True
+    )
+    app._cached_load_yfinance_data_two_tickers(
+        "AAPL", "MSFT", start, end, include_open=True
+    )
+    assert two_calls == [True, True]
+
+
+def test_walk_forward_ui_and_cached_backtest_forward_new_controls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify walk-forward UI wrapper and cached backtest forward new controls."""
+    dates = [datetime.date(2023, 1, 2) + datetime.timedelta(days=i) for i in range(10)]
+    price_df = pl.DataFrame(
+        {
+            "Date": dates,
+            "Open": [100.0 + i for i in range(10)],
+            "Close": [100.5 + i for i in range(10)],
+        }
+    )
+    wf_captured: dict[str, Any] = {}
+    bt_captured: dict[str, Any] = {}
+
+    def fake_wf(*_a: Any, **kwargs: Any):
+        wf_captured.update(kwargs)
+        return (
+            {"short_window": 2, "long_window": 4},
+            price_df,
+            {"Total Return": 0.1, "Sharpe Ratio": 1.0},
+        )
+
+    def fake_bt(*_a: Any, **kwargs: Any):
+        bt_captured.update(kwargs)
+        return price_df, {"Total Return": 0.1, "Sharpe Ratio": 1.0}
+
+    monkeypatch.setattr(app, "run_walk_forward_optimisation", fake_wf)
+    monkeypatch.setattr(app, "run_backtest", fake_bt)
+    app._cached_run_backtest.clear()
+
+    app._run_walk_forward_optimisation_with_ui(
+        price_df,
+        "Moving Average Crossover",
+        {"short_window": [2], "long_window": [4]},
+        "AAPL",
+        optimisation_metric="Sortino Ratio",
+        min_trades=2,
+        execution_price="next_open",
+    )
+    assert wf_captured["optimisation_metric"] == "Sortino Ratio"
+    assert wf_captured["min_trades"] == 2
+    assert wf_captured["execution_price"] == "next_open"
+
+    app._cached_run_backtest(
+        price_df,
+        "Buy and Hold",
+        {},
+        "AAPL",
+        execution_price="next_open",
+    )
+    assert bt_captured["execution_price"] == "next_open"
+
+
+def test_prepare_helpers_forward_next_open_metric_and_min_trades(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify auto-select and manual pairs prep helpers forward new controls."""
+    dates = [datetime.date(2023, 1, 2) + datetime.timedelta(days=i) for i in range(20)]
+    cutoff = dates[12]
+    one_open_df = pl.DataFrame(
+        {
+            "Date": dates,
+            "Open": [100.0 + i for i in range(20)],
+            "Close": [100.5 + i for i in range(20)],
+        }
+    )
+    two_open_df = pl.DataFrame(
+        {
+            "Date": dates,
+            "Open_1": [100.0 + i for i in range(20)],
+            "Open_2": [200.0 + i for i in range(20)],
+            "Close_1": [100.5 + i for i in range(20)],
+            "Close_2": [200.5 + i for i in range(20)],
+        }
+    )
+    bh_captured: dict[str, Any] = {}
+    single_captured: dict[str, Any] = {}
+    one_include_open_calls: list[bool] = []
+    two_include_open_calls: list[bool] = []
+
+    def fake_opt_bh(*_a: Any, **kwargs: Any):
+        bh_captured.update(kwargs)
+        cb = kwargs.get("cutoff_callback")
+        if callable(cb):
+            cb(cutoff)
+        return "AAPL", 1.5, {"Sharpe Ratio": 1.5}
+
+    def fake_opt_single(*_a: Any, **kwargs: Any):
+        single_captured.update(kwargs)
+        cb = kwargs.get("cutoff_callback")
+        if callable(cb):
+            cb(cutoff)
+        return "AAPL"
+
+    def fake_load_one(_t: str, _s: Any, _e: Any, *, include_open: bool = False):
+        one_include_open_calls.append(include_open)
+        return one_open_df
+
+    def fake_load_two(
+        _t1: str, _t2: str, _s: Any, _e: Any, *, include_open: bool = False
+    ):
+        two_include_open_calls.append(include_open)
+        return two_open_df
+
+    monkeypatch.setattr(
+        app,
+        "_cached_get_top_sp500_companies",
+        lambda _n: [("AAPL", 2.0), ("MSFT", 1.0)],
+    )
+    monkeypatch.setattr(app, "optimise_buy_and_hold_ticker", fake_opt_bh)
+    monkeypatch.setattr(app, "optimise_single_ticker_strategy_ticker", fake_opt_single)
+    monkeypatch.setattr(app, "load_yfinance_data_one_ticker", fake_load_one)
+    monkeypatch.setattr(app, "load_yfinance_data_two_tickers", fake_load_two)
+    monkeypatch.setattr(app, "_display_cointegration_result", lambda *_a, **_k: None)
+    app._cached_load_yfinance_data_one_ticker.clear()
+    app._cached_load_yfinance_data_two_tickers.clear()
+
+    bh_df, bh_ticker, _ = app.prepare_buy_and_hold_strategy_with_optimisation(
+        dates[0],
+        dates[-1],
+        optimisation_metric="Sharpe Ratio",
+        execution_price="next_open",
+    )
+    assert bh_captured["optimisation_metric"] == "Sharpe Ratio"
+    assert bh_ticker == "AAPL"
+    assert "Open" in bh_df.columns
+
+    app._cached_load_yfinance_data_one_ticker.clear()
+    single_df, single_ticker, _ = app.prepare_single_ticker_strategy_with_optimisation(
+        dates[0],
+        dates[-1],
+        "Mean Reversion",
+        {"window": 5, "std_dev": 1.5},
+        optimise=False,
+        optimisation_metric="Calmar Ratio",
+        min_trades=2,
+        execution_price="next_open",
+    )
+    assert single_captured["optimisation_metric"] == "Calmar Ratio"
+    assert single_captured["min_trades"] == 2
+    assert single_ticker == "AAPL"
+    assert "Open" in single_df.columns
+    assert one_include_open_calls == [True, True]
+
+    pairs_df, pairs_display, _, _ = (
+        app.prepare_pairs_trading_strategy_without_optimisation(
+            ("AAPL", "MSFT"),
+            dates[0],
+            dates[-1],
+            {"window": 5, "entry_z_score": 2.0, "exit_z_score": 0.5},
+            optimise=False,
+            execution_price="next_open",
+        )
+    )
+    assert two_include_open_calls == [True]
+    assert "Open_1" in pairs_df.columns
+    assert "Open_2" in pairs_df.columns
+    assert pairs_display == "AAPL vs. MSFT"

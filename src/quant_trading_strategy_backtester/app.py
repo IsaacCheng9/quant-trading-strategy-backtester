@@ -29,6 +29,9 @@ import polars as pl
 import streamlit as st
 
 from quant_trading_strategy_backtester.backtester import (
+    DEFAULT_EXECUTION_PRICE,
+    DEFAULT_OPTIMISATION_METRIC,
+    OPTIMISATION_METRICS,
     TRADING_DAYS_PER_YEAR,
     build_trade_ledger,
     calculate_round_trip_trade_analytics,
@@ -176,6 +179,7 @@ class _BacktestRunBundle(TypedDict):
     trade_analytics: dict[str, float] | None
     grid_results: list[dict[str, Any]] | None
     deflated_sharpe: float | None
+    optimisation_metric: str
     ui_events: tuple[tuple[str, Any], ...]
 
 
@@ -268,25 +272,41 @@ def _has_valid_date_column(df: pl.DataFrame) -> bool:
     return date_col.null_count() == 0
 
 
-def _has_valid_one_ticker_frame(df: pl.DataFrame) -> bool:
-    """Return True if df has valid temporal Date and finite positive Close."""
+def _has_valid_one_ticker_frame(
+    df: pl.DataFrame, *, include_open: bool = False
+) -> bool:
+    """Return True if df has valid temporal Date and finite positive prices."""
     if df.is_empty() or not _has_valid_date_column(df):
         return False
-    expr = _valid_close_expr(df, "Close")
-    if expr is None:
+    close_expr = _valid_close_expr(df, "Close")
+    if close_expr is None:
         return False
-    return bool(df.select(expr.all()).item())
+    if include_open:
+        open_expr = _valid_close_expr(df, "Open")
+        if open_expr is None:
+            return False
+        return bool(df.select((close_expr & open_expr).all()).item())
+    return bool(df.select(close_expr.all()).item())
 
 
-def _has_valid_two_ticker_frame(df: pl.DataFrame) -> bool:
-    """Return True if df has valid temporal Date and finite positive closes."""
+def _has_valid_two_ticker_frame(
+    df: pl.DataFrame, *, include_open: bool = False
+) -> bool:
+    """Return True if df has valid temporal Date and finite positive prices."""
     if df.is_empty() or not _has_valid_date_column(df):
         return False
     expr_1 = _valid_close_expr(df, "Close_1")
     expr_2 = _valid_close_expr(df, "Close_2")
     if expr_1 is None or expr_2 is None:
         return False
-    return bool(df.select((expr_1 & expr_2).all()).item())
+    combined = expr_1 & expr_2
+    if include_open:
+        open_1 = _valid_close_expr(df, "Open_1")
+        open_2 = _valid_close_expr(df, "Open_2")
+        if open_1 is None or open_2 is None:
+            return False
+        combined = combined & open_1 & open_2
+    return bool(df.select(combined.all()).item())
 
 
 def _has_valid_batch_ticker_column(df: pl.DataFrame, col: str) -> bool:
@@ -422,15 +442,27 @@ def _clear_ticker_download_cache(
     tickers: str | Sequence[str],
     start_date: datetime.date,
     end_date: datetime.date,
+    *,
+    include_open: bool = False,
 ) -> None:
     """Evict the cached Yahoo Finance entry for the rejected request."""
     if strategy_type == "Pairs Trading":
         if not isinstance(tickers, str) and len(tickers) == 2:
-            _cached_load_yfinance_data_two_tickers.clear(
-                tickers[0], tickers[1], start_date, end_date
-            )
+            if include_open:
+                _cached_load_yfinance_data_two_tickers.clear(
+                    tickers[0], tickers[1], start_date, end_date, include_open=True
+                )
+            else:
+                _cached_load_yfinance_data_two_tickers.clear(
+                    tickers[0], tickers[1], start_date, end_date
+                )
     elif isinstance(tickers, str):
-        _cached_load_yfinance_data_one_ticker.clear(tickers, start_date, end_date)
+        if include_open:
+            _cached_load_yfinance_data_one_ticker.clear(
+                tickers, start_date, end_date, include_open=True
+            )
+        else:
+            _cached_load_yfinance_data_one_ticker.clear(tickers, start_date, end_date)
 
 
 @st.cache_data(ttl=MARKET_DATA_CACHE_TTL_SECONDS, max_entries=128)
@@ -438,10 +470,16 @@ def _load_yfinance_data_one_ticker_cached_impl(
     ticker: str,
     start_date: datetime.date,
     end_date: datetime.date,
+    include_open: bool = False,
 ) -> pl.DataFrame:
     """Cache valid single-ticker Yahoo Finance downloads across reruns."""
-    result = load_yfinance_data_one_ticker(ticker, start_date, end_date)
-    if not _has_valid_one_ticker_frame(result):
+    if include_open:
+        result = load_yfinance_data_one_ticker(
+            ticker, start_date, end_date, include_open=True
+        )
+    else:
+        result = load_yfinance_data_one_ticker(ticker, start_date, end_date)
+    if not _has_valid_one_ticker_frame(result, include_open=include_open):
         raise _EmptyCachedResultError(result)
     return result
 
@@ -450,17 +488,36 @@ def _load_yfinance_data_one_ticker_uncached_empty(
     ticker: str,
     start_date: datetime.date,
     end_date: datetime.date,
+    *,
+    include_open: bool = False,
 ) -> pl.DataFrame:
     """Return single-ticker data without caching empty or invalid frames."""
     try:
-        return _load_yfinance_data_one_ticker_cached_impl(ticker, start_date, end_date)
+        return _load_yfinance_data_one_ticker_cached_impl(
+            ticker, start_date, end_date, include_open
+        )
     except _EmptyCachedResultError as exc:
         return cast(pl.DataFrame, exc.value)
 
 
+def _clear_load_yfinance_data_one_ticker_cache(*args: Any, **kwargs: Any) -> None:
+    """Normalise targeted arguments before evicting single-ticker cache."""
+    if not args and not kwargs:
+        _load_yfinance_data_one_ticker_cached_impl.clear()
+        return
+    if len(args) == 3 and "include_open" in kwargs:
+        include_open = bool(kwargs.pop("include_open"))
+        _load_yfinance_data_one_ticker_cached_impl.clear(*args, include_open, **kwargs)
+        return
+    if len(args) == 3 and not kwargs:
+        _load_yfinance_data_one_ticker_cached_impl.clear(*args, False)
+        return
+    _load_yfinance_data_one_ticker_cached_impl.clear(*args, **kwargs)
+
+
 _cached_load_yfinance_data_one_ticker = _CachedCall(
     _load_yfinance_data_one_ticker_uncached_empty,
-    _load_yfinance_data_one_ticker_cached_impl.clear,
+    _clear_load_yfinance_data_one_ticker_cache,
 )
 
 
@@ -470,10 +527,16 @@ def _load_yfinance_data_two_tickers_cached_impl(
     ticker2: str,
     start_date: datetime.date,
     end_date: datetime.date,
+    include_open: bool = False,
 ) -> pl.DataFrame:
     """Cache valid two-ticker Yahoo Finance downloads across reruns."""
-    result = load_yfinance_data_two_tickers(ticker1, ticker2, start_date, end_date)
-    if not _has_valid_two_ticker_frame(result):
+    if include_open:
+        result = load_yfinance_data_two_tickers(
+            ticker1, ticker2, start_date, end_date, include_open=True
+        )
+    else:
+        result = load_yfinance_data_two_tickers(ticker1, ticker2, start_date, end_date)
+    if not _has_valid_two_ticker_frame(result, include_open=include_open):
         raise _EmptyCachedResultError(result)
     return result
 
@@ -483,19 +546,36 @@ def _load_yfinance_data_two_tickers_uncached_empty(
     ticker2: str,
     start_date: datetime.date,
     end_date: datetime.date,
+    *,
+    include_open: bool = False,
 ) -> pl.DataFrame:
     """Return two-ticker data without caching empty or invalid frames."""
     try:
         return _load_yfinance_data_two_tickers_cached_impl(
-            ticker1, ticker2, start_date, end_date
+            ticker1, ticker2, start_date, end_date, include_open
         )
     except _EmptyCachedResultError as exc:
         return cast(pl.DataFrame, exc.value)
 
 
+def _clear_load_yfinance_data_two_tickers_cache(*args: Any, **kwargs: Any) -> None:
+    """Normalise targeted arguments before evicting two-ticker cache."""
+    if not args and not kwargs:
+        _load_yfinance_data_two_tickers_cached_impl.clear()
+        return
+    if len(args) == 4 and "include_open" in kwargs:
+        include_open = bool(kwargs.pop("include_open"))
+        _load_yfinance_data_two_tickers_cached_impl.clear(*args, include_open, **kwargs)
+        return
+    if len(args) == 4 and not kwargs:
+        _load_yfinance_data_two_tickers_cached_impl.clear(*args, False)
+        return
+    _load_yfinance_data_two_tickers_cached_impl.clear(*args, **kwargs)
+
+
 _cached_load_yfinance_data_two_tickers = _CachedCall(
     _load_yfinance_data_two_tickers_uncached_empty,
-    _load_yfinance_data_two_tickers_cached_impl.clear,
+    _clear_load_yfinance_data_two_tickers_cache,
 )
 
 
@@ -792,6 +872,9 @@ def _run_optimisation_with_ui(
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
     *,
     cutoff_date: datetime.date | None = None,
+    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
+    min_trades: int = 0,
+    execution_price: str = DEFAULT_EXECUTION_PRICE,
 ) -> tuple[dict[str, Any], dict[str, float]]:
     """Run optimisation with Streamlit progress and summary widgets."""
     st.info("Optimising strategy. This may take a while...")
@@ -801,6 +884,14 @@ def _run_optimisation_with_ui(
     grid_results_callback = (
         captured_grid_results.append if captured_grid_results is not None else None
     )
+
+    extra_kwargs: dict[str, Any] = {}
+    if optimisation_metric != DEFAULT_OPTIMISATION_METRIC:
+        extra_kwargs["optimisation_metric"] = optimisation_metric
+    if min_trades != 0:
+        extra_kwargs["min_trades"] = min_trades
+    if execution_price != DEFAULT_EXECUTION_PRICE:
+        extra_kwargs["execution_price"] = execution_price
 
     with _streamlit_progress() as progress_callback:
         optimised_params, metrics = run_optimisation(
@@ -821,6 +912,7 @@ def _run_optimisation_with_ui(
             slippage_bps=slippage_bps,
             cutoff_date=cutoff_date,
             grid_results_callback=grid_results_callback,
+            **extra_kwargs,
         )
 
     duration = time.time() - start_time
@@ -839,6 +931,10 @@ def _run_walk_forward_optimisation_with_ui(
     initial_capital: float = DEFAULT_INITIAL_CAPITAL,
     transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+    *,
+    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
+    min_trades: int = 0,
+    execution_price: str = DEFAULT_EXECUTION_PRICE,
 ) -> tuple[dict[str, int | float], pl.DataFrame, dict[str, float]]:
     """Run walk-forward optimisation with Streamlit progress and widgets."""
     st.info("Optimising strategy. This may take a while...")
@@ -848,6 +944,14 @@ def _run_walk_forward_optimisation_with_ui(
     grid_results_callback = (
         captured_grid_results.append if captured_grid_results is not None else None
     )
+
+    extra_kwargs: dict[str, Any] = {}
+    if optimisation_metric != DEFAULT_OPTIMISATION_METRIC:
+        extra_kwargs["optimisation_metric"] = optimisation_metric
+    if min_trades != 0:
+        extra_kwargs["min_trades"] = min_trades
+    if execution_price != DEFAULT_EXECUTION_PRICE:
+        extra_kwargs["execution_price"] = execution_price
 
     with _streamlit_progress() as progress_callback:
         best_params, stitched_results, stitched_metrics = run_walk_forward_optimisation(
@@ -863,6 +967,7 @@ def _run_walk_forward_optimisation_with_ui(
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
             grid_results_callback=grid_results_callback,
+            **extra_kwargs,
         )
 
     duration = time.time() - start_time
@@ -881,8 +986,20 @@ def _cached_run_backtest(
     initial_capital: float = DEFAULT_INITIAL_CAPITAL,
     transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+    execution_price: str = DEFAULT_EXECUTION_PRICE,
 ) -> tuple[pl.DataFrame, dict]:
     """Cache run_backtest results across Streamlit reruns."""
+    if execution_price != DEFAULT_EXECUTION_PRICE:
+        return run_backtest(
+            data,
+            strategy_type,
+            strategy_params,
+            tickers,
+            initial_capital=initial_capital,
+            transaction_cost_bps=transaction_cost_bps,
+            slippage_bps=slippage_bps,
+            execution_price=execution_price,
+        )
     return run_backtest(
         data,
         strategy_type,
@@ -904,8 +1021,21 @@ def _cached_evaluate_validation_period(
     initial_capital: float = DEFAULT_INITIAL_CAPITAL,
     transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+    execution_price: str = DEFAULT_EXECUTION_PRICE,
 ) -> tuple[pl.DataFrame, dict[str, float]]:
     """Cache context-aware validation evaluation across Streamlit reruns."""
+    if execution_price != DEFAULT_EXECUTION_PRICE:
+        return evaluate_validation_period(
+            context_data,
+            validation_data,
+            strategy_type,
+            strategy_params,
+            tickers,
+            initial_capital=initial_capital,
+            transaction_cost_bps=transaction_cost_bps,
+            slippage_bps=slippage_bps,
+            execution_price=execution_price,
+        )
     return evaluate_validation_period(
         context_data,
         validation_data,
@@ -1265,6 +1395,8 @@ def _render_parameter_sensitivity_diagnostics(
     deflated_sharpe: float | None,
     strategy_type: str,
     best_params: Mapping[str, Any],
+    *,
+    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
 ) -> None:
     """Render Deflated Sharpe Ratio and parameter sensitivity heatmap."""
     if not grid_results or len(grid_results) <= 1:
@@ -1280,10 +1412,21 @@ def _render_parameter_sensitivity_diagnostics(
     dsr_col.metric("Deflated Sharpe Ratio", dsr_text)
     trials_col.metric("Evaluated Parameter Trials", f"{len(grid_results)}")
 
+    # Strip auxiliary metric columns (such as Trade Events) so heatmap axis
+    # inference sees only strategy parameters plus the plotted metric.
+    strip_keys = (set(OPTIMISATION_METRICS) | {"Trade Events"}) - {
+        "Total Return",
+        "Sharpe Ratio",
+        optimisation_metric,
+    }
+    heatmap_rows = [
+        {key: val for key, val in row.items() if key not in strip_keys}
+        for row in grid_results
+    ]
     heatmap_fig = plot_parameter_sensitivity_heatmap(
-        grid_results,
+        heatmap_rows,
         strategy_type=strategy_type,
-        metric="Sharpe Ratio",
+        metric=optimisation_metric,
         best_params=best_params,
     )
     if heatmap_fig is not None:
@@ -1347,6 +1490,8 @@ def prepare_buy_and_hold_strategy_with_optimisation(
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
     *,
     cutoff_callback: CutoffCallback | None = None,
+    optimisation_metric: str = "Total Return",
+    execution_price: str = DEFAULT_EXECUTION_PRICE,
 ) -> tuple[pl.DataFrame, str, dict[str, Any]]:
     """Prepare the Buy and Hold strategy with automatic ticker selection.
 
@@ -1361,6 +1506,8 @@ def prepare_buy_and_hold_strategy_with_optimisation(
         cutoff_callback: Optional callback invoked with the shared calendar
             cutoff date (first validation date, inclusive) used during ticker
             selection.
+        optimisation_metric: Metric used to rank candidate tickers.
+        execution_price: Execution price mode (``close`` or ``next_open``).
 
     Returns:
         A tuple containing:
@@ -1369,6 +1516,12 @@ def prepare_buy_and_hold_strategy_with_optimisation(
             - An empty dictionary (no strategy parameters for Buy and Hold).
     """
     _display_current_universe_warning()
+    include_open = execution_price == "next_open"
+    if include_open:
+        _emit_info(
+            "Candidate screening uses close-price batch data; the selected "
+            "ticker is loaded with Open prices for next-open backtesting."
+        )
     st.info(
         f"Ranking today's top {NUM_TOP_COMPANIES_ONE_TICKER} S&P 500 "
         "constituents. This may take a while..."
@@ -1389,6 +1542,9 @@ def prepare_buy_and_hold_strategy_with_optimisation(
             cutoff_callback(cutoff_date)
 
     # Optimise ticker selection.
+    bh_extra: dict[str, Any] = {}
+    if optimisation_metric != "Total Return":
+        bh_extra["optimisation_metric"] = optimisation_metric
     with _streamlit_progress() as progress_callback:
         best_ticker, _, _ = optimise_buy_and_hold_ticker(
             top_companies,
@@ -1401,13 +1557,19 @@ def prepare_buy_and_hold_strategy_with_optimisation(
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
             cutoff_callback=_capture_cutoff,
+            **bh_extra,
         )
 
     # Load historical data for the selected ticker.
-    data = _cached_load_yfinance_data_one_ticker(best_ticker, start_date, end_date)
-    if not _has_valid_one_ticker_frame(data) or not _has_held_out_validation_rows(
-        data, selection_cutoff_date
-    ):
+    if include_open:
+        data = _cached_load_yfinance_data_one_ticker(
+            best_ticker, start_date, end_date, include_open=True
+        )
+    else:
+        data = _cached_load_yfinance_data_one_ticker(best_ticker, start_date, end_date)
+    if not _has_valid_one_ticker_frame(
+        data, include_open=include_open
+    ) or not _has_held_out_validation_rows(data, selection_cutoff_date):
         return data, best_ticker, {}
 
     # Calculate and display the time taken for optimisation.
@@ -1433,6 +1595,9 @@ def prepare_single_ticker_strategy_with_optimisation(
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
     *,
     cutoff_callback: CutoffCallback | None = None,
+    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
+    min_trades: int = 0,
+    execution_price: str = DEFAULT_EXECUTION_PRICE,
 ) -> tuple[pl.DataFrame, str, dict[str, Any]]:
     """Prepare a single-ticker strategy with automatic ticker selection.
 
@@ -1452,6 +1617,9 @@ def prepare_single_ticker_strategy_with_optimisation(
         cutoff_callback: Optional callback invoked with the shared calendar
             cutoff date (first validation date, inclusive) used during ticker
             selection.
+        optimisation_metric: Metric used to rank candidates and parameters.
+        min_trades: Minimum number of trade events required per candidate.
+        execution_price: Execution price mode (``close`` or ``next_open``).
 
     Returns:
         A tuple containing:
@@ -1461,6 +1629,12 @@ def prepare_single_ticker_strategy_with_optimisation(
     """
     _validate_automatic_selection_mode(walk_forward)
     _display_current_universe_warning()
+    include_open = execution_price == "next_open"
+    if include_open:
+        _emit_info(
+            "Candidate screening uses close-price batch data; the selected "
+            "ticker is loaded with Open prices for next-open backtesting."
+        )
     st.info(
         f"Ranking today's top {NUM_TOP_COMPANIES_ONE_TICKER} S&P 500 "
         "constituents. This may take a while..."
@@ -1481,6 +1655,11 @@ def prepare_single_ticker_strategy_with_optimisation(
             cutoff_callback(cutoff_date)
 
     # Optimise ticker selection.
+    single_extra: dict[str, Any] = {}
+    if optimisation_metric != DEFAULT_OPTIMISATION_METRIC:
+        single_extra["optimisation_metric"] = optimisation_metric
+    if min_trades != 0:
+        single_extra["min_trades"] = min_trades
     with _streamlit_progress() as progress_callback:
         best_ticker = optimise_single_ticker_strategy_ticker(
             top_companies,
@@ -1496,13 +1675,19 @@ def prepare_single_ticker_strategy_with_optimisation(
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
             cutoff_callback=_capture_cutoff,
+            **single_extra,
         )
 
     # Load historical data for the selected ticker.
-    data = _cached_load_yfinance_data_one_ticker(best_ticker, start_date, end_date)
-    if not _has_valid_one_ticker_frame(data) or not _has_held_out_validation_rows(
-        data, selection_cutoff_date
-    ):
+    if include_open:
+        data = _cached_load_yfinance_data_one_ticker(
+            best_ticker, start_date, end_date, include_open=True
+        )
+    else:
+        data = _cached_load_yfinance_data_one_ticker(best_ticker, start_date, end_date)
+    if not _has_valid_one_ticker_frame(
+        data, include_open=include_open
+    ) or not _has_held_out_validation_rows(data, selection_cutoff_date):
         return (
             data,
             best_ticker,
@@ -1529,6 +1714,9 @@ def prepare_single_ticker_strategy_with_optimisation(
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
             cutoff_date=selection_cutoff_date,
+            optimisation_metric=optimisation_metric,
+            min_trades=min_trades,
+            execution_price=execution_price,
         )
     else:
         best_params = _first_valid_parameter_combination(strategy_type, strategy_params)
@@ -1564,6 +1752,9 @@ def prepare_pairs_trading_strategy_with_optimisation(
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
     *,
     cutoff_callback: CutoffCallback | None = None,
+    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
+    min_trades: int = 0,
+    execution_price: str = DEFAULT_EXECUTION_PRICE,
 ) -> tuple[pl.DataFrame, str, dict[str, int | float]]:
     """Prepare the pairs trading strategy with automatic pair selection.
 
@@ -1582,6 +1773,10 @@ def prepare_pairs_trading_strategy_with_optimisation(
         cutoff_callback: Optional callback invoked with the shared calendar
             cutoff date (first validation date, inclusive) used during pair
             selection.
+        optimisation_metric: Metric used to rank candidate pairs and
+            parameters.
+        min_trades: Minimum number of trade events required per candidate.
+        execution_price: Execution price mode (``close`` or ``next_open``).
 
     Returns:
         A tuple containing:
@@ -1591,6 +1786,12 @@ def prepare_pairs_trading_strategy_with_optimisation(
     """
     _validate_automatic_selection_mode(walk_forward)
     _display_current_universe_warning()
+    include_open = execution_price == "next_open"
+    if include_open:
+        _emit_info(
+            "Candidate pair screening uses close-price batch data; the "
+            "selected pair is loaded with Open prices for next-open backtesting."
+        )
     # Inform the user that the optimisation process is starting.
     st.info(
         f"Ranking pairs from today's top {NUM_TOP_COMPANIES_TWO_TICKERS} S&P 500 "
@@ -1619,6 +1820,11 @@ def prepare_pairs_trading_strategy_with_optimisation(
         if optimise and captured_grid_results is not None
         else None
     )
+    pair_extra: dict[str, Any] = {}
+    if optimisation_metric != DEFAULT_OPTIMISATION_METRIC:
+        pair_extra["optimisation_metric"] = optimisation_metric
+    if min_trades != 0:
+        pair_extra["min_trades"] = min_trades
     pair_batch_token = _ACTIVE_PAIR_BATCH_CAPTURE.set(captured_pair_batches)
     try:
         with _failed_company_lookup_scope(), _streamlit_progress() as progress_callback:
@@ -1637,26 +1843,33 @@ def prepare_pairs_trading_strategy_with_optimisation(
                 slippage_bps=slippage_bps,
                 cutoff_callback=_capture_cutoff,
                 grid_results_callback=grid_results_callback,
+                **pair_extra,
             )
     finally:
         _ACTIVE_PAIR_BATCH_CAPTURE.reset(pair_batch_token)
     ticker1, ticker2 = ticker
 
-    # Reuse the validated pair batch when available; otherwise download cleanly.
-    data = (
-        extract_pair_close_data(captured_pair_batches[-1], ticker1, ticker2)
-        if captured_pair_batches
-        else pl.DataFrame()
-    )
-    if not _has_valid_two_ticker_frame(data):
+    # Reuse the validated pair batch for close-price runs; load Open prices
+    # directly when next-open execution is requested.
+    if include_open:
         data = _cached_load_yfinance_data_two_tickers(
-            ticker1, ticker2, start_date, end_date
+            ticker1, ticker2, start_date, end_date, include_open=True
         )
+    else:
+        data = (
+            extract_pair_close_data(captured_pair_batches[-1], ticker1, ticker2)
+            if captured_pair_batches
+            else pl.DataFrame()
+        )
+        if not _has_valid_two_ticker_frame(data):
+            data = _cached_load_yfinance_data_two_tickers(
+                ticker1, ticker2, start_date, end_date
+            )
     ticker_display = f"{ticker1} vs. {ticker2}"
     strategy_params = selected_strategy_params
-    if not _has_valid_two_ticker_frame(data) or not _has_held_out_validation_rows(
-        data, selection_cutoff_date
-    ):
+    if not _has_valid_two_ticker_frame(
+        data, include_open=include_open
+    ) or not _has_held_out_validation_rows(data, selection_cutoff_date):
         return data, ticker_display, strategy_params
 
     _display_cointegration_result(
@@ -1697,6 +1910,10 @@ def prepare_pairs_trading_strategy_without_optimisation(
     initial_capital: float = DEFAULT_INITIAL_CAPITAL,
     transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+    *,
+    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
+    min_trades: int = 0,
+    execution_price: str = DEFAULT_EXECUTION_PRICE,
 ) -> tuple[
     pl.DataFrame,
     str,
@@ -1718,6 +1935,9 @@ def prepare_pairs_trading_strategy_without_optimisation(
         initial_capital: Starting capital for the backtest.
         transaction_cost_bps: Transaction cost per trade in basis points.
         slippage_bps: Slippage per trade in basis points.
+        optimisation_metric: Metric used to rank candidate combinations.
+        min_trades: Minimum number of trade events required per candidate.
+        execution_price: Execution price mode (``close`` or ``next_open``).
 
     Returns:
         A tuple containing:
@@ -1733,11 +1953,17 @@ def prepare_pairs_trading_strategy_without_optimisation(
             the configured folds.
     """
     ticker1, ticker2 = ticker
-    data = _cached_load_yfinance_data_two_tickers(
-        ticker1, ticker2, start_date, end_date
-    )
+    include_open = execution_price == "next_open"
+    if include_open:
+        data = _cached_load_yfinance_data_two_tickers(
+            ticker1, ticker2, start_date, end_date, include_open=True
+        )
+    else:
+        data = _cached_load_yfinance_data_two_tickers(
+            ticker1, ticker2, start_date, end_date
+        )
     ticker_display = f"{ticker1} vs. {ticker2}"
-    if not _has_valid_two_ticker_frame(data):
+    if not _has_valid_two_ticker_frame(data, include_open=include_open):
         return data, ticker_display, strategy_params, None
 
     if optimise and walk_forward:
@@ -1768,6 +1994,9 @@ def prepare_pairs_trading_strategy_without_optimisation(
                 initial_capital=initial_capital,
                 transaction_cost_bps=transaction_cost_bps,
                 slippage_bps=slippage_bps,
+                optimisation_metric=optimisation_metric,
+                min_trades=min_trades,
+                execution_price=execution_price,
             )
         )
         walk_forward_oos = (oos_results, oos_metrics)
@@ -1783,6 +2012,9 @@ def prepare_pairs_trading_strategy_without_optimisation(
             initial_capital=initial_capital,
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
+            optimisation_metric=optimisation_metric,
+            min_trades=min_trades,
+            execution_price=execution_price,
         )
 
     return data, ticker_display, strategy_params, walk_forward_oos
@@ -1799,6 +2031,10 @@ def prepare_single_ticker_strategy(
     initial_capital: float = DEFAULT_INITIAL_CAPITAL,
     transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+    *,
+    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
+    min_trades: int = 0,
+    execution_price: str = DEFAULT_EXECUTION_PRICE,
 ) -> tuple[
     pl.DataFrame,
     str,
@@ -1821,6 +2057,9 @@ def prepare_single_ticker_strategy(
         initial_capital: Starting capital for the backtest.
         transaction_cost_bps: Transaction cost per trade in basis points.
         slippage_bps: Slippage per trade in basis points.
+        optimisation_metric: Metric used to rank candidate combinations.
+        min_trades: Minimum number of trade events required per candidate.
+        execution_price: Execution price mode (``close`` or ``next_open``).
 
     Returns:
         A tuple containing:
@@ -1831,10 +2070,16 @@ def prepare_single_ticker_strategy(
             - Stitched walk-forward (results, metrics) when optimise and
               walk_forward are True for a parameterised strategy, else None.
     """
-    data = _cached_load_yfinance_data_one_ticker(ticker, start_date, end_date)
+    include_open = execution_price == "next_open"
+    if include_open:
+        data = _cached_load_yfinance_data_one_ticker(
+            ticker, start_date, end_date, include_open=True
+        )
+    else:
+        data = _cached_load_yfinance_data_one_ticker(ticker, start_date, end_date)
     ticker_display = ticker
     walk_forward_oos: tuple[pl.DataFrame, dict[str, float]] | None = None
-    if not _has_valid_one_ticker_frame(data):
+    if not _has_valid_one_ticker_frame(data, include_open=include_open):
         return data, ticker_display, strategy_params, None
 
     if optimise and strategy_type != "Buy and Hold":
@@ -1848,6 +2093,9 @@ def prepare_single_ticker_strategy(
                     initial_capital=initial_capital,
                     transaction_cost_bps=transaction_cost_bps,
                     slippage_bps=slippage_bps,
+                    optimisation_metric=optimisation_metric,
+                    min_trades=min_trades,
+                    execution_price=execution_price,
                 )
             )
             walk_forward_oos = (oos_results, oos_metrics)
@@ -1863,6 +2111,9 @@ def prepare_single_ticker_strategy(
                 initial_capital=initial_capital,
                 transaction_cost_bps=transaction_cost_bps,
                 slippage_bps=slippage_bps,
+                optimisation_metric=optimisation_metric,
+                min_trades=min_trades,
+                execution_price=execution_price,
             )
 
     return data, ticker_display, strategy_params, walk_forward_oos
@@ -1947,6 +2198,9 @@ def _build_save_key(
     transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
     training_start_date: datetime.date | None = None,
+    execution_price: str = DEFAULT_EXECUTION_PRICE,
+    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
+    min_trades: int = 0,
 ) -> str:
     """Build a canonical deduplication key for Streamlit session reruns."""
     payload = {
@@ -1964,6 +2218,9 @@ def _build_save_key(
         "initial_capital": initial_capital,
         "transaction_cost_bps": transaction_cost_bps,
         "slippage_bps": slippage_bps,
+        "execution_price": execution_price,
+        "optimisation_metric": optimisation_metric,
+        "min_trades": min_trades,
     }
     return json.dumps(payload, sort_keys=True, default=str)
 
@@ -1989,6 +2246,9 @@ def _build_config_key(config: BacktestConfig) -> str:
         "transaction_cost_bps": config.transaction_cost_bps,
         "slippage_bps": config.slippage_bps,
         "benchmark_ticker": _normalise_benchmark_ticker(config.benchmark_ticker),
+        "execution_price": config.execution_price,
+        "optimisation_metric": config.optimisation_metric,
+        "min_trades": config.min_trades,
     }
     return json.dumps(payload, sort_keys=True, default=str)
 
@@ -2048,6 +2308,9 @@ def _build_app_strategy_record(
     initial_capital: float = DEFAULT_INITIAL_CAPITAL,
     transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+    execution_price: str = DEFAULT_EXECUTION_PRICE,
+    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
+    min_trades: int = 0,
 ) -> StrategyRecord:
     """Build a StrategyRecord directly from the exact displayed metrics.
 
@@ -2069,6 +2332,9 @@ def _build_app_strategy_record(
         initial_capital: Starting capital for the backtest.
         transaction_cost_bps: Transaction cost per trade in basis points.
         slippage_bps: Slippage per trade in basis points.
+        execution_price: Execution price mode (``close`` or ``next_open``).
+        optimisation_metric: Metric used during optimisation or selection.
+        min_trades: Minimum trade filter used during parameter optimisation.
 
     Returns:
         A StrategyRecord matching the displayed metrics and run metadata.
@@ -2081,6 +2347,17 @@ def _build_app_strategy_record(
         persisted_params["transaction_cost_bps"] = transaction_cost_bps
     if slippage_bps != DEFAULT_SLIPPAGE_BPS:
         persisted_params["slippage_bps"] = slippage_bps
+    if execution_price != DEFAULT_EXECUTION_PRICE:
+        persisted_params["execution_price"] = execution_price
+    default_metric = (
+        "Total Return"
+        if strategy_type == "Buy and Hold"
+        else DEFAULT_OPTIMISATION_METRIC
+    )
+    if (optimise or auto_select_tickers) and optimisation_metric != default_metric:
+        persisted_params["optimisation_metric"] = optimisation_metric
+    if optimise and min_trades > 0:
+        persisted_params["min_trades"] = min_trades
 
     if walk_forward and optimise:
         persisted_params["evaluation_mode"] = "walk_forward"
@@ -2210,6 +2487,10 @@ def _execute_active_config(
     transaction_cost_bps = active_config.transaction_cost_bps
     slippage_bps = active_config.slippage_bps
     benchmark_ticker = _normalise_benchmark_ticker(active_config.benchmark_ticker)
+    execution_price = active_config.execution_price
+    optimisation_metric = active_config.optimisation_metric
+    min_trades = active_config.min_trades
+    include_open = execution_price == "next_open"
 
     ui_events: list[tuple[str, Any]] = []
     captured_grid_results: list[list[dict[str, Any]]] = []
@@ -2240,6 +2521,9 @@ def _execute_active_config(
                     transaction_cost_bps=transaction_cost_bps,
                     slippage_bps=slippage_bps,
                     cutoff_callback=_capture_selection_cutoff,
+                    optimisation_metric=optimisation_metric,
+                    min_trades=min_trades,
+                    execution_price=execution_price,
                 )
             )
         elif strategy_type == "Pairs Trading":
@@ -2255,6 +2539,9 @@ def _execute_active_config(
                     initial_capital=initial_capital,
                     transaction_cost_bps=transaction_cost_bps,
                     slippage_bps=slippage_bps,
+                    optimisation_metric=optimisation_metric,
+                    min_trades=min_trades,
+                    execution_price=execution_price,
                 )
             )
         elif strategy_type == "Buy and Hold" and auto_select_tickers:
@@ -2267,6 +2554,8 @@ def _execute_active_config(
                     transaction_cost_bps=transaction_cost_bps,
                     slippage_bps=slippage_bps,
                     cutoff_callback=_capture_selection_cutoff,
+                    optimisation_metric=optimisation_metric,
+                    execution_price=execution_price,
                 )
             )
         elif (
@@ -2285,6 +2574,9 @@ def _execute_active_config(
                     transaction_cost_bps=transaction_cost_bps,
                     slippage_bps=slippage_bps,
                     cutoff_callback=_capture_selection_cutoff,
+                    optimisation_metric=optimisation_metric,
+                    min_trades=min_trades,
+                    execution_price=execution_price,
                 )
             )
         else:
@@ -2300,6 +2592,9 @@ def _execute_active_config(
                     initial_capital=initial_capital,
                     transaction_cost_bps=transaction_cost_bps,
                     slippage_bps=slippage_bps,
+                    optimisation_metric=optimisation_metric,
+                    min_trades=min_trades,
+                    execution_price=execution_price,
                 )
             )
 
@@ -2310,17 +2605,29 @@ def _execute_active_config(
         )
 
         if data is None or data.is_empty():
-            _clear_ticker_download_cache(strategy_type, tickers, start_date, end_date)
+            _clear_ticker_download_cache(
+                strategy_type,
+                tickers,
+                start_date,
+                end_date,
+                include_open=include_open,
+            )
             st.write("No data available for the selected ticker and date range")
             return None
 
         is_valid_data = (
-            _has_valid_two_ticker_frame(data)
+            _has_valid_two_ticker_frame(data, include_open=include_open)
             if strategy_type == "Pairs Trading"
-            else _has_valid_one_ticker_frame(data)
+            else _has_valid_one_ticker_frame(data, include_open=include_open)
         )
         if not is_valid_data:
-            _clear_ticker_download_cache(strategy_type, tickers, start_date, end_date)
+            _clear_ticker_download_cache(
+                strategy_type,
+                tickers,
+                start_date,
+                end_date,
+                include_open=include_open,
+            )
             st.error(
                 "Downloaded price data contains missing or invalid dates or "
                 "prices. Please try again."
@@ -2339,7 +2646,13 @@ def _execute_active_config(
             selection_cutoff_date=selection_cutoff_date,
         )
         if backtest_data.is_empty():
-            _clear_ticker_download_cache(strategy_type, tickers, start_date, end_date)
+            _clear_ticker_download_cache(
+                strategy_type,
+                tickers,
+                start_date,
+                end_date,
+                include_open=include_open,
+            )
             st.error(
                 "No validation data available for the selected ticker and date range."
             )
@@ -2353,6 +2666,10 @@ def _execute_active_config(
         else:
             company_display = _resolve_company_name(ticker_display)
 
+        exec_kwargs: dict[str, Any] = {}
+        if execution_price != DEFAULT_EXECUTION_PRICE:
+            exec_kwargs["execution_price"] = execution_price
+
         if walk_forward_oos is not None:
             results, metrics = walk_forward_oos
         elif use_validation_data and strategy_type != "Buy and Hold":
@@ -2365,6 +2682,7 @@ def _execute_active_config(
                 initial_capital=initial_capital,
                 transaction_cost_bps=transaction_cost_bps,
                 slippage_bps=slippage_bps,
+                **exec_kwargs,
             )
         else:
             # Evaluate Buy and Hold validation directly on the held-out slice
@@ -2378,6 +2696,7 @@ def _execute_active_config(
                 initial_capital=initial_capital,
                 transaction_cost_bps=transaction_cost_bps,
                 slippage_bps=slippage_bps,
+                **exec_kwargs,
             )
 
         benchmark_full_data = (
@@ -2444,6 +2763,7 @@ def _execute_active_config(
             "trade_analytics": trade_analytics,
             "grid_results": grid_results,
             "deflated_sharpe": deflated_sharpe,
+            "optimisation_metric": optimisation_metric,
             "ui_events": tuple(ui_events),
         }
     finally:
@@ -2484,6 +2804,9 @@ def main() -> None:
     initial_capital = active_config.initial_capital
     transaction_cost_bps = active_config.transaction_cost_bps
     slippage_bps = active_config.slippage_bps
+    execution_price = active_config.execution_price
+    optimisation_metric = active_config.optimisation_metric
+    min_trades = active_config.min_trades
 
     if start_date is None or end_date is None:
         st.error("Please select both a start date and an end date.")
@@ -2567,6 +2890,9 @@ def main() -> None:
         transaction_cost_bps=transaction_cost_bps,
         slippage_bps=slippage_bps,
         training_start_date=training_start_date,
+        execution_price=execution_price,
+        optimisation_metric=optimisation_metric,
+        min_trades=min_trades,
     )
     if not replayed or st.session_state.get("_last_saved_key") != _save_key:
         record = _build_app_strategy_record(
@@ -2582,6 +2908,9 @@ def main() -> None:
             initial_capital=initial_capital,
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
+            execution_price=execution_price,
+            optimisation_metric=optimisation_metric,
+            min_trades=min_trades,
         )
         try:
             _persist_strategy_record(strategy_store, record)
@@ -2630,6 +2959,9 @@ def main() -> None:
             bundle["deflated_sharpe"],
             strategy_type,
             strategy_params,
+            optimisation_metric=bundle.get(
+                "optimisation_metric", DEFAULT_OPTIMISATION_METRIC
+            ),
         )
     if strategy_type == "Pairs Trading":
         plot_pairs_spread(
