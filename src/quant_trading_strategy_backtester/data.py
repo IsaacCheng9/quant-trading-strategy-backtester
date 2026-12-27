@@ -299,8 +299,9 @@ def load_yfinance_data_many_tickers(
 ) -> pl.DataFrame:
     """Fetch adjusted close prices for many tickers in one Yahoo Finance call.
 
-    Preserve missing observations per ticker so pairwise extraction can drop
-    null rows independently for each ticker pair. Advance end_date by one day
+    Preserve missing observations and duplicate date rows in chronological
+    order so per-ticker and pairwise extraction can filter invalid closes
+    independently before deduplicating by date. Advance end_date by one day
     when calling yfinance because Yahoo Finance treats its end bound as
     exclusive, keeping end_date inclusive for callers.
 
@@ -370,9 +371,7 @@ def load_yfinance_data_many_tickers(
 
     close_frame = pd.DataFrame({"Date": data.index, **close_columns})
     result = pl.from_pandas(close_frame).filter(pl.col("Date").is_not_null())
-    return result.sort("Date", maintain_order=True).unique(
-        subset=["Date"], keep="last", maintain_order=True
-    )
+    return result.sort("Date", maintain_order=True)
 
 
 def extract_ticker_close_data(

@@ -19,6 +19,7 @@ from quant_trading_strategy_backtester.app import (
 )
 from quant_trading_strategy_backtester.backtester import (
     TRADING_DAYS_PER_YEAR,
+    Backtester,
     build_trade_ledger,
 )
 from quant_trading_strategy_backtester.cointegration import CointegrationResult
@@ -39,6 +40,7 @@ from quant_trading_strategy_backtester.optimiser import (
     optimise_strategy_params,
     run_backtest,
     run_optimisation,
+    split_data_by_cutoff_date,
     stitch_walk_forward_oos_results,
     walk_forward_optimise,
 )
@@ -4072,3 +4074,239 @@ def test_pairs_trading_generate_signals_validates_seed_arguments() -> None:
     ):
         with pytest.raises(ValueError, match="initial_state values must be finite"):
             strategy.generate_signals(data, initial_state=bad_state)
+
+
+def test_split_data_by_cutoff_date_handles_date_datetime_and_edge_cases() -> None:
+    """Verify split_data_by_cutoff_date handles Date, Datetime, empty, errors."""
+    cutoff = datetime.date(2020, 1, 4)
+    date_frame = pl.DataFrame(
+        {
+            "Date": [datetime.date(2020, 1, d) for d in range(1, 7)],
+            "Close": [100.0 + d for d in range(1, 7)],
+        }
+    )
+    train_d, val_d = split_data_by_cutoff_date(date_frame, cutoff)
+    assert train_d["Date"].to_list() == [
+        datetime.date(2020, 1, 1),
+        datetime.date(2020, 1, 2),
+        datetime.date(2020, 1, 3),
+    ]
+    assert val_d["Date"].to_list() == [
+        datetime.date(2020, 1, 4),
+        datetime.date(2020, 1, 5),
+        datetime.date(2020, 1, 6),
+    ]
+    assert get_training_data(date_frame, cutoff_date=cutoff).equals(train_d)
+    assert get_validation_data(date_frame, cutoff_date=cutoff).equals(val_d)
+
+    datetime_frame = pl.DataFrame(
+        {
+            "Date": [
+                datetime.datetime(2020, 1, 3, 16, 0, tzinfo=datetime.UTC),
+                datetime.datetime(2020, 1, 4, 9, 30, tzinfo=datetime.UTC),
+                datetime.datetime(2020, 1, 5, 16, 0, tzinfo=datetime.UTC),
+            ],
+            "Close": [101.0, 102.0, 103.0],
+        }
+    )
+    train_dt, val_dt = split_data_by_cutoff_date(
+        datetime_frame, datetime.datetime(2020, 1, 4, 12, 0, tzinfo=datetime.UTC)
+    )
+    assert train_dt["Date"].dt.date().to_list() == [datetime.date(2020, 1, 3)]
+    assert val_dt["Date"].dt.date().to_list() == [
+        datetime.date(2020, 1, 4),
+        datetime.date(2020, 1, 5),
+    ]
+
+    empty_frame = pl.DataFrame(schema={"Date": pl.Date, "Close": pl.Float64})
+    empty_train, empty_val = split_data_by_cutoff_date(empty_frame, cutoff)
+    assert empty_train.is_empty() and empty_val.is_empty()
+
+    with pytest.raises(ValueError, match="must contain a 'Date' column"):
+        split_data_by_cutoff_date(pl.DataFrame({"Close": [100.0]}), cutoff)
+
+
+def test_selection_cutoff_callback_prevents_validation_leakage_for_missing_final_date(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify cutoff_callback aligns held-out validation when winner lacks last day."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(100)]
+    expected_cutoff = dates[70]
+    batch_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "OTHER": [100.0 + i * 0.2 for i in range(100)],
+            "WINNER": [None if i == 99 else 100.0 + i * 1.5 for i in range(100)],
+            "PAIR_MATE": [None if i == 99 else 200.0 + i * 3.0 for i in range(100)],
+        }
+    )
+    winner_data = pl.DataFrame(
+        {
+            "Date": dates[:99],
+            "Close": [100.0 + i * 1.5 for i in range(99)],
+        }
+    )
+    winner_pair_data = pl.DataFrame(
+        {
+            "Date": dates[:99],
+            "Close_1": [100.0 + i * 1.5 for i in range(99)],
+            "Close_2": [200.0 + i * 3.0 for i in range(99)],
+        }
+    )
+
+    # Confirm the row-count split would leak training date[69] into validation.
+    row_count_val = get_validation_data(winner_data, walk_forward=False)
+    assert row_count_val["Date"][0] == dates[69]
+
+    # 1. Buy and Hold exposes the shared calendar cutoff via cutoff_callback.
+    bh_cutoffs: list[datetime.date] = []
+    best_bh, _, _ = optimise_buy_and_hold_ticker(
+        [("OTHER", 2.0), ("WINNER", 1.0)],
+        dates[0],
+        dates[-1],
+        load_many_tickers=lambda *_a, **_k: batch_data,
+        cutoff_callback=bh_cutoffs.append,
+    )
+    assert best_bh == "WINNER"
+    assert bh_cutoffs == [expected_cutoff]
+
+    bh_train = get_training_data(winner_data, cutoff_date=bh_cutoffs[0])
+    bh_val = get_validation_data(winner_data, cutoff_date=bh_cutoffs[0])
+    assert bh_train["Date"].to_list() == dates[:70]
+    assert bh_val["Date"].to_list() == dates[70:99]
+    assert set(bh_train["Date"].to_list()).isdisjoint(bh_val["Date"].to_list())
+
+    # 2. Single-ticker selection exposes the exact same cutoff and zero overlap.
+    single_train_dates: dict[str, set[datetime.date]] = {}
+
+    def spy_single_backtest(frame, strategy_type, params, tickers, **_kwargs):
+        ticker = str(tickers)
+        single_train_dates[ticker] = set(frame["Date"].dt.date().to_list())
+        return None, {"Sharpe Ratio": 2.5 if ticker == "WINNER" else 1.0}
+
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.run_backtest",
+        spy_single_backtest,
+    )
+    single_cutoffs: list[datetime.date] = []
+    best_single = optimise_single_ticker_strategy_ticker(
+        [("OTHER", 2.0), ("WINNER", 1.0)],
+        dates[0],
+        dates[-1],
+        "Moving Average Crossover",
+        {"short_window": 5, "long_window": 15},
+        load_many_tickers=lambda *_a, **_k: batch_data,
+        cutoff_callback=single_cutoffs.append,
+    )
+    assert best_single == "WINNER"
+    assert single_cutoffs == [expected_cutoff]
+
+    single_train = get_training_data(winner_data, cutoff_date=single_cutoffs[0])
+    single_val = get_validation_data(winner_data, cutoff_date=single_cutoffs[0])
+    assert set(single_train["Date"].to_list()) == single_train_dates["WINNER"]
+    assert single_train_dates["WINNER"].isdisjoint(single_val["Date"].to_list())
+    assert single_val["Date"][0] == expected_cutoff
+
+    # 3. Pairs selection exposes the shared cutoff with zero overlap on winner.
+    pair_train_dates: dict[tuple[str, str], set[datetime.date]] = {}
+
+    def spy_pair_backtest(frame, strategy_type, params, tickers, **_kwargs):
+        pair = (tickers[0], tickers[1])
+        pair_train_dates[pair] = set(frame["Date"].dt.date().to_list())
+        return None, {"Sharpe Ratio": 3.0 if pair == ("WINNER", "PAIR_MATE") else 1.0}
+
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.evaluate_cointegration",
+        lambda *_a, **_k: _cointegration_result(True),
+    )
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.run_backtest",
+        spy_pair_backtest,
+    )
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.evaluate_validation_period",
+        lambda *_a, **_k: (pl.DataFrame(), {"Sharpe Ratio": 1.8}),
+    )
+    pair_cutoffs: list[datetime.date] = []
+    best_pair, _, _ = optimise_pairs_trading_tickers(
+        [("OTHER", 3.0), ("WINNER", 2.0), ("PAIR_MATE", 1.0)],
+        dates[0],
+        dates[-1],
+        {"window": 10, "entry_z_score": 2.0, "exit_z_score": 0.5},
+        optimise=False,
+        load_many_tickers=lambda *_a, **_k: batch_data,
+        same_company_check=lambda *_a: False,
+        cutoff_callback=pair_cutoffs.append,
+    )
+    assert best_pair == ("WINNER", "PAIR_MATE")
+    assert pair_cutoffs == [expected_cutoff]
+
+    pair_train = get_training_data(winner_pair_data, cutoff_date=pair_cutoffs[0])
+    pair_val = get_validation_data(winner_pair_data, cutoff_date=pair_cutoffs[0])
+    assert set(pair_train["Date"].to_list()) == pair_train_dates[best_pair]
+    assert pair_train_dates[best_pair].isdisjoint(pair_val["Date"].to_list())
+    assert pair_val["Date"][0] == expected_cutoff
+
+
+def test_optimise_buy_and_hold_ticker_skips_candidate_value_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Buy and Hold skips candidates whose backtest raises ValueError."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(20)]
+    batch_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "BAD": [100.0 + i * 2.0 for i in range(20)],
+            "GOOD": [100.0 + i * 0.5 for i in range(20)],
+        }
+    )
+    attempted_tickers: list[str] = []
+
+    class FlakyBacktester(Backtester):
+        def run(self) -> pl.DataFrame:
+            ticker = str(self.tickers)
+            attempted_tickers.append(ticker)
+            if ticker == "BAD":
+                raise ValueError("Untradable candidate")
+            return super().run()
+
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.Backtester",
+        FlakyBacktester,
+    )
+
+    best_ticker, params, metrics = optimise_buy_and_hold_ticker(
+        [("BAD", 2.0), ("GOOD", 1.0)],
+        dates[0],
+        dates[-1],
+        load_many_tickers=lambda *_a, **_k: batch_data,
+    )
+
+    assert attempted_tickers == ["BAD", "GOOD", "GOOD"]
+    assert best_ticker == "GOOD"
+    assert params == {}
+    assert math.isfinite(metrics["Total Return"])
+
+
+def test_optimise_pairs_trading_tickers_rejects_invalid_grid_before_loading() -> None:
+    """Verify optimise=True rejects invalid grids before enumeration or loading."""
+    top_companies = [("AAPL", 2.0), ("MSFT", 1.0)]
+    start = datetime.date(2020, 1, 1)
+    end = datetime.date(2020, 1, 31)
+
+    with pytest.raises(
+        ValueError, match="No valid parameter combinations for Pairs Trading"
+    ):
+        optimise_pairs_trading_tickers(
+            top_companies,
+            start,
+            end,
+            {"window": [20], "entry_z_score": [1.0], "exit_z_score": [2.0]},
+            optimise=True,
+            load_many_tickers=lambda *_a, **_k: pytest.fail(
+                "Data loader must not be called for invalid parameter grids"
+            ),
+            same_company_check=lambda *_a: pytest.fail(
+                "same_company_check must not be called for invalid parameter grids"
+            ),
+        )

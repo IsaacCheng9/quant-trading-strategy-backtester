@@ -64,6 +64,7 @@ MIN_CANDIDATE_HISTORY_FRACTION = 0.5
 
 ProgressCallback = Callable[[int, int, str], None]
 StatusCallback = Callable[[str], None]
+CutoffCallback = Callable[[datetime.date], None]
 
 
 @dataclass(frozen=True)
@@ -211,6 +212,43 @@ def _shared_calendar_split(
     )
 
 
+def split_data_by_cutoff_date(
+    data: pl.DataFrame,
+    cutoff_date: datetime.date,
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Split a DataFrame into training and validation sets at a cutoff date.
+
+    Assign rows with ``Date < cutoff_date`` to training and rows with
+    ``Date >= cutoff_date`` to validation, matching ``_split_data_by_cutoff``
+    so callers evaluate the exact held-out period used during multi-candidate
+    selection. Handles both ``pl.Date`` and ``pl.Datetime`` ``Date`` columns.
+
+    Args:
+        data: Historical price DataFrame containing a ``Date`` column.
+        cutoff_date: First validation date (inclusive).
+
+    Returns:
+        A tuple of ``(train_data, validation_data)``.
+
+    Raises:
+        ValueError: If ``data`` does not contain a ``Date`` column.
+    """
+    if "Date" not in data.columns:
+        raise ValueError("DataFrame must contain a 'Date' column")
+    if data.is_empty():
+        return data.clone(), data.clone()
+
+    cutoff = (
+        cutoff_date.date()
+        if isinstance(cutoff_date, datetime.datetime)
+        else cutoff_date
+    )
+    date_expr = pl.col("Date").dt.date()
+    train_data = data.filter(date_expr < cutoff)
+    validation_data = data.filter(date_expr >= cutoff)
+    return train_data, validation_data
+
+
 def _split_data_by_cutoff(
     data: pl.DataFrame,
     calendar_split: _SharedCalendarSplit | None,
@@ -230,9 +268,7 @@ def _split_data_by_cutoff(
     if calendar_split is None or data.is_empty() or "Date" not in data.columns:
         return None
 
-    date_expr = pl.col("Date").dt.date()
-    train_data = data.filter(date_expr < calendar_split.cutoff_date)
-    test_data = data.filter(date_expr >= calendar_split.cutoff_date)
+    train_data, test_data = split_data_by_cutoff_date(data, calendar_split.cutoff_date)
     if (
         len(train_data) < calendar_split.min_train_rows
         or len(test_data) < calendar_split.min_test_rows
@@ -243,7 +279,10 @@ def _split_data_by_cutoff(
 
 
 def get_validation_data(
-    data: pl.DataFrame, walk_forward: bool = False, n_folds: int = WALK_FORWARD_FOLDS
+    data: pl.DataFrame,
+    walk_forward: bool = False,
+    n_folds: int = WALK_FORWARD_FOLDS,
+    cutoff_date: datetime.date | None = None,
 ) -> pl.DataFrame:
     """Return the held-out data used for final validation display.
 
@@ -251,6 +290,9 @@ def get_validation_data(
         data: Historical price data.
         walk_forward: Whether the optimisation used walk-forward validation.
         n_folds: Number of walk-forward test folds.
+        cutoff_date: Optional first validation date (inclusive) from
+            multi-candidate selection. When set and ``walk_forward`` is False,
+            split by date via ``split_data_by_cutoff_date``.
 
     Returns:
         The test split for standard optimisation, or the final test fold
@@ -264,6 +306,10 @@ def get_validation_data(
                 f"{len(data)} rows, need at least {2 * (n_folds + 1)}"
             )
         return data[segment_size * n_folds :]
+
+    if cutoff_date is not None:
+        _, test_data = split_data_by_cutoff_date(data, cutoff_date)
+        return test_data
 
     _, test_data = _split_data(data)
     return test_data
@@ -295,15 +341,20 @@ def get_walk_forward_oos_data(
 
 
 def get_training_data(
-    data: pl.DataFrame, walk_forward: bool = False, n_folds: int = WALK_FORWARD_FOLDS
+    data: pl.DataFrame,
+    walk_forward: bool = False,
+    n_folds: int = WALK_FORWARD_FOLDS,
+    cutoff_date: datetime.date | None = None,
 ) -> pl.DataFrame:
-    """
-    Return the training data used for ticker or parameter optimisation.
+    """Return the training data used for ticker or parameter optimisation.
 
     Args:
         data: Historical price data.
         walk_forward: Whether the optimisation used walk-forward validation.
         n_folds: Number of walk-forward test folds.
+        cutoff_date: Optional first validation date (inclusive) from
+            multi-candidate selection. When set and ``walk_forward`` is False,
+            split by date via ``split_data_by_cutoff_date``.
 
     Returns:
         The standard training split, or the final walk-forward training
@@ -317,6 +368,10 @@ def get_training_data(
                 f"{len(data)} rows, need at least {2 * (n_folds + 1)}"
             )
         return data[: segment_size * n_folds]
+
+    if cutoff_date is not None:
+        train_data, _ = split_data_by_cutoff_date(data, cutoff_date)
+        return train_data
 
     train_data, _ = _split_data(data)
     return train_data
@@ -1043,6 +1098,8 @@ def optimise_buy_and_hold_ticker(
         [Sequence[str], datetime.date, datetime.date], pl.DataFrame | None
     ]
     | None = None,
+    *,
+    cutoff_callback: CutoffCallback | None = None,
 ) -> tuple[str, dict[str, Any], dict[str, float]]:
     """Optimise ticker selection for the Buy and Hold strategy.
 
@@ -1066,6 +1123,9 @@ def optimise_buy_and_hold_ticker(
         slippage_bps: Slippage per trade in basis points.
         load_many_tickers: Optional batched multi-ticker loader override
             (for caching). Ignored when ``load_one_ticker`` is provided.
+        cutoff_callback: Optional keyword-only callback invoked with the
+            shared calendar cutoff date (first validation date, inclusive)
+            once computed.
 
     Returns:
         A tuple containing the best ticker, strategy parameters, and
@@ -1085,6 +1145,8 @@ def optimise_buy_and_hold_ticker(
         load_many_tickers=load_many_tickers,
         progress_callback=progress_callback,
     )
+    if cutoff_callback is not None and calendar_split is not None:
+        cutoff_callback(calendar_split.cutoff_date)
 
     for i, (ticker, _) in enumerate(top_companies):
         if progress_callback is not None:
@@ -1104,16 +1166,19 @@ def optimise_buy_and_hold_ticker(
         train_data, test_data = split
 
         evaluated_tickers += 1
-        backtester = Backtester(
-            train_data,
-            BuyAndHoldStrategy({}),
-            initial_capital=initial_capital,
-            transaction_cost_bps=transaction_cost_bps,
-            slippage_bps=slippage_bps,
-            tickers=ticker,
-        )
-        backtester.run()
-        train_metrics = backtester.get_performance_metrics()
+        try:
+            backtester = Backtester(
+                train_data,
+                BuyAndHoldStrategy({}),
+                initial_capital=initial_capital,
+                transaction_cost_bps=transaction_cost_bps,
+                slippage_bps=slippage_bps,
+                tickers=ticker,
+            )
+            backtester.run()
+            train_metrics = backtester.get_performance_metrics()
+        except ValueError:
+            continue
 
         if train_metrics is None:
             continue
@@ -1168,6 +1233,8 @@ def optimise_single_ticker_strategy_ticker(
     ]
     | None = None,
     optimise: bool | None = None,
+    *,
+    cutoff_callback: CutoffCallback | None = None,
 ) -> str:
     """Optimise ticker selection for single-ticker strategies.
 
@@ -1200,6 +1267,9 @@ def optimise_single_ticker_strategy_ticker(
             ticker on the training split. When None, auto-detect based on
             whether ``strategy_params`` defines more than one valid
             combination.
+        cutoff_callback: Optional keyword-only callback invoked with the
+            shared calendar cutoff date (first validation date, inclusive)
+            once computed.
 
     Returns:
         The best ticker.
@@ -1234,6 +1304,8 @@ def optimise_single_ticker_strategy_ticker(
         load_many_tickers=load_many_tickers,
         progress_callback=progress_callback,
     )
+    if cutoff_callback is not None and calendar_split is not None:
+        cutoff_callback(calendar_split.cutoff_date)
 
     for i, (ticker, _) in enumerate(top_companies):
         if progress_callback is not None:
@@ -1425,6 +1497,8 @@ def optimise_pairs_trading_tickers(
     initial_capital: float = DEFAULT_INITIAL_CAPITAL,
     transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+    *,
+    cutoff_callback: CutoffCallback | None = None,
 ) -> tuple[tuple[str, str], dict[str, Any], dict[str, float]]:
     """Optimise ticker pair selection and parameters for pairs trading.
 
@@ -1457,6 +1531,9 @@ def optimise_pairs_trading_tickers(
         initial_capital: Starting capital for the backtest and equity curve.
         transaction_cost_bps: Transaction cost per trade in basis points.
         slippage_bps: Slippage per trade in basis points.
+        cutoff_callback: Optional keyword-only callback invoked with the
+            shared calendar cutoff date (first validation date, inclusive)
+            once computed.
 
     Returns:
         A tuple containing the best ticker pair, best parameters, and best
@@ -1527,6 +1604,9 @@ def optimise_pairs_trading_tickers(
             if frame is not None and not frame.is_empty()
         ]
         calendar_split = _shared_calendar_split(non_empty_pairs)
+
+    if cutoff_callback is not None and calendar_split is not None:
+        cutoff_callback(calendar_split.cutoff_date)
 
     prev_pair_processing_time = 0.0
     rejected_pairs = 0

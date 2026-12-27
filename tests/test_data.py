@@ -27,6 +27,7 @@ from quant_trading_strategy_backtester.data import (
     load_yfinance_data_two_tickers,
     normalise_yfinance_ticker,
 )
+from quant_trading_strategy_backtester.optimiser import optimise_buy_and_hold_ticker
 
 
 def test_load_yfinance_data_one_ticker(
@@ -1057,7 +1058,7 @@ def test_load_yfinance_data_two_tickers_rejects_blank_or_identical_tickers(
 def test_batch_and_pair_dedup_preserve_last_duplicate_date_deterministically(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify stable Date sort keeps the last row for duplicate dates."""
+    """Verify batch loader preserves duplicate dates and extractors dedup last."""
     duplicate_dates = pd.to_datetime(
         ["2020-01-03", "2020-01-01", "2020-01-03", "2020-01-02"]
     )
@@ -1085,9 +1086,27 @@ def test_batch_and_pair_dedup_preserve_last_duplicate_date_deterministically(
         datetime.date(2020, 1, 1),
         datetime.date(2020, 1, 2),
         datetime.date(2020, 1, 3),
+        datetime.date(2020, 1, 3),
     ]
-    assert batch["AAPL"].to_list() == [101.0, 102.0, 103.5]
-    assert batch["MSFT"].to_list() == [201.0, 202.0, 203.5]
+    assert batch["AAPL"].to_list() == [101.0, 102.0, 103.0, 103.5]
+    assert batch["MSFT"].to_list() == [201.0, 202.0, 203.0, 203.5]
+
+    aapl = extract_ticker_close_data(batch, "AAPL")
+    assert aapl["Date"].dt.date().to_list() == [
+        datetime.date(2020, 1, 1),
+        datetime.date(2020, 1, 2),
+        datetime.date(2020, 1, 3),
+    ]
+    assert aapl["Close"].to_list() == [101.0, 102.0, 103.5]
+
+    extracted_pair = extract_pair_close_data(batch, "AAPL", "MSFT")
+    assert extracted_pair["Date"].dt.date().to_list() == [
+        datetime.date(2020, 1, 1),
+        datetime.date(2020, 1, 2),
+        datetime.date(2020, 1, 3),
+    ]
+    assert extracted_pair["Close_1"].to_list() == [101.0, 102.0, 103.5]
+    assert extracted_pair["Close_2"].to_list() == [201.0, 202.0, 203.5]
 
     unsorted_batch = pl.DataFrame(
         {
@@ -1107,3 +1126,99 @@ def test_batch_and_pair_dedup_preserve_last_duplicate_date_deterministically(
     ]
     assert pair["Close_1"].to_list() == [101.0, 103.5]
     assert pair["Close_2"].to_list() == [201.0, 203.5]
+
+
+def test_batch_loader_matches_sequential_when_duplicate_date_has_trailing_null(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify wide batch loading does not drop valid closes on duplicate dates."""
+    raw_dates = pd.to_datetime(
+        [
+            "2020-01-01",
+            "2020-01-02",
+            "2020-01-03",
+            "2020-01-04",
+            "2020-01-05",
+            "2020-01-06",
+            "2020-01-07",
+            "2020-01-07",
+            "2020-01-08",
+            "2020-01-09",
+            "2020-01-10",
+        ]
+    )
+    a_closes = [
+        100.0,
+        101.0,
+        102.0,
+        102.5,
+        103.0,
+        104.0,
+        120.0,
+        float("nan"),
+        121.0,
+        122.0,
+        123.0,
+    ]
+    b_closes = [
+        100.0,
+        101.0,
+        102.0,
+        103.0,
+        104.0,
+        105.0,
+        106.0,
+        106.0,
+        107.0,
+        108.0,
+        109.0,
+    ]
+
+    def mock_download(tickers: str | list[str], **_kwargs: Any) -> pd.DataFrame:
+        if isinstance(tickers, str):
+            series = a_closes if tickers == "A" else b_closes
+            return pd.DataFrame({"Close": series}, index=raw_dates)
+
+        columns = pd.MultiIndex.from_tuples([("Close", "A"), ("Close", "B")])
+        return pd.DataFrame(
+            list(zip(a_closes, b_closes, strict=True)),
+            index=raw_dates,
+            columns=columns,
+        )
+
+    monkeypatch.setattr("yfinance.download", mock_download)
+
+    start = datetime.date(2020, 1, 1)
+    end = datetime.date(2020, 1, 10)
+    batch = load_yfinance_data_many_tickers(["A", "B"], start, end)
+
+    batch_a = extract_ticker_close_data(batch, "A")
+    seq_a = load_yfinance_data_one_ticker("A", start, end)
+    assert batch_a.equals(seq_a)
+    assert 120.0 in batch_a["Close"].to_list()
+
+    batch_b = extract_ticker_close_data(batch, "B")
+    seq_b = load_yfinance_data_one_ticker("B", start, end)
+    assert batch_b.equals(seq_b)
+
+    batch_pair = extract_pair_close_data(batch, "A", "B")
+    seq_pair = load_yfinance_data_two_tickers("A", "B", start, end)
+    assert batch_pair.equals(seq_pair)
+    assert 120.0 in batch_pair["Close_1"].to_list()
+
+    # Batch and sequential Buy and Hold selection must choose the same winner.
+    top_companies = [("A", 2.0), ("B", 1.0)]
+    batch_winner, _, batch_metrics = optimise_buy_and_hold_ticker(
+        top_companies,
+        start,
+        end,
+        load_many_tickers=load_yfinance_data_many_tickers,
+    )
+    seq_winner, _, seq_metrics = optimise_buy_and_hold_ticker(
+        top_companies,
+        start,
+        end,
+        load_one_ticker=load_yfinance_data_one_ticker,
+    )
+    assert batch_winner == seq_winner == "A"
+    assert batch_metrics == pytest.approx(seq_metrics, nan_ok=True)
