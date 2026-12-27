@@ -42,6 +42,9 @@ from quant_trading_strategy_backtester.optimiser import (
     stitch_walk_forward_oos_results,
     walk_forward_optimise,
 )
+from quant_trading_strategy_backtester.strategies.pairs_trading import (
+    PairsTradingStrategy,
+)
 
 
 def _cointegration_result(is_cointegrated: bool) -> CointegrationResult:
@@ -3934,3 +3937,138 @@ def test_optimise_pairs_trading_tickers_skips_untradable_pair_when_fixed(
     assert best_pair == ("AAPL", "MSFT")
     assert best_params == fixed_params
     assert metrics["Sharpe Ratio"] == 1.6
+
+
+def test_sequential_loaders_invoke_progress_callback_while_loading(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify sequential single-ticker and pair loaders emit progress updates."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(20)]
+    single_frame = pl.DataFrame(
+        {"Date": dates, "Close": [100.0 + i for i in range(20)]}
+    )
+    pair_frame = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close_1": [100.0 + i for i in range(20)],
+            "Close_2": [200.0 + i for i in range(20)],
+        }
+    )
+    top_companies = [("AAPL", 3.0), ("MSFT", 2.0), ("GOOGL", 1.0)]
+
+    # Buy and Hold sequential loading emits progress interleaved with loads.
+    bh_trace: list[str] = []
+
+    def bh_load_one(ticker: str, *_args: Any) -> pl.DataFrame:
+        bh_trace.append(f"load:{ticker}")
+        return single_frame
+
+    optimise_buy_and_hold_ticker(
+        top_companies,
+        dates[0],
+        dates[-1],
+        load_one_ticker=bh_load_one,
+        progress_callback=lambda c, t, msg: bh_trace.append(f"{c}/{t}:{msg}"),
+    )
+    assert bh_trace[:6] == [
+        "1/3:Loading ticker 1 / 3: AAPL",
+        "load:AAPL",
+        "2/3:Loading ticker 2 / 3: MSFT",
+        "load:MSFT",
+        "3/3:Loading ticker 3 / 3: GOOGL",
+        "load:GOOGL",
+    ]
+    assert bh_trace[6:] == [
+        "1/3:Evaluating ticker 1 / 3: AAPL",
+        "2/3:Evaluating ticker 2 / 3: MSFT",
+        "3/3:Evaluating ticker 3 / 3: GOOGL",
+    ]
+
+    # Single-ticker strategy sequential loading emits loading then evaluation.
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.run_backtest",
+        lambda *_a, **_k: (None, {"Sharpe Ratio": 1.2}),
+    )
+    single_trace: list[str] = []
+
+    def single_load_one(ticker: str, *_args: Any) -> pl.DataFrame:
+        single_trace.append(f"load:{ticker}")
+        return single_frame
+
+    optimise_single_ticker_strategy_ticker(
+        top_companies,
+        dates[0],
+        dates[-1],
+        "Mean Reversion",
+        {"window": 5, "std_dev": 2.0},
+        load_one_ticker=single_load_one,
+        progress_callback=lambda c, t, msg: single_trace.append(f"{c}/{t}:{msg}"),
+    )
+    assert single_trace[:6] == [
+        "1/3:Loading ticker 1 / 3: AAPL",
+        "load:AAPL",
+        "2/3:Loading ticker 2 / 3: MSFT",
+        "load:MSFT",
+        "3/3:Loading ticker 3 / 3: GOOGL",
+        "load:GOOGL",
+    ]
+    assert single_trace[6:] == [
+        "1/3:Evaluating ticker 1 / 3: AAPL",
+        "2/3:Evaluating ticker 2 / 3: MSFT",
+        "3/3:Evaluating ticker 3 / 3: GOOGL",
+    ]
+
+    # Pairs sequential loading emits progress interleaved with pair downloads.
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.evaluate_cointegration",
+        lambda *_a, **_k: _cointegration_result(True),
+    )
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.evaluate_validation_period",
+        lambda *_a, **_k: (pl.DataFrame(), {"Sharpe Ratio": 1.1}),
+    )
+    pair_trace: list[str] = []
+
+    def pair_load_two(t1: str, t2: str, *_args: Any) -> pl.DataFrame:
+        pair_trace.append(f"load:{t1}-{t2}")
+        return pair_frame
+
+    optimise_pairs_trading_tickers(
+        top_companies,
+        dates[0],
+        dates[-1],
+        {"window": 5, "entry_z_score": 2.0, "exit_z_score": 0.5},
+        optimise=False,
+        load_two_tickers=pair_load_two,
+        same_company_check=lambda *_a: False,
+        progress_callback=lambda c, t, msg: pair_trace.append(f"{c}/{t}:{msg}"),
+    )
+    assert pair_trace[:6] == [
+        "1/3:Loading pair 1 / 3: AAPL vs. MSFT",
+        "load:AAPL-MSFT",
+        "2/3:Loading pair 2 / 3: AAPL vs. GOOGL",
+        "load:AAPL-GOOGL",
+        "3/3:Loading pair 3 / 3: MSFT vs. GOOGL",
+        "load:MSFT-GOOGL",
+    ]
+    assert len(pair_trace) == 9
+    assert pair_trace[6].startswith("1/3:Evaluating pair 1 / 3: AAPL vs. MSFT")
+
+
+def test_pairs_trading_generate_signals_validates_seed_arguments() -> None:
+    """Verify PairsTradingStrategy validates state_start_index and initial_state."""
+    strategy = PairsTradingStrategy(
+        {"window": 5, "entry_z_score": 2.0, "exit_z_score": 0.5}
+    )
+    data = _make_pairs_transition_data(12)
+
+    with pytest.raises(ValueError, match="state_start_index must be non-negative"):
+        strategy.generate_signals(data, state_start_index=-1)
+
+    for bad_state in (
+        (float("nan"), 0.5, -0.5),
+        (1.0, float("inf"), -0.5),
+        (1.0, 0.5, float("-inf")),
+    ):
+        with pytest.raises(ValueError, match="initial_state values must be finite"):
+            strategy.generate_signals(data, initial_state=bad_state)

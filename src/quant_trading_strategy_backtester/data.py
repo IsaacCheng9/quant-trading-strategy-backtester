@@ -165,7 +165,9 @@ def load_yfinance_data_one_ticker(
         & pl.col("Close").is_not_null()
         & pl.col("Close").is_not_nan()
     )
-    return result.sort("Date").unique(subset=["Date"], keep="last", maintain_order=True)
+    return result.sort("Date", maintain_order=True).unique(
+        subset=["Date"], keep="last", maintain_order=True
+    )
 
 
 def load_yfinance_data_two_tickers(
@@ -242,7 +244,7 @@ def load_yfinance_data_two_tickers(
         )
     )
 
-    return combined_data.sort("Date").unique(
+    return combined_data.sort("Date", maintain_order=True).unique(
         subset=["Date"], keep="last", maintain_order=True
     )
 
@@ -368,7 +370,9 @@ def load_yfinance_data_many_tickers(
 
     close_frame = pd.DataFrame({"Date": data.index, **close_columns})
     result = pl.from_pandas(close_frame).filter(pl.col("Date").is_not_null())
-    return result.sort("Date").unique(subset=["Date"], keep="last", maintain_order=True)
+    return result.sort("Date", maintain_order=True).unique(
+        subset=["Date"], keep="last", maintain_order=True
+    )
 
 
 def extract_ticker_close_data(
@@ -409,7 +413,7 @@ def extract_ticker_close_data(
         & pl.col("Close").is_not_null()
         & pl.col("Close").is_not_nan()
     )
-    return ticker_data.sort("Date").unique(
+    return ticker_data.sort("Date", maintain_order=True).unique(
         subset=["Date"], keep="last", maintain_order=True
     )
 
@@ -464,7 +468,7 @@ def extract_pair_close_data(
         & pl.col("Close_1").is_not_nan()
         & pl.col("Close_2").is_not_nan()
     )
-    return pair_data.sort("Date").unique(
+    return pair_data.sort("Date", maintain_order=True).unique(
         subset=["Date"], keep="last", maintain_order=True
     )
 

@@ -32,11 +32,13 @@ def evaluate_cointegration(
 ) -> CointegrationResult:
     """Run a bidirectional Engle-Granger cointegration test on a pair.
 
-    Require a positive OLS cointegrating slope in both regression directions
-    (``Close_1 ~ Close_2`` and ``Close_2 ~ Close_1``) because pairs trading
-    only trades positive hedge ratios, and require both directions to achieve
-    a p-value strictly below ``p_value_threshold``. Report the conservative
-    ``max(p1, p2)`` and its corresponding test statistic and critical values.
+    Require a positive OLS cointegrating slope because pairs trading only
+    trades positive hedge ratios (both regression directions share the same
+    covariance numerator and therefore the same slope sign), and require both
+    Engle-Granger directions (``Close_1 ~ Close_2`` and ``Close_2 ~ Close_1``)
+    to achieve a p-value strictly below ``p_value_threshold``. Report the
+    conservative ``max(p1, p2)`` and its corresponding test statistic and
+    critical values.
 
     Args:
         data: Pair price data containing Close_1 and Close_2.
@@ -66,13 +68,7 @@ def evaluate_cointegration(
         return _failed_result("Price series is constant")
 
     beta_12 = _ols_slope(close_1, close_2)
-    beta_21 = _ols_slope(close_2, close_1)
-    has_positive_slope = (
-        math.isfinite(beta_12)
-        and beta_12 > 0.0
-        and math.isfinite(beta_21)
-        and beta_21 > 0.0
-    )
+    has_positive_slope = math.isfinite(beta_12) and beta_12 > 0.0
 
     try:
         stat_12, p_12, crit_12 = coint(

@@ -951,3 +951,159 @@ def test_get_top_sp500_companies_selects_symbol_table_and_raises_on_low_coverage
     )
     with pytest.raises(ValueError, match="'Symbol' column"):
         get_top_sp500_companies(1)
+
+
+def test_normalise_single_ticker_columns_rejects_malformed_layouts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify all malformed single-ticker column layouts raise ValueError."""
+    dates = pd.date_range(start="2020-01-01", periods=2)
+    start = datetime.date(2020, 1, 1)
+    end = datetime.date(2020, 1, 5)
+
+    # 1. Field-first MultiIndex missing requested ticker with multiple tickers.
+    monkeypatch.setattr(
+        "yfinance.download",
+        lambda *_a, **_k: pd.DataFrame(
+            [[10.0, 20.0], [11.0, 21.0]],
+            index=dates,
+            columns=pd.MultiIndex.from_tuples([("Close", "MSFT"), ("Close", "GOOGL")]),
+        ),
+    )
+    with pytest.raises(ValueError, match="Expected Close column for single-ticker"):
+        load_yfinance_data_one_ticker("AAPL", start, end)
+
+    # 2. Ticker-first MultiIndex missing requested ticker with multiple tickers.
+    monkeypatch.setattr(
+        "yfinance.download",
+        lambda *_a, **_k: pd.DataFrame(
+            [[10.0, 20.0], [11.0, 21.0]],
+            index=dates,
+            columns=pd.MultiIndex.from_tuples([("MSFT", "Close"), ("GOOGL", "Close")]),
+        ),
+    )
+    with pytest.raises(ValueError, match="Expected Close column for single-ticker"):
+        load_yfinance_data_one_ticker("AAPL", start, end)
+
+    # 3. MultiIndex with no Close column in either level.
+    monkeypatch.setattr(
+        "yfinance.download",
+        lambda *_a, **_k: pd.DataFrame(
+            [[10.0, 100.0], [11.0, 200.0]],
+            index=dates,
+            columns=pd.MultiIndex.from_tuples([("Open", "AAPL"), ("Volume", "AAPL")]),
+        ),
+    )
+    with pytest.raises(ValueError, match="Expected Close column for single-ticker"):
+        load_yfinance_data_one_ticker("AAPL", start, end)
+
+    # 4a. Flat response missing Close column.
+    monkeypatch.setattr(
+        "yfinance.download",
+        lambda *_a, **_k: pd.DataFrame(
+            {"Open": [10.0, 11.0], "Volume": [100.0, 200.0]},
+            index=dates,
+        ),
+    )
+    with pytest.raises(
+        ValueError, match="Expected exactly one Close column for AAPL, found 0"
+    ):
+        load_yfinance_data_one_ticker("AAPL", start, end)
+
+    # 4b. Flat response with duplicate Close columns.
+    monkeypatch.setattr(
+        "yfinance.download",
+        lambda *_a, **_k: pd.DataFrame(
+            [[10.0, 10.5], [11.0, 11.5]],
+            index=dates,
+            columns=["Close", "Close"],
+        ),
+    )
+    with pytest.raises(
+        ValueError, match="Expected exactly one Close column for AAPL, found 2"
+    ):
+        load_yfinance_data_one_ticker("AAPL", start, end)
+
+
+@pytest.mark.parametrize(
+    "ticker1,ticker2,match",
+    [
+        ("   ", "MSFT", "Ticker symbols must not be empty"),
+        ("AAPL", "", "Ticker symbols must not be empty"),
+        ("AAPL", " aapl ", "Ticker symbols must be different"),
+    ],
+)
+def test_load_yfinance_data_two_tickers_rejects_blank_or_identical_tickers(
+    monkeypatch: pytest.MonkeyPatch,
+    ticker1: str,
+    ticker2: str,
+    match: str,
+) -> None:
+    """Verify two-ticker loader validates ticker symbols before downloading."""
+    monkeypatch.setattr(
+        "yfinance.download",
+        lambda *_a, **_k: pytest.fail("yf.download should not be called"),
+    )
+
+    with pytest.raises(ValueError, match=match):
+        load_yfinance_data_two_tickers(
+            ticker1,
+            ticker2,
+            datetime.date(2020, 1, 1),
+            datetime.date(2020, 1, 5),
+        )
+
+
+def test_batch_and_pair_dedup_preserve_last_duplicate_date_deterministically(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify stable Date sort keeps the last row for duplicate dates."""
+    duplicate_dates = pd.to_datetime(
+        ["2020-01-03", "2020-01-01", "2020-01-03", "2020-01-02"]
+    )
+    columns = pd.MultiIndex.from_tuples([("Close", "AAPL"), ("Close", "MSFT")])
+    monkeypatch.setattr(
+        "yfinance.download",
+        lambda *_a, **_k: pd.DataFrame(
+            [
+                [103.0, 203.0],
+                [101.0, 201.0],
+                [103.5, 203.5],
+                [102.0, 202.0],
+            ],
+            index=duplicate_dates,
+            columns=columns,
+        ),
+    )
+
+    batch = load_yfinance_data_many_tickers(
+        ["AAPL", "MSFT"],
+        datetime.date(2020, 1, 1),
+        datetime.date(2020, 1, 5),
+    )
+    assert batch["Date"].dt.date().to_list() == [
+        datetime.date(2020, 1, 1),
+        datetime.date(2020, 1, 2),
+        datetime.date(2020, 1, 3),
+    ]
+    assert batch["AAPL"].to_list() == [101.0, 102.0, 103.5]
+    assert batch["MSFT"].to_list() == [201.0, 202.0, 203.5]
+
+    unsorted_batch = pl.DataFrame(
+        {
+            "Date": [
+                datetime.date(2020, 1, 3),
+                datetime.date(2020, 1, 1),
+                datetime.date(2020, 1, 3),
+            ],
+            "AAPL": [103.0, 101.0, 103.5],
+            "MSFT": [203.0, 201.0, 203.5],
+        }
+    )
+    pair = extract_pair_close_data(unsorted_batch, "AAPL", "MSFT")
+    assert pair["Date"].to_list() == [
+        datetime.date(2020, 1, 1),
+        datetime.date(2020, 1, 3),
+    ]
+    assert pair["Close_1"].to_list() == [101.0, 103.5]
+    assert pair["Close_2"].to_list() == [201.0, 203.5]

@@ -982,6 +982,7 @@ def _load_single_ticker_candidates(
         [Sequence[str], datetime.date, datetime.date], pl.DataFrame | None
     ]
     | None = None,
+    progress_callback: ProgressCallback | None = None,
 ) -> tuple[dict[str, pl.DataFrame | None], _SharedCalendarSplit | None]:
     """Load single-ticker candidates and compute a shared calendar split."""
     unique_tickers = tuple(dict.fromkeys(ticker for ticker, _ in top_companies))
@@ -989,10 +990,16 @@ def _load_single_ticker_candidates(
         return {}, None
 
     if load_one_ticker is not None:
-        loaded = {
-            ticker: load_one_ticker(ticker, start_date, end_date)
-            for ticker in unique_tickers
-        }
+        total_unique = len(unique_tickers)
+        loaded: dict[str, pl.DataFrame | None] = {}
+        for i, ticker in enumerate(unique_tickers):
+            if progress_callback is not None:
+                progress_callback(
+                    i + 1,
+                    total_unique,
+                    f"Loading ticker {i + 1} / {total_unique}: {ticker}",
+                )
+            loaded[ticker] = load_one_ticker(ticker, start_date, end_date)
         non_empty = [
             frame
             for frame in loaded.values()
@@ -1039,9 +1046,10 @@ def optimise_buy_and_hold_ticker(
 ) -> tuple[str, dict[str, Any], dict[str, float]]:
     """Optimise ticker selection for the Buy and Hold strategy.
 
-    Split all candidate tickers using one shared 70/30 calendar cutoff date,
-    rank eligible candidates by total return on training data, then
-    re-evaluate the winner on test data.
+    Split all candidate tickers using one shared 70/30 calendar cutoff date
+    and require each candidate to cover at least half of the shared training
+    and validation calendars. Rank eligible candidates by total return on
+    training data, then re-evaluate the winner on test data.
 
     Args:
         top_companies: List of tuples containing ticker symbols and market
@@ -1075,6 +1083,7 @@ def optimise_buy_and_hold_ticker(
         end_date,
         load_one_ticker=load_one_ticker,
         load_many_tickers=load_many_tickers,
+        progress_callback=progress_callback,
     )
 
     for i, (ticker, _) in enumerate(top_companies):
@@ -1163,11 +1172,12 @@ def optimise_single_ticker_strategy_ticker(
     """Optimise ticker selection for single-ticker strategies.
 
     Split all candidate tickers using one shared 70/30 calendar cutoff date
-    and rank eligible candidates by Sharpe ratio on training data. When
-    ``optimise`` is True (or omitted with a multi-combination parameter grid),
-    fit parameters on each candidate's training split; when scalar parameters
-    are supplied or ``optimise`` is False, evaluate the first valid parameter
-    combination directly.
+    and require each candidate to cover at least half of the shared training
+    and validation calendars. Rank eligible candidates by Sharpe ratio on
+    training data. When ``optimise`` is True (or omitted with a
+    multi-combination parameter grid), fit parameters on each candidate's
+    training split; when scalar parameters are supplied or ``optimise`` is
+    False, evaluate the first valid parameter combination directly.
 
     Args:
         top_companies: List of tuples containing ticker symbols and market
@@ -1222,6 +1232,7 @@ def optimise_single_ticker_strategy_ticker(
         end_date,
         load_one_ticker=load_one_ticker,
         load_many_tickers=load_many_tickers,
+        progress_callback=progress_callback,
     )
 
     for i, (ticker, _) in enumerate(top_companies):
@@ -1417,9 +1428,11 @@ def optimise_pairs_trading_tickers(
 ) -> tuple[tuple[str, str], dict[str, Any], dict[str, float]]:
     """Optimise ticker pair selection and parameters for pairs trading.
 
-    Use a 70/30 train/test split and rank pairs by Sharpe ratio on training
-    data. When `optimise` is True, fit parameters on training data and
-    evaluate the winning pair on test data.
+    Split all candidate pairs using one shared 70/30 calendar cutoff date and
+    require each pair to cover at least half of the shared training and
+    validation calendars. Rank eligible cointegrated pairs by Sharpe ratio on
+    training data. When ``optimise`` is True, fit parameters on training data
+    and evaluate the winning pair on test data.
 
     Args:
         top_companies: List of tuples containing ticker symbols and market
@@ -1498,10 +1511,16 @@ def optimise_pairs_trading_tickers(
             else None
         )
     elif load_two_tickers is not None and ticker_pairs:
-        pair_frames = {
-            pair: load_two_tickers(pair[0], pair[1], start_date, end_date)
-            for pair in ticker_pairs
-        }
+        pair_frames = {}
+        for i, pair in enumerate(ticker_pairs):
+            if progress_callback is not None:
+                progress_callback(
+                    i + 1,
+                    total_combinations,
+                    f"Loading pair {i + 1} / {total_combinations}: "
+                    f"{pair[0]} vs. {pair[1]}",
+                )
+            pair_frames[pair] = load_two_tickers(pair[0], pair[1], start_date, end_date)
         non_empty_pairs = [
             frame
             for frame in pair_frames.values()
