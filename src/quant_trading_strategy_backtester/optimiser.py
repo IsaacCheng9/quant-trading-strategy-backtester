@@ -77,6 +77,7 @@ MIN_CANDIDATE_HISTORY_FRACTION = 0.5
 ProgressCallback = Callable[[int, int, str], None]
 StatusCallback = Callable[[str], None]
 CutoffCallback = Callable[[datetime.date], None]
+GridResultsCallback = Callable[[list[dict[str, Any]]], None]
 
 
 @dataclass(frozen=True)
@@ -1636,9 +1637,21 @@ def _optimise_strategy_params_for_ranking(
     initial_capital: float = DEFAULT_INITIAL_CAPITAL,
     transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+    grid_results_callback: GridResultsCallback | None = None,
 ) -> tuple[dict[str, int | float], dict[str, float]]:
     """Run grid search returning winning params and lightweight ranking metrics."""
     if optimise_strategy_params is not _DEFAULT_OPTIMISE_STRATEGY_PARAMS:
+        if grid_results_callback is not None:
+            return optimise_strategy_params(
+                data,
+                strategy_type,
+                parameter_ranges,
+                tickers,
+                initial_capital=initial_capital,
+                transaction_cost_bps=transaction_cost_bps,
+                slippage_bps=slippage_bps,
+                grid_results_callback=grid_results_callback,
+            )
         return optimise_strategy_params(
             data,
             strategy_type,
@@ -1670,15 +1683,27 @@ def _optimise_strategy_params_for_ranking(
             initial_capital=initial_capital,
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
+            grid_results_callback=grid_results_callback,
         )
 
     long_only_solvent = evaluator.is_long_only_solvent()
     best_params: dict[str, int | float] | None = None
     best_metrics: dict[str, float] | None = None
     best_rank: tuple[int, float] | None = None
+    grid_results: list[dict[str, Any]] | None = (
+        [] if grid_results_callback is not None else None
+    )
 
     for current_params in param_combinations:
         metrics = evaluator.score(current_params, long_only_solvent=long_only_solvent)
+        if grid_results is not None:
+            grid_results.append(
+                {
+                    **current_params,
+                    "Total Return": float(metrics.get("Total Return", float("nan"))),
+                    "Sharpe Ratio": float(metrics.get("Sharpe Ratio", float("nan"))),
+                }
+            )
         rank = _optimisation_rank_key(metrics)
         if rank is not None and (best_rank is None or rank > best_rank):
             best_rank = rank
@@ -1687,6 +1712,9 @@ def _optimise_strategy_params_for_ranking(
 
     if best_params is None or best_metrics is None:
         raise ValueError("Parameter optimisation failed")
+
+    if grid_results_callback is not None and grid_results is not None:
+        grid_results_callback(grid_results)
 
     return best_params, best_metrics
 
@@ -1764,6 +1792,8 @@ def run_walk_forward_optimisation(
     initial_capital: float = DEFAULT_INITIAL_CAPITAL,
     transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+    *,
+    grid_results_callback: GridResultsCallback | None = None,
 ) -> tuple[dict[str, int | float], pl.DataFrame, dict[str, float]]:
     """Run walk-forward optimisation and return stitched OOS results.
 
@@ -1782,6 +1812,8 @@ def run_walk_forward_optimisation(
         initial_capital: Starting capital for the backtest and equity curve.
         transaction_cost_bps: Transaction cost per trade in basis points.
         slippage_bps: Slippage per trade in basis points.
+        grid_results_callback: Optional callback invoked with the final fold's
+            strictly in-sample grid evaluation records.
 
     Returns:
         A tuple containing the final-fold optimal parameters, stitched
@@ -1798,6 +1830,7 @@ def run_walk_forward_optimisation(
         initial_capital=initial_capital,
         transaction_cost_bps=transaction_cost_bps,
         slippage_bps=slippage_bps,
+        grid_results_callback=grid_results_callback,
     )
     stitched_results, stitched_metrics = stitch_walk_forward_oos_results(
         fold_results,
@@ -1835,6 +1868,7 @@ def run_optimisation(
     *,
     cutoff_date: datetime.date | None = None,
     cutoff_callback: CutoffCallback | None = None,
+    grid_results_callback: GridResultsCallback | None = None,
 ) -> tuple[dict[str, Any], dict[str, float]]:
     """Run optimisation for strategy parameters or ticker selection.
 
@@ -1864,6 +1898,8 @@ def run_optimisation(
             split ``data`` via ``split_data_by_cutoff_date``.
         cutoff_callback: Optional callback forwarded to Buy and Hold ticker
             selection to capture its shared calendar cutoff date.
+        grid_results_callback: Optional callback invoked once with the
+            in-sample parameter grid evaluation records.
 
     Returns:
         A tuple containing:
@@ -1903,6 +1939,7 @@ def run_optimisation(
             initial_capital=initial_capital,
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
+            grid_results_callback=grid_results_callback,
         )
         if fold_results_callback is not None:
             fold_results_callback(fold_results)
@@ -1927,6 +1964,7 @@ def run_optimisation(
             initial_capital=initial_capital,
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
+            grid_results_callback=grid_results_callback,
         )
 
     return strategy_params, metrics
@@ -2290,6 +2328,7 @@ def optimise_strategy_params(
     initial_capital: float = DEFAULT_INITIAL_CAPITAL,
     transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+    grid_results_callback: GridResultsCallback | None = None,
 ) -> tuple[dict[str, int | float], dict[str, float]]:
     """Optimise strategy parameters across all valid grid combinations.
 
@@ -2311,6 +2350,9 @@ def optimise_strategy_params(
         initial_capital: Starting capital for the backtest and equity curve.
         transaction_cost_bps: Transaction cost per trade in basis points.
         slippage_bps: Slippage per trade in basis points.
+        grid_results_callback: Optional callback invoked once after grid
+            evaluation with ``{**params, "Total Return": ..., "Sharpe Ratio":
+            ...}`` records for every evaluated in-sample combination.
 
     Returns:
         A tuple containing the best parameters and their performance metrics.
@@ -2318,6 +2360,9 @@ def optimise_strategy_params(
     best_params = None
     best_metrics = None
     best_rank: tuple[int, float] | None = None
+    grid_results: list[dict[str, Any]] | None = (
+        [] if grid_results_callback is not None else None
+    )
 
     param_combinations = _valid_parameter_combinations(strategy_type, parameter_ranges)
     total_combinations = len(param_combinations)
@@ -2360,6 +2405,18 @@ def optimise_strategy_params(
             score_metrics = evaluator.score(
                 current_params, long_only_solvent=long_only_solvent
             )
+            if grid_results is not None:
+                grid_results.append(
+                    {
+                        **current_params,
+                        "Total Return": float(
+                            score_metrics.get("Total Return", float("nan"))
+                        ),
+                        "Sharpe Ratio": float(
+                            score_metrics.get("Sharpe Ratio", float("nan"))
+                        ),
+                    }
+                )
             rank = _optimisation_rank_key(score_metrics)
             if rank is not None and (best_rank is None or rank > best_rank):
                 best_rank = rank
@@ -2367,6 +2424,9 @@ def optimise_strategy_params(
 
         if best_params is None:
             raise ValueError("Parameter optimisation failed")
+
+        if grid_results_callback is not None and grid_results is not None:
+            grid_results_callback(grid_results)
 
         # Evaluate best params on held-out test data if provided.
         if test_data is not None:
@@ -2411,6 +2471,14 @@ def optimise_strategy_params(
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
         )
+        if grid_results is not None:
+            grid_results.append(
+                {
+                    **current_params,
+                    "Total Return": float(metrics.get("Total Return", float("nan"))),
+                    "Sharpe Ratio": float(metrics.get("Sharpe Ratio", float("nan"))),
+                }
+            )
 
         rank = _optimisation_rank_key(metrics)
         if rank is not None and (best_rank is None or rank > best_rank):
@@ -2420,6 +2488,9 @@ def optimise_strategy_params(
 
     if best_params is None or best_metrics is None:
         raise ValueError("Parameter optimisation failed")
+
+    if grid_results_callback is not None and grid_results is not None:
+        grid_results_callback(grid_results)
 
     # Evaluate best params on held-out test data if provided.
     if test_data is not None:
@@ -2463,6 +2534,7 @@ def optimise_pairs_trading_tickers(
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
     *,
     cutoff_callback: CutoffCallback | None = None,
+    grid_results_callback: GridResultsCallback | None = None,
 ) -> tuple[tuple[str, str], dict[str, Any], dict[str, float]]:
     """Optimise ticker pair selection and parameters for pairs trading.
 
@@ -2508,6 +2580,7 @@ def optimise_pairs_trading_tickers(
     best_context_data = None
     best_test_data = None
     best_rank: tuple[int, float] | None = None
+    best_grid_results: list[dict[str, Any]] | None = None
     evaluated_pairs = 0
 
     parameter_combinations = 0
@@ -2614,7 +2687,9 @@ def optimise_pairs_trading_tickers(
             prev_pair_processing_time = end_time - start_time
             continue
 
+        current_grid_results: list[dict[str, Any]] | None = None
         if optimise:
+            captured_pair_grid: list[list[dict[str, Any]]] = []
             try:
                 current_params, train_metrics = _optimise_strategy_params_for_ranking(
                     train_data,
@@ -2627,11 +2702,18 @@ def optimise_pairs_trading_tickers(
                     initial_capital=initial_capital,
                     transaction_cost_bps=transaction_cost_bps,
                     slippage_bps=slippage_bps,
+                    grid_results_callback=(
+                        captured_pair_grid.append
+                        if grid_results_callback is not None
+                        else None
+                    ),
                 )
             except ValueError:
                 end_time = time.time()
                 prev_pair_processing_time = end_time - start_time
                 continue
+            if captured_pair_grid:
+                current_grid_results = captured_pair_grid[-1]
         else:
             try:
                 train_metrics = _score_single_candidate_for_ranking(
@@ -2656,6 +2738,7 @@ def optimise_pairs_trading_tickers(
             best_params = current_params
             best_context_data = data
             best_test_data = test_data
+            best_grid_results = current_grid_results
 
         end_time = time.time()
         prev_pair_processing_time = end_time - start_time
@@ -2687,6 +2770,9 @@ def optimise_pairs_trading_tickers(
                 f"pair ({cointegrated_pairs * parameter_combinations} training "
                 "backtests)."
             )
+
+    if grid_results_callback is not None and best_grid_results is not None:
+        grid_results_callback(best_grid_results)
 
     _, best_metrics = evaluate_validation_period(
         best_context_data,
@@ -2789,6 +2875,8 @@ def walk_forward_optimise(
     initial_capital: float = DEFAULT_INITIAL_CAPITAL,
     transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+    *,
+    grid_results_callback: GridResultsCallback | None = None,
 ) -> tuple[dict[str, int | float], dict[str, float], list[dict[str, Any]]]:
     """Optimise strategy parameters using walk-forward validation.
 
@@ -2847,6 +2935,7 @@ def walk_forward_optimise(
         )
 
     fold_results: list[dict[str, Any]] = []
+    final_fold_grid_results: list[dict[str, Any]] | None = None
     completed_steps = 0
     prior_position: PortfolioPosition | None = None
 
@@ -2877,6 +2966,9 @@ def walk_forward_optimise(
             if evaluator is not None
             else None
         )
+        fold_grid_results: list[dict[str, Any]] | None = (
+            [] if (grid_results_callback is not None and fold == n_folds - 1) else None
+        )
         for combo_idx, current_params in enumerate(param_combinations):
             if progress_callback is not None:
                 completed_steps += 1
@@ -2902,6 +2994,18 @@ def walk_forward_optimise(
                     transaction_cost_bps=transaction_cost_bps,
                     slippage_bps=slippage_bps,
                 )
+            if fold_grid_results is not None:
+                fold_grid_results.append(
+                    {
+                        **current_params,
+                        "Total Return": float(
+                            metrics.get("Total Return", float("nan"))
+                        ),
+                        "Sharpe Ratio": float(
+                            metrics.get("Sharpe Ratio", float("nan"))
+                        ),
+                    }
+                )
             rank = _optimisation_rank_key(metrics)
             if rank is not None and (best_rank is None or rank > best_rank):
                 best_rank = rank
@@ -2910,6 +3014,8 @@ def walk_forward_optimise(
 
         if best_params is None:
             raise ValueError(f"Walk-forward optimisation failed on fold {fold + 1}")
+        if fold_grid_results is not None:
+            final_fold_grid_results = fold_grid_results
 
         # Evaluate out of sample with rolling context and carry the previous
         # fold's closing position across the boundary.
@@ -2948,6 +3054,8 @@ def walk_forward_optimise(
 
     # Return best params from the final fold (largest training set).
     final_params = fold_results[-1]["params"]
+    if grid_results_callback is not None and final_fold_grid_results is not None:
+        grid_results_callback(final_fold_grid_results)
 
     return final_params, stitched_metrics, fold_results
 

@@ -6405,3 +6405,130 @@ def test_cached_grid_search_validates_trading_assumptions(
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
         )
+
+
+def test_optimise_strategy_params_grid_results_callback_cached_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify grid_results_callback matches on cached and fallback paths."""
+    full_frame = _make_parity_single_frame(120)
+    train_frame = full_frame[:80]
+    test_frame = full_frame[80:]
+    param_ranges: dict[str, range | list[int | float]] = {
+        "short_window": [3, 5, 8],
+        "long_window": [10, 15],
+    }
+
+    cached_captures: list[list[dict[str, Any]]] = []
+    cached_params, cached_metrics = optimise_strategy_params(
+        train_frame,
+        "Moving Average Crossover",
+        param_ranges,
+        "SYN",
+        test_data=test_frame,
+        transaction_cost_bps=8.0,
+        slippage_bps=2.0,
+        grid_results_callback=cached_captures.append,
+    )
+
+    real_run_backtest = run_backtest
+
+    def uncached_wrapper(*args: Any, **kwargs: Any) -> Any:
+        return real_run_backtest(*args, **kwargs)
+
+    fallback_captures: list[list[dict[str, Any]]] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "quant_trading_strategy_backtester.optimiser.run_backtest",
+            uncached_wrapper,
+        )
+        fallback_params, fallback_metrics = optimise_strategy_params(
+            train_frame,
+            "Moving Average Crossover",
+            param_ranges,
+            "SYN",
+            test_data=test_frame,
+            transaction_cost_bps=8.0,
+            slippage_bps=2.0,
+            grid_results_callback=fallback_captures.append,
+        )
+
+    assert cached_params == fallback_params
+    assert cached_metrics == pytest.approx(fallback_metrics, nan_ok=True)
+    assert len(cached_captures) == 1
+    assert len(fallback_captures) == 1
+    cached_grid = cached_captures[0]
+    fallback_grid = fallback_captures[0]
+    # 3 short_window x 2 long_window = 6 valid combinations.
+    assert len(cached_grid) == 6
+    assert len(fallback_grid) == 6
+
+    for cached_row, fallback_row in zip(cached_grid, fallback_grid, strict=True):
+        assert cached_row["short_window"] == fallback_row["short_window"]
+        assert cached_row["long_window"] == fallback_row["long_window"]
+        assert cached_row["Total Return"] == pytest.approx(
+            fallback_row["Total Return"], nan_ok=True
+        )
+        assert cached_row["Sharpe Ratio"] == pytest.approx(
+            fallback_row["Sharpe Ratio"], nan_ok=True
+        )
+        # Verify strictly in-sample training evaluation (no test-data leakage).
+        _, direct_train_metrics = real_run_backtest(
+            train_frame,
+            "Moving Average Crossover",
+            {
+                "short_window": cached_row["short_window"],
+                "long_window": cached_row["long_window"],
+            },
+            "SYN",
+            transaction_cost_bps=8.0,
+            slippage_bps=2.0,
+        )
+        assert cached_row["Total Return"] == pytest.approx(
+            direct_train_metrics["Total Return"], nan_ok=True
+        )
+        assert cached_row["Sharpe Ratio"] == pytest.approx(
+            direct_train_metrics["Sharpe Ratio"], nan_ok=True
+        )
+
+
+def test_run_optimisation_forwards_grid_results_callback() -> None:
+    """Verify run_optimisation forwards grid_results_callback in both modes."""
+    frame = _make_parity_single_frame(140)
+    dates = frame["Date"].to_list()
+    param_ranges: dict[str, Any] = {
+        "window": [5, 10],
+        "std_dev": [1.0, 1.5],
+    }
+
+    standard_captures: list[list[dict[str, Any]]] = []
+    run_optimisation(
+        frame,
+        "Mean Reversion",
+        param_ranges,
+        dates[0],
+        dates[-1],
+        "SYN",
+        walk_forward=False,
+        grid_results_callback=standard_captures.append,
+    )
+    assert len(standard_captures) == 1
+    assert len(standard_captures[0]) == 4
+    assert all(
+        {"window", "std_dev", "Total Return", "Sharpe Ratio"} == set(row.keys())
+        for row in standard_captures[0]
+    )
+
+    wf_captures: list[list[dict[str, Any]]] = []
+    run_optimisation(
+        frame,
+        "Mean Reversion",
+        param_ranges,
+        dates[0],
+        dates[-1],
+        "SYN",
+        walk_forward=True,
+        grid_results_callback=wf_captures.append,
+    )
+    assert len(wf_captures) == 1
+    assert len(wf_captures[0]) == 4

@@ -4,6 +4,7 @@ Calculate benchmark-relative performance metrics.
 
 import datetime
 import math
+from collections.abc import Sequence
 
 import numpy as np
 import polars as pl
@@ -11,6 +12,7 @@ import polars as pl
 from quant_trading_strategy_backtester.backtester import TRADING_DAYS_PER_YEAR
 
 BENCHMARK_TICKER = "SPY"
+_EULER_GAMMA = 0.5772156649015329
 
 
 def calculate_benchmark_relative_metrics(
@@ -357,3 +359,171 @@ def _undefined_metrics(observations: int) -> dict[str, float]:
         "Information Ratio": float("nan"),
         "Benchmark Observations": float(observations),
     }
+
+
+def _norm_ppf(probability: float) -> float:
+    """Compute the standard normal quantile using Acklam's approximation.
+
+    Uses Peter Acklam's rational approximation with relative error below
+    1.15e-9 across ``(0, 1)`` and zero external dependencies.
+
+    Args:
+        probability: Cumulative probability strictly inside ``(0, 1)``.
+
+    Returns:
+        Standard normal z-score ``z`` such that ``Phi(z) == probability``.
+
+    Raises:
+        ValueError: If ``probability`` is not strictly inside ``(0, 1)``.
+    """
+    if not math.isfinite(probability) or probability <= 0.0 or probability >= 1.0:
+        raise ValueError("probability must be finite and strictly inside (0, 1)")
+
+    a = (
+        -3.969683028665376e01,
+        2.209460984245205e02,
+        -2.759285104469687e02,
+        1.383577518672690e02,
+        -3.066479806614716e01,
+        2.506628277459239e00,
+    )
+    b = (
+        -5.447609879822406e01,
+        1.615858368580409e02,
+        -1.556989798598866e02,
+        6.680131188771972e01,
+        -1.328068155288572e01,
+    )
+    c = (
+        -7.784894002430293e-03,
+        -3.223964580411365e-01,
+        -2.400758277161838e00,
+        -2.549732539343734e00,
+        4.374664141464968e00,
+        2.938163982698783e00,
+    )
+    d = (
+        7.784695709041462e-03,
+        3.224671290700398e-01,
+        2.445134137142996e00,
+        3.754408661907416e00,
+    )
+
+    p_low = 0.02425
+    p_high = 1.0 - p_low
+
+    if probability < p_low:
+        q = math.sqrt(-2.0 * math.log(probability))
+        numerator = ((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]
+        denominator = (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
+        return numerator / denominator
+
+    if probability <= p_high:
+        q = probability - 0.5
+        r = q * q
+        numerator = (
+            ((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]
+        ) * q
+        denominator = ((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0
+        return numerator / denominator
+
+    q = math.sqrt(-2.0 * math.log(1.0 - probability))
+    numerator = ((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]
+    denominator = (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
+    return -numerator / denominator
+
+
+def calculate_deflated_sharpe_ratio(
+    returns: Sequence[float] | np.ndarray,
+    n_trials: int,
+    annualisation_factor: float = 252.0,
+    risk_free_rate_annual: float = 0.0,
+    sharpe_variance: float | None = None,
+) -> float:
+    """Calculate the Bailey & Lopez de Prado (2014) Deflated Sharpe Ratio.
+
+    Estimate the probability that the observed non-annualised Sharpe ratio
+    exceeds the expected maximum Sharpe ratio across ``n_trials`` independent
+    in-sample trials, accounting for sample skewness and non-excess kurtosis.
+
+    Args:
+        returns: Per-period strategy return observations.
+        n_trials: Number of independent strategy/parameter trials evaluated
+            in-sample (must be at least 1). When ``n_trials == 1``, the result
+            reduces to the Probabilistic Sharpe Ratio against a 0 benchmark.
+        annualisation_factor: Number of return periods per year (default 252).
+        risk_free_rate_annual: Annualised risk-free return rate (default 0.0).
+        sharpe_variance: Optional variance of non-annualised per-period trial
+            Sharpe ratios. Defaults to ``1 / (n_obs - 1)`` when omitted or
+            non-positive.
+
+    Returns:
+        Deflated Sharpe Ratio probability in ``[0.0, 1.0]``, or ``NaN`` when
+        fewer than 3 finite observations exist, standard deviation is zero, or
+        the moment-adjusted variance denominator is non-positive.
+
+    Raises:
+        ValueError: If ``n_trials < 1``, ``annualisation_factor <= 0``, or
+            ``risk_free_rate_annual <= -1``.
+    """
+    if isinstance(n_trials, bool) or n_trials < 1:
+        raise ValueError("n_trials must be an integer >= 1")
+    if not math.isfinite(annualisation_factor) or annualisation_factor <= 0.0:
+        raise ValueError("annualisation_factor must be finite and positive")
+    if not math.isfinite(risk_free_rate_annual) or risk_free_rate_annual <= -1.0:
+        raise ValueError("risk_free_rate_annual must be finite and greater than -1")
+
+    raw_array = np.asarray(returns, dtype=np.float64)
+    finite_returns = raw_array[np.isfinite(raw_array)]
+    n_obs = finite_returns.size
+    if n_obs < 3:
+        return float("nan")
+
+    rf_period = (1.0 + risk_free_rate_annual) ** (1.0 / annualisation_factor) - 1.0
+    excess = finite_returns - rf_period if rf_period != 0.0 else finite_returns
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        mean_excess = float(np.mean(excess))
+        std_excess = float(np.std(excess, ddof=1))
+
+    if not math.isfinite(std_excess) or math.isclose(std_excess, 0.0, abs_tol=1e-12):
+        return float("nan")
+
+    sr_hat = mean_excess / std_excess
+    standardised = (excess - mean_excess) / std_excess
+    with np.errstate(over="ignore", invalid="ignore"):
+        gamma_3 = float(np.mean(standardised**3))
+        gamma_4 = float(np.mean(standardised**4))
+
+    if not (
+        math.isfinite(sr_hat) and math.isfinite(gamma_3) and math.isfinite(gamma_4)
+    ):
+        return float("nan")
+
+    if n_trials == 1:
+        sr_star = 0.0
+    else:
+        var_sr = (
+            float(sharpe_variance)
+            if (
+                sharpe_variance is not None
+                and math.isfinite(sharpe_variance)
+                and sharpe_variance > 0.0
+            )
+            else 1.0 / (n_obs - 1)
+        )
+        sr_star = math.sqrt(var_sr) * (
+            (1.0 - _EULER_GAMMA) * _norm_ppf(1.0 - 1.0 / n_trials)
+            + _EULER_GAMMA * _norm_ppf(1.0 - 1.0 / (n_trials * math.e))
+        )
+
+    denom_sq = 1.0 - gamma_3 * sr_hat + ((gamma_4 - 1.0) / 4.0) * (sr_hat**2)
+    if not math.isfinite(denom_sq) or denom_sq <= 0.0:
+        return float("nan")
+
+    z_score = (sr_hat - sr_star) * math.sqrt(n_obs - 1) / math.sqrt(denom_sq)
+    if not math.isfinite(z_score):
+        return float("nan")
+
+    dsr = 0.5 * (1.0 + math.erf(z_score / math.sqrt(2.0)))
+    return min(max(dsr, 0.0), 1.0)
