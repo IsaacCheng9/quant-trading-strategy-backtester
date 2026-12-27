@@ -1640,3 +1640,50 @@ def test_null_row_zero_position_change_is_not_treated_as_bankruptcy() -> None:
     assert metrics["Total Turnover"] == pytest.approx(3.0)
     assert metrics["Total Costs"] == pytest.approx(3.0 * cost_rate)
     assert metrics["Total Return"] == pytest.approx(-1.0)
+
+
+def test_pairs_post_bankruptcy_zeroes_weighted_asset_returns_keeps_leg_returns() -> (
+    None
+):
+    """Verify frozen pairs rows zero weighted asset_returns but keep raw leg returns."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(8)]
+    close_1 = [100.0, 101.0, 105.0, 500.0, 460.0, 480.0, 490.0, 485.0]
+    close_2 = [100.0, 101.0, 102.0, 103.0, 104.0, 105.0, 106.0, 107.0]
+    data = pl.DataFrame({"Date": dates, "Close_1": close_1, "Close_2": close_2})
+    strategy = PairsTradingStrategy(
+        {"window": 3, "entry_z_score": 0.3, "exit_z_score": 0.1}
+    )
+
+    backtester = Backtester(data, strategy, transaction_cost_bps=0.0, slippage_bps=0.0)
+    results = backtester.run()
+
+    bankruptcy_indices = [
+        idx for idx, eq in enumerate(results["equity_curve"].to_list()) if eq <= 0.0
+    ]
+    assert bankruptcy_indices, "Expected pairs strategy to reach bankruptcy"
+    wipeout_idx = bankruptcy_indices[0]
+    post_wipeout = results.slice(wipeout_idx + 1)
+    assert not post_wipeout.is_empty()
+
+    assert post_wipeout["leg_1_weight"].to_list() == pytest.approx(
+        [0.0] * post_wipeout.height
+    )
+    assert post_wipeout["leg_2_weight"].to_list() == pytest.approx(
+        [0.0] * post_wipeout.height
+    )
+    assert post_wipeout["asset_returns"].to_list() == pytest.approx(
+        [0.0] * post_wipeout.height
+    )
+
+    expected_a1 = [
+        (close_1[i] - close_1[i - 1]) / close_1[i - 1]
+        for i in range(wipeout_idx + 1, len(close_1))
+    ]
+    expected_a2 = [
+        (close_2[i] - close_2[i - 1]) / close_2[i - 1]
+        for i in range(wipeout_idx + 1, len(close_2))
+    ]
+    assert post_wipeout["asset_1_returns"].to_list() == pytest.approx(expected_a1)
+    assert post_wipeout["asset_2_returns"].to_list() == pytest.approx(expected_a2)
+    assert all(abs(ret) > 0.0 for ret in expected_a1)
+    assert all(abs(ret) > 0.0 for ret in expected_a2)

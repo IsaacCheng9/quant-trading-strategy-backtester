@@ -352,6 +352,8 @@ def freeze_post_bankruptcy_results(
         )
         if col in result.columns
     ]
+    if "leg_1_weight" in result.columns and "asset_returns" in result.columns:
+        columns_to_zero.append("asset_returns")
     result = result.with_columns(
         [
             pl.when(prior_alive)
