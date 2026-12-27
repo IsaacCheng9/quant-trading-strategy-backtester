@@ -80,14 +80,22 @@ def build_trade_ledger(results: pl.DataFrame) -> pl.DataFrame:
     records: list[dict[str, Any]] = []
     position_start_date: date | None = None
     previous_signal = 0.0
+    bankrupt = False
 
     for row in results.iter_rows(named=True):
+        if bankrupt:
+            break
+
         signal = float(row["signal"] or 0.0)
         position_change = float(row["position_change"] or 0.0)
         turnover = float(row["trade_turnover"] or 0.0)
+        equity_value = row["equity_curve"]
+        row_is_bankrupt = equity_value is not None and float(equity_value) <= 0.0
 
         if turnover <= 0 and abs(position_change) <= 0:
             previous_signal = signal
+            if row_is_bankrupt:
+                bankrupt = True
             continue
 
         current_date = _normalise_trade_date(row["Date"])
@@ -125,6 +133,8 @@ def build_trade_ledger(results: pl.DataFrame) -> pl.DataFrame:
             position_start_date = current_date
 
         previous_signal = signal
+        if row_is_bankrupt:
+            bankrupt = True
 
     return pl.DataFrame(records, schema=TRADE_LEDGER_SCHEMA)
 
@@ -212,7 +222,7 @@ def _calculate_sharpe_ratio(excess_returns: list[float]) -> float:
         (return_value - returns_mean) ** 2 for return_value in excess_returns
     ) / (len(excess_returns) - 1)
     returns_std = math.sqrt(returns_variance)
-    if not returns_std or not math.isfinite(returns_std):
+    if not math.isfinite(returns_std) or math.isclose(returns_std, 0.0, abs_tol=1e-12):
         return float("nan")
 
     return float((TRADING_DAYS_PER_YEAR**0.5) * returns_mean / returns_std)
@@ -371,12 +381,12 @@ class Backtester:
                     ),
                 ]
             )
-            # Handle potential NaN or inf values.
+            # Handle potential NaN, null, or inf values.
             .with_columns(
                 [
-                    pl.col("gross_strategy_returns")
-                    .replace({float("inf"): None, float("-inf"): None})
-                    .fill_null(0)
+                    pl.when(pl.col("gross_strategy_returns").is_finite())
+                    .then(pl.col("gross_strategy_returns"))
+                    .otherwise(0.0)
                     .alias("gross_strategy_returns"),
                     pl.col("position_change").abs().alias("trade_turnover"),
                 ]
@@ -455,12 +465,12 @@ class Backtester:
                     ).alias("trade_turnover"),
                 ]
             )
-            # Handle potential NaN or inf values.
+            # Handle potential NaN, null, or inf values.
             .with_columns(
                 [
-                    pl.col("gross_strategy_returns")
-                    .replace({float("inf"): None, float("-inf"): None})
-                    .fill_null(0)
+                    pl.when(pl.col("gross_strategy_returns").is_finite())
+                    .then(pl.col("gross_strategy_returns"))
+                    .otherwise(0.0)
                     .alias("gross_strategy_returns"),
                     pl.col("trade_turnover").alias("pair_turnover"),
                 ]
@@ -480,7 +490,7 @@ class Backtester:
         return self._add_cumulative_returns(portfolio)
 
     def _add_cumulative_returns(self, portfolio: pl.LazyFrame) -> pl.DataFrame:
-        """Add cumulative returns and equity curve columns."""
+        """Add cumulative returns, equity curve, and bankruptcy absorption."""
         gross_growth = (1 + pl.col("gross_strategy_returns")).clip(lower_bound=0.0)
         net_growth = (1 + pl.col("strategy_returns")).clip(lower_bound=0.0)
         result = portfolio.with_columns(
@@ -498,7 +508,57 @@ class Backtester:
                 "Expected cumulative return calculation to collect a DataFrame"
             )
 
-        return result
+        if result.is_empty():
+            return result
+
+        prior_alive = (
+            result["cumulative_returns"].cast(pl.Float64).shift(1, fill_value=1.0) > 0.0
+        )
+        if prior_alive.fill_null(False).all():
+            return result
+
+        # Freeze post-bankruptcy bars so zero-equity portfolios do not accrue
+        # phantom returns, signals, turnover, or transaction costs.
+        columns_to_zero = [
+            col
+            for col in (
+                "gross_strategy_returns",
+                "strategy_returns",
+                "trade_turnover",
+                "pair_turnover",
+                "transaction_costs",
+                "signal",
+                "position_change",
+                "leg_1_weight",
+                "leg_2_weight",
+                "leg_1_weight_change",
+                "leg_2_weight_change",
+            )
+            if col in result.columns
+        ]
+        result = result.with_columns(
+            [
+                pl.when(prior_alive)
+                .then(pl.col(col))
+                .otherwise(pl.lit(0).cast(result.schema[col]))
+                .alias(col)
+                for col in columns_to_zero
+            ]
+        )
+        gross_growth_post = (1 + pl.col("gross_strategy_returns")).clip(lower_bound=0.0)
+        net_growth_post = (1 + pl.col("strategy_returns")).clip(lower_bound=0.0)
+        return result.with_columns(
+            [
+                gross_growth_post.cum_prod().alias("gross_cumulative_returns"),
+                net_growth_post.cum_prod().alias("cumulative_returns"),
+                (self.initial_capital * net_growth_post.cum_prod()).alias(
+                    "equity_curve"
+                ),
+                pl.col("transaction_costs")
+                .cum_sum()
+                .alias("cumulative_transaction_costs"),
+            ]
+        )
 
     def get_performance_metrics(
         self,
@@ -534,18 +594,19 @@ class Backtester:
             )
             - 1
         )
-        total_costs = float(self.results["transaction_costs"].cast(pl.Float64).sum())
-        total_turnover = float(self.results["trade_turnover"].cast(pl.Float64).sum())
-        trade_events = float(self.results.filter(pl.col("trade_turnover") > 0).height)
+        prior_alive = (
+            self.results["cumulative_returns"].cast(pl.Float64).shift(1, fill_value=1.0)
+            > 0.0
+        )
+        alive_results = self.results.filter(prior_alive)
+        total_costs = float(alive_results["transaction_costs"].cast(pl.Float64).sum())
+        total_turnover = float(alive_results["trade_turnover"].cast(pl.Float64).sum())
+        trade_events = float(alive_results.filter(pl.col("trade_turnover") > 0).height)
 
         # Measure the risk-adjusted return. Zero out post-bankruptcy bars and
         # floor the wipeout bar at -100% so wiped-out runs cannot score
         # positive Sharpe or Sortino ratios.
         rf_daily = (1 + risk_free_return_rate_annual) ** (1 / TRADING_DAYS_PER_YEAR) - 1
-        prior_alive = (
-            self.results["cumulative_returns"].cast(pl.Float64).shift(1, fill_value=1.0)
-            > 0.0
-        )
         effective_returns = self.results.select(
             pl.when(prior_alive)
             .then(pl.col("strategy_returns").cast(pl.Float64).clip(lower_bound=-1.0))
