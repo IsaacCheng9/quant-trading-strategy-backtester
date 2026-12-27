@@ -23,10 +23,13 @@ from quant_trading_strategy_backtester.cointegration import (
 )
 from quant_trading_strategy_backtester.data import (
     extract_pair_close_data,
+    extract_ticker_close_data,
     get_top_sp500_companies,
     is_same_company,
     load_yfinance_data_many_tickers,
-    load_yfinance_data_one_ticker,
+)
+from quant_trading_strategy_backtester.data import (
+    load_yfinance_data_one_ticker as load_yfinance_data_one_ticker,
 )
 from quant_trading_strategy_backtester.strategies.base import (
     TRADING_STRATEGIES,
@@ -54,6 +57,8 @@ from quant_trading_strategy_backtester.utils import (
 
 TRAIN_RATIO = 0.7
 WALK_FORWARD_FOLDS = 5
+MIN_CANDIDATE_TRAIN_ROWS = 2
+MIN_CANDIDATE_VALIDATION_ROWS = 1
 
 ProgressCallback = Callable[[int, int, str], None]
 StatusCallback = Callable[[str], None]
@@ -102,6 +107,107 @@ def _split_data(
     """
     split_idx = int(len(data) * train_ratio)
     return data[:split_idx], data[split_idx:]
+
+
+def _batch_calendar_frame(
+    batch_data: pl.DataFrame | None,
+    candidate_tickers: Sequence[str],
+) -> pl.DataFrame | None:
+    """Return a single-column Date frame for active rows in a batched table."""
+    if batch_data is None or batch_data.is_empty() or "Date" not in batch_data.columns:
+        return None
+
+    normalised_columns = [
+        cleaned
+        for ticker in candidate_tickers
+        if (cleaned := ticker.strip().upper()) in batch_data.columns
+    ]
+    if not normalised_columns:
+        return None
+
+    has_any_price = pl.any_horizontal(
+        [
+            pl.col(column).is_not_null() & pl.col(column).cast(pl.Float64).is_not_nan()
+            for column in normalised_columns
+        ]
+    )
+    active_dates = batch_data.filter(
+        pl.col("Date").is_not_null() & has_any_price
+    ).select(pl.col("Date"))
+    return active_dates if not active_dates.is_empty() else None
+
+
+def _shared_calendar_cutoff_date(
+    frames: Sequence[pl.DataFrame],
+    train_ratio: float = TRAIN_RATIO,
+    min_train_rows: int = MIN_CANDIDATE_TRAIN_ROWS,
+    min_test_rows: int = MIN_CANDIDATE_VALIDATION_ROWS,
+) -> datetime.date | None:
+    """Compute one shared calendar cutoff date across candidate DataFrames.
+
+    Build the sorted unique union of available trading dates across all
+    candidate DataFrames and take the date at ``int(n * train_ratio)`` as the
+    first validation date so every candidate trains strictly before the cutoff
+    and validates on or after it.
+
+    Args:
+        frames: Candidate DataFrames containing a ``Date`` column.
+        train_ratio: Fraction of union calendar dates assigned to training.
+        min_train_rows: Minimum training dates required in the union calendar.
+        min_test_rows: Minimum validation dates required in the union calendar.
+
+    Returns:
+        The first validation date (inclusive), or None if the union calendar
+        cannot satisfy the minimum train and validation date counts.
+    """
+    date_series_list = [
+        frame.select(pl.col("Date").dt.date().alias("Date"))
+        .drop_nulls()
+        .get_column("Date")
+        for frame in frames
+        if not frame.is_empty() and "Date" in frame.columns
+    ]
+    if not date_series_list:
+        return None
+
+    calendar_dates = pl.concat(date_series_list).unique().sort()
+    n_dates = len(calendar_dates)
+    split_idx = int(n_dates * train_ratio)
+    if split_idx < min_train_rows or (n_dates - split_idx) < min_test_rows:
+        return None
+
+    return cast(datetime.date, calendar_dates[split_idx])
+
+
+def _split_data_by_cutoff(
+    data: pl.DataFrame,
+    cutoff_date: datetime.date | None,
+    min_train_rows: int = MIN_CANDIDATE_TRAIN_ROWS,
+    min_test_rows: int = MIN_CANDIDATE_VALIDATION_ROWS,
+) -> tuple[pl.DataFrame, pl.DataFrame] | None:
+    """Split a candidate DataFrame around a shared calendar cutoff date.
+
+    Args:
+        data: Candidate price DataFrame containing a ``Date`` column.
+        cutoff_date: First validation date (inclusive). Training uses rows
+            strictly earlier than ``cutoff_date``.
+        min_train_rows: Minimum training rows required for eligibility.
+        min_test_rows: Minimum validation rows required for eligibility.
+
+    Returns:
+        A tuple of ``(train_data, test_data)``, or None when the candidate
+        lacks enough training or validation rows.
+    """
+    if cutoff_date is None or data.is_empty() or "Date" not in data.columns:
+        return None
+
+    date_expr = pl.col("Date").dt.date()
+    train_data = data.filter(date_expr < cutoff_date)
+    test_data = data.filter(date_expr >= cutoff_date)
+    if len(train_data) < min_train_rows or len(test_data) < min_test_rows:
+        return None
+
+    return train_data, test_data
 
 
 def get_validation_data(
@@ -184,6 +290,104 @@ def get_training_data(
     return train_data
 
 
+class _SeededStatefulStrategy(BaseStrategy):
+    """Wrap a stateful strategy to seed initial state at a row index."""
+
+    def __init__(
+        self,
+        strategy: MeanReversionStrategy | PairsTradingStrategy,
+        initial_state: Any,
+        state_start_index: int,
+    ) -> None:
+        super().__init__(strategy.get_parameters())
+        self._strategy = strategy
+        self._initial_state = initial_state
+        self._state_start_index = state_start_index
+
+    def generate_signals(self, data: pl.DataFrame) -> pl.DataFrame:
+        """Generate signals with seeded state at ``state_start_index``."""
+        return self._strategy.generate_signals(
+            data,
+            initial_state=self._initial_state,
+            state_start_index=self._state_start_index,
+        )
+
+
+def _run_seeded_stateful_backtest(
+    context_data: pl.DataFrame,
+    validation_data: pl.DataFrame,
+    strategy_type: str,
+    strategy_params: dict[str, Any],
+    tickers: str | list[str],
+    prior_position: PortfolioPosition,
+    initial_capital: float,
+    transaction_cost_bps: float,
+    slippage_bps: float,
+) -> pl.DataFrame:
+    """Run a stateful strategy over context_data seeded at validation start."""
+    if strategy_type == "Pairs Trading":
+        if prior_position.leg_1_weight is None or prior_position.leg_2_weight is None:
+            raise ValueError(
+                "Pairs fold transition requires leg_1_weight and leg_2_weight "
+                "on prior_position"
+            )
+        strategy: MeanReversionStrategy | PairsTradingStrategy = PairsTradingStrategy(
+            strategy_params
+        )
+        initial_state: Any = (
+            prior_position.signal,
+            prior_position.leg_1_weight,
+            prior_position.leg_2_weight,
+        )
+    else:
+        if (
+            prior_position.leg_1_weight is not None
+            or prior_position.leg_2_weight is not None
+        ):
+            raise ValueError(
+                "Single-asset fold transition cannot accept leg_1_weight or "
+                "leg_2_weight on prior_position"
+            )
+        strategy = MeanReversionStrategy(strategy_params)
+        initial_state = prior_position.signal
+
+    if context_data.height >= validation_data.height and context_data.tail(
+        validation_data.height
+    )["Date"].equals(validation_data["Date"]):
+        state_start_index = context_data.height - validation_data.height
+    else:
+        validation_start = validation_data.select(pl.col("Date").min()).item()
+        if validation_start is None:
+            raise ValueError("Validation dates produced no backtest results")
+
+        matching_indices = (
+            context_data.with_row_index("_row_idx")
+            .filter(
+                pl.col("Date")
+                >= pl.lit(validation_start, dtype=context_data["Date"].dtype)
+            )
+            .select("_row_idx")
+        )
+        if matching_indices.is_empty():
+            raise ValueError("Validation dates produced no backtest results")
+
+        state_start_index = int(matching_indices["_row_idx"][0])
+    seeded_strategy = _SeededStatefulStrategy(
+        strategy,
+        initial_state=initial_state,
+        state_start_index=state_start_index,
+    )
+    backtester = Backtester(
+        context_data,
+        seeded_strategy,
+        initial_capital=initial_capital,
+        transaction_cost_bps=transaction_cost_bps,
+        slippage_bps=slippage_bps,
+        tickers=tickers,
+    )
+    return backtester.run(freeze_post_bankruptcy=False)
+
+
 def evaluate_validation_period(
     context_data: pl.DataFrame,
     validation_data: pl.DataFrame,
@@ -198,10 +402,10 @@ def evaluate_validation_period(
     """Evaluate validation rows while preserving prior strategy state.
 
     Run the strategy over all data available through the validation period,
-    retain only validation dates, optionally reconcile row 0 against the prior
-    fold's closing position so boundary returns, turnover, and costs reflect
-    actual portfolio carry, and reset cumulative metrics at the validation
-    boundary.
+    retain only validation dates, optionally seed stateful strategies and
+    reconcile row 0 against the prior fold's closing position so boundary
+    signals, returns, turnover, and costs reflect actual portfolio carry, and
+    reset cumulative metrics at the validation boundary.
 
     Args:
         context_data: Price data through the end of the validation period.
@@ -213,10 +417,10 @@ def evaluate_validation_period(
         transaction_cost_bps: Transaction cost per trade in basis points.
         slippage_bps: Slippage per trade in basis points.
         prior_position: Optional closing position carried from the preceding
-            walk-forward fold. When provided, row 0's overnight gross return,
-            position/leg weight changes, turnover, and transaction costs are
-            reconciled from this position instead of the current parameter
-            set's hypothetical prior-context position.
+            walk-forward fold. When provided, stateful strategies are seeded
+            from this position at the start of the validation slice and row
+            0's overnight gross return, position/leg weight changes, turnover,
+            and transaction costs are reconciled from it.
 
     Returns:
         Validation-period results and performance metrics.
@@ -228,16 +432,32 @@ def evaluate_validation_period(
     if validation_data.is_empty():
         raise ValueError("Validation data must not be empty")
 
-    context_results, _ = run_backtest(
-        context_data,
-        strategy_type,
-        strategy_params,
-        tickers,
-        initial_capital=initial_capital,
-        transaction_cost_bps=transaction_cost_bps,
-        slippage_bps=slippage_bps,
-        freeze_post_bankruptcy=False,
-    )
+    if prior_position is not None and strategy_type in (
+        "Mean Reversion",
+        "Pairs Trading",
+    ):
+        context_results = _run_seeded_stateful_backtest(
+            context_data,
+            validation_data,
+            strategy_type,
+            strategy_params,
+            tickers,
+            prior_position,
+            initial_capital=initial_capital,
+            transaction_cost_bps=transaction_cost_bps,
+            slippage_bps=slippage_bps,
+        )
+    else:
+        context_results, _ = run_backtest(
+            context_data,
+            strategy_type,
+            strategy_params,
+            tickers,
+            initial_capital=initial_capital,
+            transaction_cost_bps=transaction_cost_bps,
+            slippage_bps=slippage_bps,
+            freeze_post_bankruptcy=False,
+        )
     if context_results.height >= validation_data.height and context_results.tail(
         validation_data.height
     )["Date"].equals(validation_data["Date"]):
@@ -633,6 +853,10 @@ def run_optimisation(
     initial_capital: float = DEFAULT_INITIAL_CAPITAL,
     transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+    load_many_tickers: Callable[
+        [Sequence[str], datetime.date, datetime.date], pl.DataFrame | None
+    ]
+    | None = None,
 ) -> tuple[dict[str, Any], dict[str, float]]:
     """Run optimisation for strategy parameters or ticker selection.
 
@@ -656,6 +880,7 @@ def run_optimisation(
         initial_capital: Starting capital for the backtest and equity curve.
         transaction_cost_bps: Transaction cost per trade in basis points.
         slippage_bps: Slippage per trade in basis points.
+        load_many_tickers: Optional batched multi-ticker loader override.
 
     Returns:
         A tuple containing:
@@ -679,6 +904,7 @@ def run_optimisation(
             initial_capital=initial_capital,
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
+            load_many_tickers=load_many_tickers,
         )
         if status_callback is not None:
             status_callback(f"Best ticker for Buy and Hold: {best_ticker}")
@@ -714,6 +940,57 @@ def run_optimisation(
     return strategy_params, metrics
 
 
+def _load_single_ticker_candidates(
+    top_companies: list[tuple[str, float]],
+    start_date: datetime.date,
+    end_date: datetime.date,
+    load_one_ticker: Callable[[str, datetime.date, datetime.date], pl.DataFrame | None]
+    | None = None,
+    load_many_tickers: Callable[
+        [Sequence[str], datetime.date, datetime.date], pl.DataFrame | None
+    ]
+    | None = None,
+) -> tuple[dict[str, pl.DataFrame | None], datetime.date | None]:
+    """Load single-ticker candidates and compute a shared calendar cutoff."""
+    unique_tickers = tuple(dict.fromkeys(ticker for ticker, _ in top_companies))
+    if not unique_tickers:
+        return {}, None
+
+    if load_one_ticker is not None:
+        loaded = {
+            ticker: load_one_ticker(ticker, start_date, end_date)
+            for ticker in unique_tickers
+        }
+        non_empty = [
+            frame
+            for frame in loaded.values()
+            if frame is not None and not frame.is_empty()
+        ]
+        cutoff_date = _shared_calendar_cutoff_date(non_empty)
+        return loaded, cutoff_date
+
+    batch_loader = (
+        load_many_tickers
+        if load_many_tickers is not None
+        else load_yfinance_data_many_tickers
+    )
+    batch_data = batch_loader(unique_tickers, start_date, end_date)
+    if batch_data is None or batch_data.is_empty():
+        return dict.fromkeys(unique_tickers, None), None
+
+    calendar_frame = _batch_calendar_frame(batch_data, unique_tickers)
+    cutoff_date = (
+        _shared_calendar_cutoff_date([calendar_frame])
+        if calendar_frame is not None
+        else None
+    )
+    loaded_batch: dict[str, pl.DataFrame | None] = {
+        ticker: extract_ticker_close_data(batch_data, ticker)
+        for ticker in unique_tickers
+    }
+    return loaded_batch, cutoff_date
+
+
 def optimise_buy_and_hold_ticker(
     top_companies: list[tuple[str, float]],
     start_date: datetime.date,
@@ -725,11 +1002,16 @@ def optimise_buy_and_hold_ticker(
     initial_capital: float = DEFAULT_INITIAL_CAPITAL,
     transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+    load_many_tickers: Callable[
+        [Sequence[str], datetime.date, datetime.date], pl.DataFrame | None
+    ]
+    | None = None,
 ) -> tuple[str, dict[str, Any], dict[str, float]]:
     """Optimise ticker selection for the Buy and Hold strategy.
 
-    Use a 70/30 train/test split: rank tickers by total return on training
-    data, then re-evaluate the winner on test data.
+    Split all candidate tickers using one shared 70/30 calendar cutoff date,
+    rank eligible candidates by total return on training data, then
+    re-evaluate the winner on test data.
 
     Args:
         top_companies: List of tuples containing ticker symbols and market
@@ -739,10 +1021,13 @@ def optimise_buy_and_hold_ticker(
         progress_callback: Optional callback invoked as
             (current, total, message) for each candidate ticker.
         status_callback: Optional callback invoked with summary messages.
-        load_one_ticker: Optional single-ticker loader override (for caching).
+        load_one_ticker: Optional per-ticker loader override. When omitted,
+            all candidate tickers are batch-downloaded once.
         initial_capital: Starting capital for the backtest and equity curve.
         transaction_cost_bps: Transaction cost per trade in basis points.
         slippage_bps: Slippage per trade in basis points.
+        load_many_tickers: Optional batched multi-ticker loader override
+            (for caching). Ignored when ``load_one_ticker`` is provided.
 
     Returns:
         A tuple containing the best ticker, strategy parameters, and
@@ -752,13 +1037,15 @@ def optimise_buy_and_hold_ticker(
     best_test_data = None
     best_total_return = float("-inf")
     evaluated_tickers = 0
-    ticker_loader = (
-        load_one_ticker
-        if load_one_ticker is not None
-        else load_yfinance_data_one_ticker
-    )
-
     total_tickers = len(top_companies)
+
+    candidate_data, cutoff_date = _load_single_ticker_candidates(
+        top_companies,
+        start_date,
+        end_date,
+        load_one_ticker=load_one_ticker,
+        load_many_tickers=load_many_tickers,
+    )
 
     for i, (ticker, _) in enumerate(top_companies):
         if progress_callback is not None:
@@ -768,13 +1055,16 @@ def optimise_buy_and_hold_ticker(
                 f"Evaluating ticker {i + 1} / {total_tickers}: {ticker}",
             )
 
-        data = ticker_loader(ticker, start_date, end_date)
+        data = candidate_data.get(ticker)
         if data is None or data.is_empty():
             continue
 
-        evaluated_tickers += 1
-        train_data, test_data = _split_data(data)
+        split = _split_data_by_cutoff(data, cutoff_date)
+        if split is None:
+            continue
+        train_data, test_data = split
 
+        evaluated_tickers += 1
         backtester = Backtester(
             train_data,
             BuyAndHoldStrategy({}),
@@ -834,11 +1124,20 @@ def optimise_single_ticker_strategy_ticker(
     initial_capital: float = DEFAULT_INITIAL_CAPITAL,
     transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+    load_many_tickers: Callable[
+        [Sequence[str], datetime.date, datetime.date], pl.DataFrame | None
+    ]
+    | None = None,
+    optimise: bool | None = None,
 ) -> str:
     """Optimise ticker selection for single-ticker strategies.
 
-    Use a 70/30 train/test split and rank tickers by Sharpe ratio on training
-    data using the first valid parameter combination.
+    Split all candidate tickers using one shared 70/30 calendar cutoff date
+    and rank eligible candidates by Sharpe ratio on training data. When
+    ``optimise`` is True (or omitted with a multi-combination parameter grid),
+    fit parameters on each candidate's training split; when scalar parameters
+    are supplied or ``optimise`` is False, evaluate the first valid parameter
+    combination directly.
 
     Args:
         top_companies: List of tuples containing ticker symbols and market
@@ -850,10 +1149,17 @@ def optimise_single_ticker_strategy_ticker(
         progress_callback: Optional callback invoked as
             (current, total, message) for each candidate ticker.
         status_callback: Optional callback invoked with summary messages.
-        load_one_ticker: Optional single-ticker loader override (for caching).
+        load_one_ticker: Optional per-ticker loader override. When omitted,
+            all candidate tickers are batch-downloaded once.
         initial_capital: Starting capital for the backtest and equity curve.
         transaction_cost_bps: Transaction cost per trade in basis points.
         slippage_bps: Slippage per trade in basis points.
+        load_many_tickers: Optional batched multi-ticker loader override
+            (for caching). Ignored when ``load_one_ticker`` is provided.
+        optimise: Whether to optimise strategy parameters per candidate
+            ticker on the training split. When None, auto-detect based on
+            whether ``strategy_params`` defines more than one valid
+            combination.
 
     Returns:
         The best ticker.
@@ -862,19 +1168,31 @@ def optimise_single_ticker_strategy_ticker(
         ValueError: If strategy_params yields no valid parameter combination
             or no candidate produces a finite Sharpe ratio.
     """
+    valid_combinations = _valid_parameter_combinations(strategy_type, strategy_params)
+    if not valid_combinations:
+        raise ValueError(f"No valid parameter combinations for {strategy_type}")
+
+    should_optimise = optimise if optimise is not None else len(valid_combinations) > 1
+    optimisation_parameter_ranges: dict[str, range | list[int | float]] | None = None
+    fixed_params = valid_combinations[0]
+    if should_optimise:
+        optimisation_parameter_ranges = {
+            k: [v] if isinstance(v, (int, float)) else v
+            for k, v in strategy_params.items()
+        }
+
     best_ticker = None
     best_sharpe_ratio = float("-inf")
     evaluated_tickers = 0
-    ticker_loader = (
-        load_one_ticker
-        if load_one_ticker is not None
-        else load_yfinance_data_one_ticker
-    )
-
     total_tickers = len(top_companies)
 
-    # Pick the first valid scalar parameter combination for ticker ranking.
-    fixed_params = _first_valid_parameter_combination(strategy_type, strategy_params)
+    candidate_data, cutoff_date = _load_single_ticker_candidates(
+        top_companies,
+        start_date,
+        end_date,
+        load_one_ticker=load_one_ticker,
+        load_many_tickers=load_many_tickers,
+    )
 
     for i, (ticker, _) in enumerate(top_companies):
         if progress_callback is not None:
@@ -884,21 +1202,42 @@ def optimise_single_ticker_strategy_ticker(
                 f"Evaluating ticker {i + 1} / {total_tickers}: {ticker}",
             )
 
-        data = ticker_loader(ticker, start_date, end_date)
+        data = candidate_data.get(ticker)
         if data is None or data.is_empty():
             continue
 
+        split = _split_data_by_cutoff(data, cutoff_date)
+        if split is None:
+            continue
+        train_data, _ = split
+
         evaluated_tickers += 1
-        train_data, _ = _split_data(data)
-        _, train_metrics = run_backtest(
-            train_data,
-            strategy_type,
-            fixed_params,
-            ticker,
-            initial_capital=initial_capital,
-            transaction_cost_bps=transaction_cost_bps,
-            slippage_bps=slippage_bps,
-        )
+        try:
+            if should_optimise:
+                _, train_metrics = optimise_strategy_params(
+                    train_data,
+                    strategy_type,
+                    cast(
+                        dict[str, range | list[int | float]],
+                        optimisation_parameter_ranges,
+                    ),
+                    ticker,
+                    initial_capital=initial_capital,
+                    transaction_cost_bps=transaction_cost_bps,
+                    slippage_bps=slippage_bps,
+                )
+            else:
+                _, train_metrics = run_backtest(
+                    train_data,
+                    strategy_type,
+                    fixed_params,
+                    ticker,
+                    initial_capital=initial_capital,
+                    transaction_cost_bps=transaction_cost_bps,
+                    slippage_bps=slippage_bps,
+                )
+        except ValueError:
+            continue
 
         score = _optimisation_score(train_metrics)
         if score is not None and score > best_sharpe_ratio:
@@ -1002,7 +1341,7 @@ def optimise_strategy_params(
             best_params = current_params
             best_metrics = metrics
 
-    if not best_params or not best_metrics:
+    if best_params is None or best_metrics is None:
         raise ValueError("Parameter optimisation failed")
 
     # Evaluate best params on held-out test data if provided.
@@ -1103,8 +1442,12 @@ def optimise_pairs_trading_tickers(
         parameter_combinations = count_valid_parameter_combinations(
             "Pairs Trading", optimisation_parameter_ranges
         )
+        if parameter_combinations == 0:
+            raise ValueError("No valid parameter combinations for Pairs Trading")
 
     batch_data: pl.DataFrame | None = None
+    pair_frames: dict[tuple[str, str], pl.DataFrame | None] | None = None
+    cutoff_date: datetime.date | None = None
     if load_two_tickers is None and ticker_pairs:
         unique_tickers = tuple(
             dict.fromkeys(ticker for pair in ticker_pairs for ticker in pair)
@@ -1115,6 +1458,23 @@ def optimise_pairs_trading_tickers(
             else load_yfinance_data_many_tickers
         )
         batch_data = batch_loader(unique_tickers, start_date, end_date)
+        calendar_frame = _batch_calendar_frame(batch_data, unique_tickers)
+        cutoff_date = (
+            _shared_calendar_cutoff_date([calendar_frame])
+            if calendar_frame is not None
+            else None
+        )
+    elif load_two_tickers is not None and ticker_pairs:
+        pair_frames = {
+            pair: load_two_tickers(pair[0], pair[1], start_date, end_date)
+            for pair in ticker_pairs
+        }
+        non_empty_pairs = [
+            frame
+            for frame in pair_frames.values()
+            if frame is not None and not frame.is_empty()
+        ]
+        cutoff_date = _shared_calendar_cutoff_date(non_empty_pairs)
 
     prev_pair_processing_time = 0.0
     rejected_pairs = 0
@@ -1131,8 +1491,8 @@ def optimise_pairs_trading_tickers(
                 f"{prev_pair_processing_time:.4f} seconds)",
             )
 
-        if load_two_tickers is not None:
-            data = load_two_tickers(ticker1, ticker2, start_date, end_date)
+        if pair_frames is not None:
+            data = pair_frames.get((ticker1, ticker2))
         elif batch_data is not None:
             data = extract_pair_close_data(batch_data, ticker1, ticker2)
         else:
@@ -1140,8 +1500,14 @@ def optimise_pairs_trading_tickers(
         if data is None or data.is_empty():
             continue
 
+        split = _split_data_by_cutoff(data, cutoff_date)
+        if split is None:
+            end_time = time.time()
+            prev_pair_processing_time = end_time - start_time
+            continue
+        train_data, test_data = split
+
         evaluated_pairs += 1
-        train_data, test_data = _split_data(data)
         cointegration_result = evaluate_cointegration(
             train_data,
             p_value_threshold=cointegration_p_value_threshold,
@@ -1153,28 +1519,38 @@ def optimise_pairs_trading_tickers(
             continue
 
         if optimise:
-            current_params, train_metrics = optimise_strategy_params(
-                train_data,
-                "Pairs Trading",
-                cast(
-                    dict[str, range | list[int | float]],
-                    optimisation_parameter_ranges,
-                ),
-                [ticker1, ticker2],
-                initial_capital=initial_capital,
-                transaction_cost_bps=transaction_cost_bps,
-                slippage_bps=slippage_bps,
-            )
+            try:
+                current_params, train_metrics = optimise_strategy_params(
+                    train_data,
+                    "Pairs Trading",
+                    cast(
+                        dict[str, range | list[int | float]],
+                        optimisation_parameter_ranges,
+                    ),
+                    [ticker1, ticker2],
+                    initial_capital=initial_capital,
+                    transaction_cost_bps=transaction_cost_bps,
+                    slippage_bps=slippage_bps,
+                )
+            except ValueError:
+                end_time = time.time()
+                prev_pair_processing_time = end_time - start_time
+                continue
         else:
-            _, train_metrics = run_backtest(
-                train_data,
-                "Pairs Trading",
-                strategy_params,
-                [ticker1, ticker2],
-                initial_capital=initial_capital,
-                transaction_cost_bps=transaction_cost_bps,
-                slippage_bps=slippage_bps,
-            )
+            try:
+                _, train_metrics = run_backtest(
+                    train_data,
+                    "Pairs Trading",
+                    strategy_params,
+                    [ticker1, ticker2],
+                    initial_capital=initial_capital,
+                    transaction_cost_bps=transaction_cost_bps,
+                    slippage_bps=slippage_bps,
+                )
+            except ValueError:
+                end_time = time.time()
+                prev_pair_processing_time = end_time - start_time
+                continue
             current_params = strategy_params
 
         score = _optimisation_score(train_metrics)
@@ -1189,8 +1565,8 @@ def optimise_pairs_trading_tickers(
         prev_pair_processing_time = end_time - start_time
 
     if (
-        not best_pair
-        or not best_params
+        best_pair is None
+        or best_params is None
         or best_context_data is None
         or best_test_data is None
     ):
@@ -1579,9 +1955,8 @@ def run_backtest(
     )
     results = backtester.run(freeze_post_bankruptcy=freeze_post_bankruptcy)
     metrics = backtester.get_performance_metrics()
-    assert metrics is not None, (
-        "No results available for the selected ticker and date range"
-    )
+    if metrics is None:
+        raise ValueError("No results available for the selected ticker and date range")
 
     return results, metrics
 
