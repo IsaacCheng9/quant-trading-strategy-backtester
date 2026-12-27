@@ -151,11 +151,17 @@ def test_get_strategy_store_selects_sqlite_locally(
 
 def test_get_strategy_store_falls_back_to_in_memory_when_cwd_read_only(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """Verify read-only working directory falls back to session-state store."""
-    monkeypatch.delenv("STREAMLIT_SHARING_MODE", raising=False)
-    monkeypatch.delenv("STREAMLIT_CLOUD", raising=False)
-    monkeypatch.setattr(app.os, "access", lambda *_args, **_kwargs: False)
+    _clear_cloud_env(monkeypatch, tmp_path)
+    access_calls: list[tuple[Path, int]] = []
+
+    def fake_access(path: Path, mode: int) -> bool:
+        access_calls.append((path, mode))
+        return False
+
+    monkeypatch.setattr(app.os, "access", fake_access)
     fake_session_state: dict[str, object] = {}
     monkeypatch.setattr(app.st, "session_state", fake_session_state)
 
@@ -163,6 +169,7 @@ def test_get_strategy_store_falls_back_to_in_memory_when_cwd_read_only(
 
     assert isinstance(store, InMemoryStrategyStore)
     assert "strategy_results" in fake_session_state
+    assert access_calls == [(tmp_path, app.os.W_OK)]
 
 
 def test_get_benchmark_date_range_starts_from_prior_date() -> None:
@@ -3519,3 +3526,273 @@ def test_main_pairs_walk_forward_short_history_skips_cointegration_and_errors(
     assert f"Not enough data for {WALK_FORWARD_FOLDS} folds" in errors[0]
     assert "cached_backtest_bundle" not in fake_session_state
     assert saved_store.list_recent() == []
+
+
+@pytest.mark.parametrize(
+    "strategy_type,ticker,strategy_params",
+    [
+        ("Buy and Hold", "AAPL", {}),
+        (
+            "Pairs Trading",
+            ("AAPL", "MSFT"),
+            {"window": 3, "entry_z_score": 2.0, "exit_z_score": 0.5},
+        ),
+    ],
+)
+def test_main_retry_after_invalid_download_clears_cache_and_refetches(
+    monkeypatch: pytest.MonkeyPatch,
+    strategy_type: str,
+    ticker: str | tuple[str, str],
+    strategy_params: dict[str, Any],
+) -> None:
+    """Verify retrying after an invalid download clears cache and refetches."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(6)]
+    bad_one = pl.DataFrame(
+        {"Date": dates, "Close": [100.0, 0.0, 102.0, 103.0, 104.0, 105.0]}
+    )
+    good_one = pl.DataFrame(
+        {"Date": dates, "Close": [100.0, 101.0, 102.0, 103.0, 104.0, 105.0]}
+    )
+    bad_two = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close_1": [100.0, 0.0, 102.0, 103.0, 104.0, 105.0],
+            "Close_2": [200.0, 201.0, 202.0, 203.0, 204.0, 205.0],
+        }
+    )
+    good_two = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close_1": [100.0, 101.0, 102.0, 103.0, 104.0, 105.0],
+            "Close_2": [200.0, 201.0, 202.0, 203.0, 204.0, 205.0],
+        }
+    )
+
+    one_calls = 0
+    two_calls = 0
+
+    def fake_load_one(*_args: Any) -> pl.DataFrame:
+        nonlocal one_calls
+        one_calls += 1
+        return bad_one if one_calls == 1 else good_one
+
+    def fake_load_two(*_args: Any) -> pl.DataFrame:
+        nonlocal two_calls
+        two_calls += 1
+        return bad_two if two_calls == 1 else good_two
+
+    config = BacktestConfig(
+        ticker=ticker,
+        start_date=dates[0],
+        end_date=dates[-1],
+        strategy_type=strategy_type,
+        auto_select_tickers=False,
+        optimise=False,
+        walk_forward=False,
+        strategy_params=strategy_params,
+    )
+    fake_session_state: dict[str, Any] = {}
+    errors: list[str] = []
+    saved_store = InMemoryStrategyStore()
+
+    monkeypatch.setattr(app.st, "session_state", fake_session_state)
+    monkeypatch.setattr(app.st, "error", errors.append)
+    monkeypatch.setattr(app, "get_sidebar_inputs", lambda: (config, True))
+    monkeypatch.setattr(app, "load_yfinance_data_one_ticker", fake_load_one)
+    monkeypatch.setattr(app, "load_yfinance_data_two_tickers", fake_load_two)
+    monkeypatch.setattr(app, "get_full_company_name", lambda t: f"{t} Inc.")
+    monkeypatch.setattr(
+        app, "_compute_benchmark_comparison", lambda *_a, **_k: (None, None)
+    )
+    monkeypatch.setattr(app, "display_performance_metrics", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "plot_equity_curve", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "plot_pairs_spread", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "plot_strategy_returns", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "display_returns_by_month", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "display_trade_ledger", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "display_historical_results", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "_get_strategy_store", lambda: saved_store)
+
+    # First submission fails validation and clears the cached loader.
+    app.main()
+    assert len(errors) == 1
+    assert "invalid dates or prices" in errors[0]
+    assert "cached_backtest_bundle" not in fake_session_state
+    assert saved_store.list_recent() == []
+
+    # Second identical submission refetches and succeeds.
+    app.main()
+    expected_calls = two_calls if strategy_type == "Pairs Trading" else one_calls
+    assert expected_calls == 2
+    assert len(errors) == 1
+    assert isinstance(fake_session_state.get("cached_backtest_bundle"), dict)
+    assert len(saved_store.list_recent()) == 1
+
+
+def test_main_buy_and_hold_auto_select_truncated_followup_skips_completion_and_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify truncated Buy and Hold auto-select download errors without banner."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(20)]
+    cutoff = dates[12]
+    truncated_followup = pl.DataFrame(
+        {"Date": dates[:12], "Close": [100.0 + i for i in range(12)]}
+    )
+
+    def fake_optimise_bh(*_args: Any, **kwargs: Any):
+        cb = kwargs.get("cutoff_callback")
+        if callable(cb):
+            cb(cutoff)
+        return "AAPL", pl.DataFrame(), {}
+
+    config = BacktestConfig(
+        ticker=None,
+        start_date=dates[0],
+        end_date=dates[-1],
+        strategy_type="Buy and Hold",
+        auto_select_tickers=True,
+        optimise=False,
+        walk_forward=False,
+        strategy_params={},
+    )
+    fake_session_state: dict[str, Any] = {}
+    errors: list[str] = []
+    infos: list[str] = []
+    successes: list[str] = []
+    headers: list[str] = []
+    writes: list[Any] = []
+    saved_store = InMemoryStrategyStore()
+
+    monkeypatch.setattr(app.st, "session_state", fake_session_state)
+    monkeypatch.setattr(app.st, "error", errors.append)
+    monkeypatch.setattr(app.st, "info", infos.append)
+    monkeypatch.setattr(app.st, "success", successes.append)
+    monkeypatch.setattr(app.st, "header", headers.append)
+    monkeypatch.setattr(app.st, "write", writes.append)
+    monkeypatch.setattr(app, "get_sidebar_inputs", lambda: (config, True))
+    monkeypatch.setattr(
+        app,
+        "_cached_get_top_sp500_companies",
+        lambda _n: [("AAPL", 2.0), ("MSFT", 1.0)],
+    )
+    monkeypatch.setattr(app, "optimise_buy_and_hold_ticker", fake_optimise_bh)
+    monkeypatch.setattr(
+        app, "load_yfinance_data_one_ticker", lambda *_a: truncated_followup
+    )
+    monkeypatch.setattr(app, "_get_strategy_store", lambda: saved_store)
+
+    app.main()
+
+    assert successes == []
+    assert headers == []
+    assert writes == []
+    assert not any("Displaying held-out test-period" in msg for msg in infos)
+    assert len(errors) == 1
+    assert "No validation data available" in errors[0]
+    assert "cached_backtest_bundle" not in fake_session_state
+    assert saved_store.list_recent() == []
+
+
+def test_auto_select_helpers_skip_completion_banners_on_truncated_followup_data(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify all auto-select helpers skip banners when followup lacks OOS rows."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(20)]
+    cutoff = dates[12]
+    truncated_one = pl.DataFrame(
+        {"Date": dates[:12], "Close": [100.0 + i for i in range(12)]}
+    )
+    truncated_two = pl.DataFrame(
+        {
+            "Date": dates[:12],
+            "Close_1": [100.0 + i for i in range(12)],
+            "Close_2": [200.0 + i * 1.5 for i in range(12)],
+        }
+    )
+    pair_params = {"window": 5, "entry_z_score": 2.0, "exit_z_score": 0.5}
+    successes: list[str] = []
+    headers: list[str] = []
+    writes: list[Any] = []
+
+    def fake_bh_opt(*_args: Any, **kwargs: Any):
+        cb = kwargs.get("cutoff_callback")
+        if callable(cb):
+            cb(cutoff)
+        return "AAPL", pl.DataFrame(), {}
+
+    def fake_single_opt(*_args: Any, **kwargs: Any):
+        cb = kwargs.get("cutoff_callback")
+        if callable(cb):
+            cb(cutoff)
+        return "AAPL"
+
+    def fake_pairs_opt(*_args: Any, **kwargs: Any):
+        cb = kwargs.get("cutoff_callback")
+        if callable(cb):
+            cb(cutoff)
+        return ("AAPL", "MSFT"), pair_params, pl.DataFrame()
+
+    monkeypatch.setattr(app.st, "success", successes.append)
+    monkeypatch.setattr(app.st, "header", headers.append)
+    monkeypatch.setattr(app.st, "write", writes.append)
+    monkeypatch.setattr(
+        app,
+        "_cached_get_top_sp500_companies",
+        lambda _n: [("AAPL", 2.0), ("MSFT", 1.0)],
+    )
+    monkeypatch.setattr(app, "optimise_buy_and_hold_ticker", fake_bh_opt)
+    monkeypatch.setattr(app, "optimise_single_ticker_strategy_ticker", fake_single_opt)
+    monkeypatch.setattr(app, "optimise_pairs_trading_tickers", fake_pairs_opt)
+    monkeypatch.setattr(
+        app, "_cached_load_yfinance_data_one_ticker", lambda *_a: truncated_one
+    )
+    monkeypatch.setattr(
+        app, "_cached_load_yfinance_data_two_tickers", lambda *_a: truncated_two
+    )
+    monkeypatch.setattr(
+        app,
+        "_run_optimisation_with_ui",
+        lambda *_a, **_k: pytest.fail("Should not optimise truncated followup data"),
+    )
+    monkeypatch.setattr(
+        app,
+        "_display_cointegration_result",
+        lambda *_a, **_k: pytest.fail(
+            "Should not display cointegration on truncated followup data"
+        ),
+    )
+
+    bh_data, bh_ticker, bh_params = app.prepare_buy_and_hold_strategy_with_optimisation(
+        dates[0], dates[-1]
+    )
+    assert bh_data.equals(truncated_one)
+    assert bh_ticker == "AAPL"
+    assert bh_params == {}
+
+    single_data, single_ticker, single_params = (
+        app.prepare_single_ticker_strategy_with_optimisation(
+            dates[0],
+            dates[-1],
+            "Mean Reversion",
+            {"window": 5, "std_dev": 1.5},
+            optimise=True,
+        )
+    )
+    assert single_data.equals(truncated_one)
+    assert single_ticker == "AAPL"
+    assert single_params == {"window": 5, "std_dev": 1.5}
+
+    pair_data, pair_display, returned_pair_params = (
+        app.prepare_pairs_trading_strategy_with_optimisation(
+            dates[0],
+            dates[-1],
+            pair_params,
+            optimise=True,
+        )
+    )
+    assert pair_data.equals(truncated_two)
+    assert pair_display == "AAPL vs. MSFT"
+    assert returned_pair_params == pair_params
+    assert successes == []
+    assert headers == []
+    assert writes == []

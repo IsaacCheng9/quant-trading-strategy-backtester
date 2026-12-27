@@ -218,6 +218,24 @@ def _has_valid_two_ticker_frame(df: pl.DataFrame) -> bool:
     return bool(df.select((expr_1 & expr_2).all()).item())
 
 
+def _has_held_out_validation_rows(
+    data: pl.DataFrame,
+    cutoff_date: datetime.date | None,
+) -> bool:
+    """Return True if data contains at least one held-out validation row."""
+    return not get_validation_data(
+        data, walk_forward=False, cutoff_date=cutoff_date
+    ).is_empty()
+
+
+def _clear_ticker_download_cache(strategy_type: str) -> None:
+    """Clear the cached Yahoo Finance loader for the strategy's ticker arity."""
+    if strategy_type == "Pairs Trading":
+        _cached_load_yfinance_data_two_tickers.clear()
+    else:
+        _cached_load_yfinance_data_one_ticker.clear()
+
+
 @st.cache_data
 def _cached_load_yfinance_data_one_ticker(
     ticker: str, start_date: datetime.date, end_date: datetime.date
@@ -492,11 +510,12 @@ def _get_final_backtest_data(
     training_data = get_training_data(
         data, walk_forward=False, cutoff_date=selection_cutoff_date
     )
-    _emit_info(
-        "Displaying held-out test-period backtest results over "
-        f"{len(validation_data)} rows after selection or optimisation "
-        f"on {len(training_data)} training rows."
-    )
+    if not validation_data.is_empty():
+        _emit_info(
+            "Displaying held-out test-period backtest results over "
+            f"{len(validation_data)} rows after selection or optimisation "
+            f"on {len(training_data)} training rows."
+        )
     return validation_data
 
 
@@ -755,6 +774,14 @@ def prepare_buy_and_hold_strategy_with_optimisation(
     with st.spinner("Fetching top S&P 500 companies..."):
         top_companies = _cached_get_top_sp500_companies(NUM_TOP_COMPANIES_ONE_TICKER)
 
+    selection_cutoff_date: datetime.date | None = None
+
+    def _capture_cutoff(cutoff_date: datetime.date) -> None:
+        nonlocal selection_cutoff_date
+        selection_cutoff_date = cutoff_date
+        if cutoff_callback is not None:
+            cutoff_callback(cutoff_date)
+
     # Optimise ticker selection.
     with _streamlit_progress() as progress_callback:
         best_ticker, _, _ = optimise_buy_and_hold_ticker(
@@ -767,12 +794,14 @@ def prepare_buy_and_hold_strategy_with_optimisation(
             initial_capital=initial_capital,
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
-            cutoff_callback=cutoff_callback,
+            cutoff_callback=_capture_cutoff,
         )
 
     # Load historical data for the selected ticker.
     data = _cached_load_yfinance_data_one_ticker(best_ticker, start_date, end_date)
-    if not _has_valid_one_ticker_frame(data):
+    if not _has_valid_one_ticker_frame(data) or not _has_held_out_validation_rows(
+        data, selection_cutoff_date
+    ):
         return data, best_ticker, {}
 
     # Calculate and display the time taken for optimisation.
@@ -865,7 +894,9 @@ def prepare_single_ticker_strategy_with_optimisation(
 
     # Load historical data for the selected ticker.
     data = _cached_load_yfinance_data_one_ticker(best_ticker, start_date, end_date)
-    if not _has_valid_one_ticker_frame(data):
+    if not _has_valid_one_ticker_frame(data) or not _has_held_out_validation_rows(
+        data, selection_cutoff_date
+    ):
         return (
             data,
             best_ticker,
@@ -999,7 +1030,9 @@ def prepare_pairs_trading_strategy_with_optimisation(
     )
     ticker_display = f"{ticker1} vs. {ticker2}"
     strategy_params = selected_strategy_params
-    if not _has_valid_two_ticker_frame(data):
+    if not _has_valid_two_ticker_frame(data) or not _has_held_out_validation_rows(
+        data, selection_cutoff_date
+    ):
         return data, ticker_display, strategy_params
 
     _display_cointegration_result(
@@ -1627,6 +1660,7 @@ def _execute_active_config(
             )
 
         if data is None or data.is_empty():
+            _clear_ticker_download_cache(strategy_type)
             st.write("No data available for the selected ticker and date range")
             return None
 
@@ -1636,6 +1670,7 @@ def _execute_active_config(
             else _has_valid_one_ticker_frame(data)
         )
         if not is_valid_data:
+            _clear_ticker_download_cache(strategy_type)
             st.error(
                 "Downloaded price data contains missing or invalid dates or "
                 "prices. Please try again."
@@ -1659,8 +1694,9 @@ def _execute_active_config(
             selection_cutoff_date=selection_cutoff_date,
         )
         if backtest_data.is_empty():
-            st.write(
-                "No validation data available for the selected ticker and date range"
+            _clear_ticker_download_cache(strategy_type)
+            st.error(
+                "No validation data available for the selected ticker and date range."
             )
             return None
 
