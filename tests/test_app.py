@@ -4,7 +4,7 @@ import datetime
 import random
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import polars as pl
 import pytest
@@ -1586,7 +1586,7 @@ def test_main_routes_buy_and_hold_auto_select_and_avoids_false_no_trades_warning
     price_data = pl.DataFrame(
         {"Date": dates, "Close": [100.0 + i * 2.0 for i in range(n_rows)]}
     )
-    expected_cutoff = dates[14]
+    expected_cutoff = dates[12]
     config = BacktestConfig(
         ticker=None,
         start_date=dates[0],
@@ -3275,3 +3275,186 @@ def test_main_persists_refreshed_trading_day_to_sqlite_despite_same_requested_en
         by_end_date[datetime.date(2024, 12, 23)]
         > by_end_date[datetime.date(2024, 12, 22)]
     )
+
+
+@pytest.mark.parametrize(
+    "bad_frame",
+    [
+        pytest.param(pl.DataFrame(), id="empty"),
+        pytest.param(
+            pl.DataFrame(
+                {
+                    "Date": [datetime.date(2020, 1, 1), datetime.date(2020, 1, 2)],
+                    "Close": [100.0, float("nan")],
+                }
+            ),
+            id="invalid_close",
+        ),
+    ],
+)
+def test_auto_select_single_helpers_skip_success_banners_on_bad_followup_data(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_frame: pl.DataFrame,
+) -> None:
+    """Verify auto-select single helpers omit completion banners on bad data."""
+    start_date = datetime.date(2020, 1, 1)
+    end_date = datetime.date(2020, 1, 31)
+    successes: list[str] = []
+    headers: list[str] = []
+    writes: list[Any] = []
+
+    monkeypatch.setattr(app.st, "success", successes.append)
+    monkeypatch.setattr(app.st, "header", headers.append)
+    monkeypatch.setattr(app.st, "write", writes.append)
+    monkeypatch.setattr(
+        app,
+        "_cached_get_top_sp500_companies",
+        lambda _n: [("AAPL", 2.0), ("MSFT", 1.0)],
+    )
+    monkeypatch.setattr(
+        app,
+        "optimise_buy_and_hold_ticker",
+        lambda *_a, **_k: ("AAPL", pl.DataFrame(), {}),
+    )
+    monkeypatch.setattr(
+        app,
+        "optimise_single_ticker_strategy_ticker",
+        lambda *_a, **_k: "AAPL",
+    )
+    monkeypatch.setattr(
+        app,
+        "_cached_load_yfinance_data_one_ticker",
+        lambda *_a, **_k: bad_frame,
+    )
+
+    bh_data, bh_ticker, bh_params = app.prepare_buy_and_hold_strategy_with_optimisation(
+        start_date, end_date
+    )
+    assert bh_data.equals(bad_frame)
+    assert bh_ticker == "AAPL"
+    assert bh_params == {}
+    assert successes == []
+    assert headers == []
+    assert writes == []
+
+    single_data, single_ticker, single_params = (
+        app.prepare_single_ticker_strategy_with_optimisation(
+            start_date,
+            end_date,
+            "Mean Reversion",
+            {"window": 5, "std_dev": 1.5},
+            optimise=True,
+        )
+    )
+    assert single_data.equals(bad_frame)
+    assert single_ticker == "AAPL"
+    assert single_params == {"window": 5, "std_dev": 1.5}
+    assert successes == []
+    assert headers == []
+    assert writes == []
+
+
+@pytest.mark.parametrize(
+    "bad_frame",
+    [
+        pytest.param(pl.DataFrame(), id="empty"),
+        pytest.param(
+            pl.DataFrame(
+                {
+                    "Date": [datetime.date(2020, 1, 1), datetime.date(2020, 1, 2)],
+                    "Close_1": [100.0, float("nan")],
+                    "Close_2": [200.0, 201.0],
+                }
+            ),
+            id="invalid_close",
+        ),
+    ],
+)
+def test_auto_select_pairs_helper_skips_success_banners_on_bad_followup_data(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_frame: pl.DataFrame,
+) -> None:
+    """Verify auto-select pairs helper omits completion banners on bad data."""
+    start_date = datetime.date(2020, 1, 1)
+    end_date = datetime.date(2020, 1, 31)
+    selected_params = {"window": 10, "entry_z_score": 2.0, "exit_z_score": 0.5}
+    successes: list[str] = []
+    headers: list[str] = []
+    writes: list[Any] = []
+
+    monkeypatch.setattr(app.st, "success", successes.append)
+    monkeypatch.setattr(app.st, "header", headers.append)
+    monkeypatch.setattr(app.st, "write", writes.append)
+    monkeypatch.setattr(
+        app,
+        "_cached_get_top_sp500_companies",
+        lambda _n: [("AAPL", 2.0), ("MSFT", 1.0)],
+    )
+    monkeypatch.setattr(
+        app,
+        "optimise_pairs_trading_tickers",
+        lambda *_a, **_k: (("AAPL", "MSFT"), selected_params, pl.DataFrame()),
+    )
+    monkeypatch.setattr(
+        app,
+        "_cached_load_yfinance_data_two_tickers",
+        lambda *_a, **_k: bad_frame,
+    )
+
+    pair_data, ticker_display, returned_params = (
+        app.prepare_pairs_trading_strategy_with_optimisation(
+            start_date,
+            end_date,
+            selected_params,
+            optimise=True,
+        )
+    )
+    assert pair_data.equals(bad_frame)
+    assert ticker_display == "AAPL vs. MSFT"
+    assert returned_params == selected_params
+    assert successes == []
+    assert headers == []
+    assert writes == []
+
+
+@pytest.mark.parametrize(
+    "start_date,end_date",
+    [
+        pytest.param(None, datetime.date(2020, 1, 31), id="missing_start_date"),
+        pytest.param(datetime.date(2020, 1, 1), None, id="missing_end_date"),
+    ],
+)
+def test_main_rejects_missing_sidebar_dates_with_clean_error(
+    monkeypatch: pytest.MonkeyPatch,
+    start_date: datetime.date | None,
+    end_date: datetime.date | None,
+) -> None:
+    """Verify None sidebar dates show st.error instead of raising TypeError."""
+    config = BacktestConfig(
+        ticker="AAPL",
+        start_date=cast(Any, start_date),
+        end_date=cast(Any, end_date),
+        strategy_type="Buy and Hold",
+        auto_select_tickers=False,
+        optimise=False,
+        walk_forward=False,
+        strategy_params={},
+    )
+    fake_session_state: dict[str, Any] = {}
+    errors: list[str] = []
+
+    monkeypatch.setattr(app.st, "session_state", fake_session_state)
+    monkeypatch.setattr(app.st, "error", errors.append)
+    monkeypatch.setattr(app, "get_sidebar_inputs", lambda: (config, True))
+    monkeypatch.setattr(
+        app,
+        "_execute_active_config",
+        lambda *_a, **_k: pytest.fail("Should not execute backtest with missing dates"),
+    )
+
+    app.main()
+
+    assert len(errors) == 1
+    assert "start date" in errors[0].lower()
+    assert "end date" in errors[0].lower()
+    assert "cached_backtest_bundle" not in fake_session_state

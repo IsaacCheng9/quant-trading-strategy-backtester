@@ -109,7 +109,6 @@ class _BacktestRunBundle(TypedDict):
     results: pl.DataFrame
     metrics: dict[str, float]
     company_display: str
-    walk_forward_oos: tuple[pl.DataFrame, dict[str, float]] | None
     benchmark_metrics: dict[str, float] | None
     benchmark_warning: str | None
     ui_events: tuple[tuple[str, Any], ...]
@@ -771,6 +770,11 @@ def prepare_buy_and_hold_strategy_with_optimisation(
             cutoff_callback=cutoff_callback,
         )
 
+    # Load historical data for the selected ticker.
+    data = _cached_load_yfinance_data_one_ticker(best_ticker, start_date, end_date)
+    if not _has_valid_one_ticker_frame(data):
+        return data, best_ticker, {}
+
     # Calculate and display the time taken for optimisation.
     end_time = time.time()
     duration = end_time - start_time
@@ -778,9 +782,6 @@ def prepare_buy_and_hold_strategy_with_optimisation(
 
     _emit_header("Exploratory Current-Universe Result")
     _emit_write(f"Selected ticker: {best_ticker}")
-
-    # Load historical data for the selected ticker.
-    data = _cached_load_yfinance_data_one_ticker(best_ticker, start_date, end_date)
 
     return data, best_ticker, {}
 
@@ -864,13 +865,15 @@ def prepare_single_ticker_strategy_with_optimisation(
 
     # Load historical data for the selected ticker.
     data = _cached_load_yfinance_data_one_ticker(best_ticker, start_date, end_date)
+    if not _has_valid_one_ticker_frame(data):
+        return (
+            data,
+            best_ticker,
+            _first_valid_parameter_combination(strategy_type, strategy_params),
+        )
 
     # Optimise strategy parameters if requested.
-    if (
-        optimise
-        and strategy_type != "Buy and Hold"
-        and _has_valid_one_ticker_frame(data)
-    ):
+    if optimise and strategy_type != "Buy and Hold":
         _emit_warning(
             "Parameter optimisation without walk-forward validation "
             "uses a single 70/30 train/test split. Results may still "
@@ -995,13 +998,14 @@ def prepare_pairs_trading_strategy_with_optimisation(
         ticker1, ticker2, start_date, end_date
     )
     ticker_display = f"{ticker1} vs. {ticker2}"
-    if _has_valid_two_ticker_frame(data):
-        _display_cointegration_result(
-            get_training_data(
-                data, walk_forward=False, cutoff_date=selection_cutoff_date
-            ),
-            "training split used for pair selection",
-        )
+    strategy_params = selected_strategy_params
+    if not _has_valid_two_ticker_frame(data):
+        return data, ticker_display, strategy_params
+
+    _display_cointegration_result(
+        get_training_data(data, walk_forward=False, cutoff_date=selection_cutoff_date),
+        "training split used for pair selection",
+    )
 
     if optimise:
         _emit_warning(
@@ -1010,7 +1014,6 @@ def prepare_pairs_trading_strategy_with_optimisation(
             "be partially in-sample. Enable walk-forward validation "
             "for more robust out-of-sample evaluation."
         )
-    strategy_params = selected_strategy_params
 
     # Calculate and display the time taken for optimisation.
     end_time = time.time()
@@ -1711,7 +1714,6 @@ def _execute_active_config(
             "results": results,
             "metrics": metrics,
             "company_display": company_display,
-            "walk_forward_oos": walk_forward_oos,
             "benchmark_metrics": benchmark_metrics,
             "benchmark_warning": benchmark_warning,
             "ui_events": tuple(ui_events),
@@ -1751,6 +1753,10 @@ def main() -> None:
     initial_capital = active_config.initial_capital
     transaction_cost_bps = active_config.transaction_cost_bps
     slippage_bps = active_config.slippage_bps
+
+    if start_date is None or end_date is None:
+        st.error("Please select both a start date and an end date.")
+        return
 
     if start_date >= end_date:
         st.error("Start date must be earlier than end date.")
