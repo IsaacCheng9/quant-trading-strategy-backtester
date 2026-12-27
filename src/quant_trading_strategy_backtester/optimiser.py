@@ -9,16 +9,23 @@ import math
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import polars as pl
 
+from quant_trading_strategy_backtester import backtester as _backtester
 from quant_trading_strategy_backtester.backtester import (
     Backtester,
     freeze_post_bankruptcy_results,
     simulate_pairs_positions,
     simulate_single_asset_positions,
 )
+
+if TYPE_CHECKING:
+    from quant_trading_strategy_backtester.backtester import (
+        PrecomputedPairsAssetReturns,
+        PrecomputedSingleAssetReturns,
+    )
 from quant_trading_strategy_backtester.cointegration import (
     COINTEGRATION_P_VALUE_THRESHOLD,
     evaluate_cointegration,
@@ -39,12 +46,15 @@ from quant_trading_strategy_backtester.strategies.base import (
 )
 from quant_trading_strategy_backtester.strategies.buy_and_hold import BuyAndHoldStrategy
 from quant_trading_strategy_backtester.strategies.mean_reversion import (
+    MeanReversionIndicatorCache,
     MeanReversionStrategy,
 )
 from quant_trading_strategy_backtester.strategies.moving_average_crossover import (
     MovingAverageCrossoverStrategy,
+    MovingAverageIndicatorCache,
 )
 from quant_trading_strategy_backtester.strategies.pairs_trading import (
+    PairsIndicatorCache,
     PairsTradingStrategy,
 )
 from quant_trading_strategy_backtester.strategy_params import (
@@ -1403,6 +1413,322 @@ def _optimisation_rank_key(
     return (0, score if score is not None else float("-inf"))
 
 
+def _can_use_cached_grid_search(strategy_type: str, data: pl.DataFrame) -> bool:
+    """Return whether grid search can use the cached indicator fast path.
+
+    Falls back to ``run_backtest`` whenever tests monkeypatch ``run_backtest``,
+    ``Backtester``, or ``create_strategy``, or when ``data`` is empty.
+    """
+    return (
+        not data.is_empty()
+        and run_backtest is _DEFAULT_RUN_BACKTEST
+        and Backtester is _DEFAULT_BACKTESTER
+        and create_strategy is _DEFAULT_CREATE_STRATEGY
+        and strategy_type
+        in (
+            "Moving Average Crossover",
+            "Mean Reversion",
+            "Pairs Trading",
+        )
+    )
+
+
+def _validate_trading_assumptions(
+    initial_capital: float,
+    transaction_cost_bps: float,
+    slippage_bps: float,
+) -> None:
+    """Validate capital and cost assumptions identically to ``Backtester``."""
+    if not math.isfinite(initial_capital) or initial_capital <= 0:
+        raise ValueError("initial_capital must be finite and greater than 0")
+    if not math.isfinite(transaction_cost_bps) or transaction_cost_bps < 0:
+        raise ValueError("transaction_cost_bps must be finite and non-negative")
+    if not math.isfinite(slippage_bps) or slippage_bps < 0:
+        raise ValueError("slippage_bps must be finite and non-negative")
+
+
+class _CachedGridEvaluator:
+    """Evaluate grid-search parameter combinations with cached indicators."""
+
+    def __init__(
+        self,
+        strategy_type: str,
+        cost_rate: float,
+        *,
+        ma_cache: MovingAverageIndicatorCache | None = None,
+        mr_cache: MeanReversionIndicatorCache | None = None,
+        pairs_cache: PairsIndicatorCache | None = None,
+        single_returns: "PrecomputedSingleAssetReturns | None" = None,
+        pairs_returns: "PrecomputedPairsAssetReturns | None" = None,
+    ) -> None:
+        self.strategy_type = strategy_type
+        self.cost_rate = cost_rate
+        self.ma_cache = ma_cache
+        self.mr_cache = mr_cache
+        self.pairs_cache = pairs_cache
+        self.single_returns = single_returns
+        self.pairs_returns = pairs_returns
+
+    @classmethod
+    def build(
+        cls,
+        data: pl.DataFrame,
+        strategy_type: str,
+        param_combinations: Sequence[Mapping[str, Any]],
+        *,
+        initial_capital: float,
+        transaction_cost_bps: float,
+        slippage_bps: float,
+    ) -> "_CachedGridEvaluator | None":
+        """Build a cached evaluator, or return None to fall back to uncached.
+
+        Args:
+            data: Price DataFrame covering all rows to evaluate.
+            strategy_type: Strategy name.
+            param_combinations: Valid scalar parameter combinations.
+            initial_capital: Starting capital for validation parity.
+            transaction_cost_bps: Transaction cost in basis points.
+            slippage_bps: Slippage in basis points.
+
+        Returns:
+            A configured ``_CachedGridEvaluator``, or None when uncached
+            execution should be used instead.
+
+        Raises:
+            ValueError: If trading assumptions, chronological ``Date`` order,
+                or required pair columns are invalid.
+        """
+        if not _can_use_cached_grid_search(strategy_type, data):
+            return None
+
+        _validate_trading_assumptions(
+            initial_capital, transaction_cost_bps, slippage_bps
+        )
+        if "Date" not in data.columns:
+            return None
+        if not data["Date"].is_sorted():
+            raise ValueError(
+                "'Date' column must be sorted in ascending chronological order"
+            )
+
+        cost_rate = (transaction_cost_bps + slippage_bps) / 10_000
+
+        if strategy_type == "Moving Average Crossover":
+            if "Close" not in data.columns:
+                return None
+            windows = [
+                int(params[key])
+                for params in param_combinations
+                for key in ("short_window", "long_window")
+            ]
+            return cls(
+                strategy_type,
+                cost_rate,
+                ma_cache=MovingAverageCrossoverStrategy.precompute_indicators(
+                    data, windows
+                ),
+                single_returns=_backtester.precompute_single_asset_returns(data),
+            )
+
+        if strategy_type == "Mean Reversion":
+            if "Close" not in data.columns:
+                return None
+            windows = [int(params["window"]) for params in param_combinations]
+            return cls(
+                strategy_type,
+                cost_rate,
+                mr_cache=MeanReversionStrategy.precompute_indicators(data, windows),
+                single_returns=_backtester.precompute_single_asset_returns(data),
+            )
+
+        if strategy_type == "Pairs Trading":
+            if "Close_1" not in data.columns or "Close_2" not in data.columns:
+                raise ValueError("Data must contain 'Close_1' and 'Close_2' columns")
+            windows = [int(params["window"]) for params in param_combinations]
+            return cls(
+                strategy_type,
+                cost_rate,
+                pairs_cache=PairsTradingStrategy.precompute_indicators(data, windows),
+                pairs_returns=_backtester.precompute_pairs_asset_returns(data),
+            )
+
+        return None
+
+    def is_long_only_solvent(self, *, end: int | None = None) -> bool | None:
+        """Pre-check binary long-only solvency once per grid or fold."""
+        if (
+            self.strategy_type == "Moving Average Crossover"
+            and self.single_returns is not None
+        ):
+            return self.single_returns.is_long_only_solvent(self.cost_rate, end=end)
+        return None
+
+    def score(
+        self,
+        params: dict[str, Any],
+        *,
+        end: int | None = None,
+        long_only_solvent: bool | None = None,
+    ) -> dict[str, float]:
+        """Score one parameter combination returning Total Return and Sharpe."""
+        if (
+            self.strategy_type == "Moving Average Crossover"
+            and self.ma_cache is not None
+            and self.single_returns is not None
+        ):
+            strategy = MovingAverageCrossoverStrategy(params)
+            signals, pos_changes = strategy.generate_signals_from_cache(
+                self.ma_cache, end=end
+            )
+            return _backtester.score_binary_long_only_signals(
+                signals,
+                pos_changes,
+                self.single_returns,
+                self.cost_rate,
+                end=end,
+                long_only_solvent=long_only_solvent,
+            )
+
+        if (
+            self.strategy_type == "Mean Reversion"
+            and self.mr_cache is not None
+            and self.single_returns is not None
+        ):
+            strategy = MeanReversionStrategy(params)
+            signals, pos_changes = strategy.generate_signals_from_cache(
+                self.mr_cache, end=end
+            )
+            return _backtester.score_single_asset_signals(
+                signals,
+                pos_changes,
+                self.single_returns,
+                self.cost_rate,
+                end=end,
+            )
+
+        if (
+            self.strategy_type == "Pairs Trading"
+            and self.pairs_cache is not None
+            and self.pairs_returns is not None
+        ):
+            strategy = PairsTradingStrategy(params)
+            _, w1, w2, dw1, dw2 = strategy.generate_signals_from_cache(
+                self.pairs_cache, end=end
+            )
+            return _backtester.score_pairs_signals(
+                w1,
+                w2,
+                dw1,
+                dw2,
+                self.pairs_returns,
+                self.cost_rate,
+                end=end,
+            )
+
+        raise ValueError(f"Unsupported cached strategy type: {self.strategy_type}")
+
+
+def _optimise_strategy_params_for_ranking(
+    data: pl.DataFrame,
+    strategy_type: str,
+    parameter_ranges: dict[str, range | list[int | float]],
+    tickers: str | list[str],
+    initial_capital: float = DEFAULT_INITIAL_CAPITAL,
+    transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
+    slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+) -> tuple[dict[str, int | float], dict[str, float]]:
+    """Run grid search returning winning params and lightweight ranking metrics."""
+    if optimise_strategy_params is not _DEFAULT_OPTIMISE_STRATEGY_PARAMS:
+        return optimise_strategy_params(
+            data,
+            strategy_type,
+            parameter_ranges,
+            tickers,
+            initial_capital=initial_capital,
+            transaction_cost_bps=transaction_cost_bps,
+            slippage_bps=slippage_bps,
+        )
+
+    param_combinations = _valid_parameter_combinations(strategy_type, parameter_ranges)
+    if not param_combinations:
+        raise ValueError(f"No valid parameter combinations for {strategy_type}")
+
+    evaluator = _CachedGridEvaluator.build(
+        data,
+        strategy_type,
+        param_combinations,
+        initial_capital=initial_capital,
+        transaction_cost_bps=transaction_cost_bps,
+        slippage_bps=slippage_bps,
+    )
+    if evaluator is None:
+        return optimise_strategy_params(
+            data,
+            strategy_type,
+            parameter_ranges,
+            tickers,
+            initial_capital=initial_capital,
+            transaction_cost_bps=transaction_cost_bps,
+            slippage_bps=slippage_bps,
+        )
+
+    long_only_solvent = evaluator.is_long_only_solvent()
+    best_params: dict[str, int | float] | None = None
+    best_metrics: dict[str, float] | None = None
+    best_rank: tuple[int, float] | None = None
+
+    for current_params in param_combinations:
+        metrics = evaluator.score(current_params, long_only_solvent=long_only_solvent)
+        rank = _optimisation_rank_key(metrics)
+        if rank is not None and (best_rank is None or rank > best_rank):
+            best_rank = rank
+            best_params = current_params
+            best_metrics = metrics
+
+    if best_params is None or best_metrics is None:
+        raise ValueError("Parameter optimisation failed")
+
+    return best_params, best_metrics
+
+
+def _score_single_candidate_for_ranking(
+    data: pl.DataFrame,
+    strategy_type: str,
+    strategy_params: dict[str, Any],
+    tickers: str | list[str],
+    initial_capital: float = DEFAULT_INITIAL_CAPITAL,
+    transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
+    slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+) -> dict[str, float]:
+    """Score a single fixed-parameter candidate using lightweight metrics."""
+    if not _can_use_cached_grid_search(strategy_type, data):
+        _, train_metrics = run_backtest(
+            data,
+            strategy_type,
+            strategy_params,
+            tickers,
+            initial_capital=initial_capital,
+            transaction_cost_bps=transaction_cost_bps,
+            slippage_bps=slippage_bps,
+        )
+        return train_metrics
+
+    strategy = create_strategy(strategy_type, strategy_params)
+    backtester = Backtester(
+        data,
+        strategy,
+        initial_capital=initial_capital,
+        transaction_cost_bps=transaction_cost_bps,
+        slippage_bps=slippage_bps,
+        tickers=tickers,
+    )
+    backtester.run()
+    metrics = backtester.get_optimisation_metrics()
+    if metrics is None:
+        raise ValueError("No results available for the selected ticker and date range")
+    return metrics
+
+
 def count_valid_parameter_combinations(
     strategy_type: str,
     parameter_ranges: Mapping[str, range | list[int | float] | int | float],
@@ -1755,7 +2081,11 @@ def optimise_buy_and_hold_ticker(
                 tickers=ticker,
             )
             backtester.run()
-            train_metrics = backtester.get_performance_metrics()
+            train_metrics = (
+                backtester.get_optimisation_metrics()
+                if Backtester is _DEFAULT_BACKTESTER
+                else backtester.get_performance_metrics()
+            )
         except ValueError:
             continue
 
@@ -1906,7 +2236,7 @@ def optimise_single_ticker_strategy_ticker(
         evaluated_tickers += 1
         try:
             if should_optimise:
-                _, train_metrics = optimise_strategy_params(
+                _, train_metrics = _optimise_strategy_params_for_ranking(
                     train_data,
                     strategy_type,
                     cast(
@@ -1919,7 +2249,7 @@ def optimise_single_ticker_strategy_ticker(
                     slippage_bps=slippage_bps,
                 )
             else:
-                _, train_metrics = run_backtest(
+                train_metrics = _score_single_candidate_for_ranking(
                     train_data,
                     strategy_type,
                     fixed_params,
@@ -2008,6 +2338,61 @@ def optimise_strategy_params(
                 f"{total_combinations} valid combinations on {len(data)} "
                 "training rows."
             )
+
+    evaluator = _CachedGridEvaluator.build(
+        data,
+        strategy_type,
+        param_combinations,
+        initial_capital=initial_capital,
+        transaction_cost_bps=transaction_cost_bps,
+        slippage_bps=slippage_bps,
+    )
+    if evaluator is not None:
+        long_only_solvent = evaluator.is_long_only_solvent()
+        for i, current_params in enumerate(param_combinations):
+            if progress_callback is not None:
+                progress_callback(
+                    i + 1,
+                    total_combinations,
+                    f"Evaluating parameter combination {i + 1} / {total_combinations}",
+                )
+
+            score_metrics = evaluator.score(
+                current_params, long_only_solvent=long_only_solvent
+            )
+            rank = _optimisation_rank_key(score_metrics)
+            if rank is not None and (best_rank is None or rank > best_rank):
+                best_rank = rank
+                best_params = current_params
+
+        if best_params is None:
+            raise ValueError("Parameter optimisation failed")
+
+        # Evaluate best params on held-out test data if provided.
+        if test_data is not None:
+            context_data = pl.concat([data, test_data], how="vertical")
+            _, test_metrics = evaluate_validation_period(
+                context_data,
+                test_data,
+                strategy_type,
+                best_params,
+                tickers,
+                initial_capital=initial_capital,
+                transaction_cost_bps=transaction_cost_bps,
+                slippage_bps=slippage_bps,
+            )
+            return best_params, test_metrics
+
+        _, best_metrics = run_backtest(
+            data,
+            strategy_type,
+            best_params,
+            tickers,
+            initial_capital=initial_capital,
+            transaction_cost_bps=transaction_cost_bps,
+            slippage_bps=slippage_bps,
+        )
+        return best_params, best_metrics
 
     for i, current_params in enumerate(param_combinations):
         if progress_callback is not None:
@@ -2231,7 +2616,7 @@ def optimise_pairs_trading_tickers(
 
         if optimise:
             try:
-                current_params, train_metrics = optimise_strategy_params(
+                current_params, train_metrics = _optimise_strategy_params_for_ranking(
                     train_data,
                     "Pairs Trading",
                     cast(
@@ -2249,7 +2634,7 @@ def optimise_pairs_trading_tickers(
                 continue
         else:
             try:
-                _, train_metrics = run_backtest(
+                train_metrics = _score_single_candidate_for_ranking(
                     train_data,
                     "Pairs Trading",
                     strategy_params,
@@ -2465,6 +2850,18 @@ def walk_forward_optimise(
     completed_steps = 0
     prior_position: PortfolioPosition | None = None
 
+    # Precompute strictly causal indicators and returns once across the largest
+    # training prefix; each expanding fold slices [:train_end] with zero look-ahead.
+    max_train_end = segment_size * n_folds
+    evaluator = _CachedGridEvaluator.build(
+        data[:max_train_end],
+        strategy_type,
+        param_combinations,
+        initial_capital=initial_capital,
+        transaction_cost_bps=transaction_cost_bps,
+        slippage_bps=slippage_bps,
+    )
+
     for fold in range(n_folds):
         train_end = segment_size * (fold + 1)
         test_end = n_rows if fold == n_folds - 1 else segment_size * (fold + 2)
@@ -2475,6 +2872,11 @@ def walk_forward_optimise(
         best_rank: tuple[int, float] | None = None
         best_sharpe = float("nan")
         best_params: dict[str, int | float] | None = None
+        long_only_solvent = (
+            evaluator.is_long_only_solvent(end=train_end)
+            if evaluator is not None
+            else None
+        )
         for combo_idx, current_params in enumerate(param_combinations):
             if progress_callback is not None:
                 completed_steps += 1
@@ -2484,15 +2886,22 @@ def walk_forward_optimise(
                     f"Fold {fold + 1} / {n_folds}: evaluating combination "
                     f"{combo_idx + 1} / {total_combinations}",
                 )
-            _, metrics = run_backtest(
-                train_data,
-                strategy_type,
-                current_params,
-                tickers,
-                initial_capital=initial_capital,
-                transaction_cost_bps=transaction_cost_bps,
-                slippage_bps=slippage_bps,
-            )
+            if evaluator is not None:
+                metrics = evaluator.score(
+                    current_params,
+                    end=train_end,
+                    long_only_solvent=long_only_solvent,
+                )
+            else:
+                _, metrics = run_backtest(
+                    train_data,
+                    strategy_type,
+                    current_params,
+                    tickers,
+                    initial_capital=initial_capital,
+                    transaction_cost_bps=transaction_cost_bps,
+                    slippage_bps=slippage_bps,
+                )
             rank = _optimisation_rank_key(metrics)
             if rank is not None and (best_rank is None or rank > best_rank):
                 best_rank = rank
@@ -2698,3 +3107,9 @@ def create_strategy(
             return PairsTradingStrategy(strategy_params)
         case _:
             raise ValueError(f"Unexpected strategy type: {strategy_type}")
+
+
+_DEFAULT_BACKTESTER = Backtester
+_DEFAULT_CREATE_STRATEGY = create_strategy
+_DEFAULT_RUN_BACKTEST = run_backtest
+_DEFAULT_OPTIMISE_STRATEGY_PARAMS = optimise_strategy_params
