@@ -36,7 +36,12 @@ class PairsTradingStrategy(BaseStrategy):
         # Z-score threshold for exiting an open trade.
         self.exit_z_score = float(params["exit_z_score"])
 
-    def generate_signals(self, data: pl.DataFrame) -> pl.DataFrame:
+    def generate_signals(
+        self,
+        data: pl.DataFrame,
+        initial_state: tuple[float, float, float] | None = None,
+        state_start_index: int = 0,
+    ) -> pl.DataFrame:
         """Generate trading signals based on the pairs trading strategy.
 
         Calculates the rolling OLS hedge ratio and spread between two assets,
@@ -61,6 +66,12 @@ class PairsTradingStrategy(BaseStrategy):
             data: A DataFrame containing the price data. Must have 'Close_1'
                 and 'Close_2' columns representing the closing prices of the
                 two assets.
+            initial_state: Optional tuple ``(signal, leg_1_weight,
+                leg_2_weight)`` seeded immediately before
+                ``state_start_index`` so walk-forward folds inherit actual
+                prior portfolio state and locked leg weights.
+            state_start_index: Zero-based row index at which ``initial_state``
+                is seeded into the stateful signal machine.
 
         Returns:
             A DataFrame containing the generated trading signals.
@@ -76,9 +87,26 @@ class PairsTradingStrategy(BaseStrategy):
             - 'leg_1_weight' and 'leg_2_weight': The entry-locked normalised
               position weights for each leg.
             - 'leg_1_weight_change' and 'leg_2_weight_change': Period changes
-              in each leg weight from a flat starting position.
+              in each leg weight from a flat or seeded starting position.
             - 'position_change': The change in signal from the previous period.
+
+        Raises:
+            ValueError: If required columns are missing, ``state_start_index``
+                is negative, or ``initial_state`` contains non-finite values.
         """
+        if state_start_index < 0:
+            raise ValueError("state_start_index must be non-negative")
+        seed_state: tuple[float, float, float] | None = None
+        if initial_state is not None:
+            init_sig, init_w1, init_w2 = initial_state
+            if not (
+                math.isfinite(init_sig)
+                and math.isfinite(init_w1)
+                and math.isfinite(init_w2)
+            ):
+                raise ValueError("initial_state values must be finite")
+            seed_state = (float(init_sig), float(init_w1), float(init_w2))
+
         if data.is_empty():
             return pl.DataFrame(
                 schema=[
@@ -259,11 +287,28 @@ class PairsTradingStrategy(BaseStrategy):
         )
 
         signal_values, leg_1_weights, leg_2_weights = self._generate_stateful_signals(
-            indicators
+            indicators,
+            initial_state=seed_state,
+            state_start_index=state_start_index,
         )
-        position_changes = self._calculate_changes(signal_values)
-        leg_1_weight_changes = self._calculate_changes(leg_1_weights)
-        leg_2_weight_changes = self._calculate_changes(leg_2_weights)
+        seed_sig = seed_state[0] if seed_state is not None else None
+        seed_w1 = seed_state[1] if seed_state is not None else None
+        seed_w2 = seed_state[2] if seed_state is not None else None
+        position_changes = self._calculate_changes(
+            signal_values,
+            seed_value=seed_sig,
+            state_start_index=state_start_index,
+        )
+        leg_1_weight_changes = self._calculate_changes(
+            leg_1_weights,
+            seed_value=seed_w1,
+            state_start_index=state_start_index,
+        )
+        leg_2_weight_changes = self._calculate_changes(
+            leg_2_weights,
+            seed_value=seed_w2,
+            state_start_index=state_start_index,
+        )
 
         return indicators.with_columns(
             [
@@ -285,7 +330,10 @@ class PairsTradingStrategy(BaseStrategy):
         )
 
     def _generate_stateful_signals(
-        self, indicators: pl.DataFrame
+        self,
+        indicators: pl.DataFrame,
+        initial_state: tuple[float, float, float] | None = None,
+        state_start_index: int = 0,
     ) -> tuple[list[float], list[float], list[float]]:
         """Generate stateful pair signals and entry-locked leg weights."""
         signal = 0.0
@@ -296,7 +344,7 @@ class PairsTradingStrategy(BaseStrategy):
         leg_1_weights: list[float] = []
         leg_2_weights: list[float] = []
 
-        for (
+        for idx, (
             close_1,
             close_2,
             hedge_ratio,
@@ -304,17 +352,22 @@ class PairsTradingStrategy(BaseStrategy):
             spread_mean,
             spread_std,
             z_score,
-        ) in indicators.select(
-            [
-                "Close_1",
-                "Close_2",
-                "hedge_ratio",
-                "spread",
-                "spread_mean",
-                "spread_std",
-                "z_score",
-            ]
-        ).iter_rows():
+        ) in enumerate(
+            indicators.select(
+                [
+                    "Close_1",
+                    "Close_2",
+                    "hedge_ratio",
+                    "spread",
+                    "spread_mean",
+                    "spread_std",
+                    "z_score",
+                ]
+            ).iter_rows()
+        ):
+            if initial_state is not None and idx == state_start_index:
+                signal, leg_1_weight, leg_2_weight = initial_state
+
             if not self._has_valid_row(
                 close_1,
                 close_2,
@@ -416,11 +469,17 @@ class PairsTradingStrategy(BaseStrategy):
             return False
 
     @staticmethod
-    def _calculate_changes(values: list[float]) -> list[float]:
-        """Calculate step changes from a flat starting value."""
+    def _calculate_changes(
+        values: list[float],
+        seed_value: float | None = None,
+        state_start_index: int = 0,
+    ) -> list[float]:
+        """Calculate step changes from a flat or seeded starting value."""
         previous_value = 0.0
         changes: list[float] = []
-        for value in values:
+        for idx, value in enumerate(values):
+            if seed_value is not None and idx == state_start_index:
+                previous_value = seed_value
             changes.append(value - previous_value)
             previous_value = value
 

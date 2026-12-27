@@ -4,6 +4,7 @@ Yahoo Finance and Wikipedia.
 """
 
 import datetime
+import math
 import threading
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -26,6 +27,7 @@ SP500_REQUEST_HEADERS = {
 }
 REQUEST_TIMEOUT_SECONDS = 10
 MAX_MARKET_CAP_WORKERS = 8
+MIN_MARKET_CAP_COVERAGE = 0.5
 
 _CACHE_LOCK = threading.Lock()
 _SP500_CIK_CACHE: dict[str, str] = {}
@@ -69,6 +71,50 @@ def _validate_date_range(start_date: datetime.date, end_date: datetime.date) -> 
         raise ValueError("start_date must be earlier than end_date")
 
 
+def _normalise_single_ticker_columns(data: pd.DataFrame, ticker: str) -> pd.DataFrame:
+    """Flatten flat or MultiIndex yfinance columns for a single ticker."""
+    frame = data.copy()
+    if isinstance(frame.columns, pd.MultiIndex):
+        level_0 = frame.columns.get_level_values(0)
+        level_1 = frame.columns.get_level_values(1)
+        if "Close" in level_0:
+            if ticker not in level_1:
+                raise ValueError(
+                    f"Expected Close column for single-ticker yfinance data ({ticker})"
+                )
+            frame = frame.loc[:, level_1 == ticker].copy()
+            frame.columns = frame.columns.get_level_values(0)
+        elif "Close" in level_1:
+            if ticker not in level_0:
+                raise ValueError(
+                    f"Expected Close column for single-ticker yfinance data ({ticker})"
+                )
+            frame = frame.loc[:, level_0 == ticker].copy()
+            frame.columns = frame.columns.get_level_values(1)
+        else:
+            raise ValueError(
+                f"Expected Close column for single-ticker yfinance data ({ticker})"
+            )
+
+    close_count = sum(1 for col in frame.columns if col == "Close")
+    if close_count != 1:
+        raise ValueError(
+            f"Expected exactly one Close column for {ticker}, found {close_count}"
+        )
+
+    return frame
+
+
+def _empty_one_ticker_data() -> pl.DataFrame:
+    """Return the empty schema expected by single-ticker callers."""
+    return pl.DataFrame(
+        schema={
+            "Date": pl.Datetime,
+            "Close": pl.Float64,
+        }
+    )
+
+
 def load_yfinance_data_one_ticker(
     ticker: str, start_date: datetime.date, end_date: datetime.date
 ) -> pl.DataFrame:
@@ -83,22 +129,43 @@ def load_yfinance_data_one_ticker(
         end_date: Inclusive end date for the data.
 
     Returns:
-        A Polars DataFrame containing adjusted historical stock data.
+        A chronologically sorted, date-deduplicated Polars DataFrame
+        containing adjusted historical stock data with valid Close values.
 
     Raises:
-        ValueError: If start_date is on or after end_date.
+        ValueError: If start_date is on or after end_date, ticker is empty,
+            or yfinance returns malformed columns.
     """
     _validate_date_range(start_date, end_date)
-    exclusive_end = end_date + datetime.timedelta(days=1)
-    data = yf.download(ticker, start=start_date, end=exclusive_end, auto_adjust=True)
-    data = cast(pd.DataFrame, data)
-    # Handle MultiIndex columns by taking just the first level.
-    if isinstance(data.columns, pd.MultiIndex):
-        data.columns = data.columns.get_level_values(0)
-    # Reset index to make Date a regular column.
-    data = data.reset_index()
+    normalised_ticker = ticker.strip().upper()
+    if not normalised_ticker:
+        raise ValueError("Ticker symbol must not be empty")
 
-    return pl.from_pandas(data)
+    exclusive_end = end_date + datetime.timedelta(days=1)
+    raw_data = yf.download(
+        normalised_ticker,
+        start=start_date,
+        end=exclusive_end,
+        auto_adjust=True,
+    )
+    data = cast(pd.DataFrame | None, raw_data)
+    if data is None or data.empty:
+        return _empty_one_ticker_data()
+
+    frame = _normalise_single_ticker_columns(data, normalised_ticker)
+    if "Date" not in frame.columns:
+        frame.index.name = "Date"
+        frame = frame.reset_index()
+
+    result = pl.from_pandas(frame)
+    result = result.with_columns(pl.col("Close").cast(pl.Float64)).filter(
+        pl.col("Date").is_not_null()
+        & pl.col("Close").is_not_null()
+        & pl.col("Close").is_not_nan()
+    )
+    return result.sort("Date", maintain_order=True).unique(
+        subset=["Date"], keep="last", maintain_order=True
+    )
 
 
 def load_yfinance_data_two_tickers(
@@ -116,26 +183,29 @@ def load_yfinance_data_two_tickers(
         end_date: Inclusive end date for the data.
 
     Returns:
-        A Polars DataFrame containing adjusted historical stock data for both
-        tickers.
+        A chronologically sorted, date-deduplicated Polars DataFrame
+        containing adjusted historical close prices for both tickers.
 
     Raises:
-        ValueError: If start_date is on or after end_date, if both tickers are
-            identical, or if yfinance returns malformed columns.
+        ValueError: If start_date is on or after end_date, if either ticker is
+            empty, if both tickers are identical, or if yfinance returns
+            malformed columns.
     """
     _validate_date_range(start_date, end_date)
     ticker1 = ticker1.strip().upper()
     ticker2 = ticker2.strip().upper()
+    if not ticker1 or not ticker2:
+        raise ValueError("Ticker symbols must not be empty")
     if ticker1 == ticker2:
         raise ValueError("Ticker symbols must be different")
 
     # Download both tickers in one call for better performance.
     exclusive_end = end_date + datetime.timedelta(days=1)
-    data = yf.download(
+    raw_data = yf.download(
         [ticker1, ticker2], start=start_date, end=exclusive_end, auto_adjust=True
     )
-    data = cast(pd.DataFrame, data)
-    if data.empty:
+    data = cast(pd.DataFrame | None, raw_data)
+    if data is None or data.empty:
         return _empty_two_ticker_data()
 
     if not isinstance(data.columns, pd.MultiIndex):
@@ -154,12 +224,27 @@ def load_yfinance_data_two_tickers(
         }
     )
 
-    # Convert to Polars.
-    combined_data = pl.from_pandas(close_data)
-    # Remove any rows with null values (different exchange calendars).
-    combined_data = combined_data.drop_nulls()
+    # Convert to Polars and remove rows with null or NaN close prices.
+    combined_data = (
+        pl.from_pandas(close_data)
+        .with_columns(
+            [
+                pl.col("Close_1").cast(pl.Float64),
+                pl.col("Close_2").cast(pl.Float64),
+            ]
+        )
+        .filter(
+            pl.col("Date").is_not_null()
+            & pl.col("Close_1").is_not_null()
+            & pl.col("Close_2").is_not_null()
+            & pl.col("Close_1").is_not_nan()
+            & pl.col("Close_2").is_not_nan()
+        )
+    )
 
-    return combined_data
+    return combined_data.sort("Date", maintain_order=True).unique(
+        subset=["Date"], keep="last", maintain_order=True
+    )
 
 
 def _select_close_series(data: pd.DataFrame, ticker: str) -> pd.Series:
@@ -212,8 +297,9 @@ def load_yfinance_data_many_tickers(
 ) -> pl.DataFrame:
     """Fetch adjusted close prices for many tickers in one Yahoo Finance call.
 
-    Preserve missing observations per ticker so pairwise extraction can drop
-    null rows independently for each ticker pair. Advance end_date by one day
+    Preserve missing observations and duplicate date rows in chronological
+    order so per-ticker and pairwise extraction can filter invalid closes
+    independently before deduplicating by date. Advance end_date by one day
     when calling yfinance because Yahoo Finance treats its end bound as
     exclusive, keeping end_date inclusive for callers.
 
@@ -282,7 +368,51 @@ def load_yfinance_data_many_tickers(
         return _empty_many_ticker_data()
 
     close_frame = pd.DataFrame({"Date": data.index, **close_columns})
-    return pl.from_pandas(close_frame)
+    result = pl.from_pandas(close_frame).filter(pl.col("Date").is_not_null())
+    return result.sort("Date", maintain_order=True)
+
+
+def extract_ticker_close_data(
+    batch_data: pl.DataFrame,
+    ticker: str,
+) -> pl.DataFrame:
+    """Extract a single ticker's close DataFrame from a batched price table.
+
+    Select ``Date`` and the ticker's close column, rename it to ``Close``,
+    drop null or NaN rows for this ticker only, and sort/deduplicate by
+    ``Date``.
+
+    Args:
+        batch_data: Wide Polars DataFrame returned by
+            ``load_yfinance_data_many_tickers``.
+        ticker: Ticker symbol to extract as ``Close``.
+
+    Returns:
+        A Polars DataFrame with columns ``Date`` and ``Close``, or an empty
+        single-ticker DataFrame if the ticker is missing.
+    """
+    normalised = ticker.strip().upper()
+    if (
+        not normalised
+        or batch_data.is_empty()
+        or "Date" not in batch_data.columns
+        or normalised not in batch_data.columns
+    ):
+        return _empty_one_ticker_data()
+
+    ticker_data = batch_data.select(
+        [
+            pl.col("Date"),
+            pl.col(normalised).cast(pl.Float64).alias("Close"),
+        ]
+    ).filter(
+        pl.col("Date").is_not_null()
+        & pl.col("Close").is_not_null()
+        & pl.col("Close").is_not_nan()
+    )
+    return ticker_data.sort("Date", maintain_order=True).unique(
+        subset=["Date"], keep="last", maintain_order=True
+    )
 
 
 def extract_pair_close_data(
@@ -328,13 +458,15 @@ def extract_pair_close_data(
             pl.col(normalised_1).cast(pl.Float64).alias("Close_1"),
             pl.col(normalised_2).cast(pl.Float64).alias("Close_2"),
         ]
-    )
-    return pair_data.filter(
+    ).filter(
         pl.col("Date").is_not_null()
         & pl.col("Close_1").is_not_null()
         & pl.col("Close_2").is_not_null()
         & pl.col("Close_1").is_not_nan()
         & pl.col("Close_2").is_not_nan()
+    )
+    return pair_data.sort("Date", maintain_order=True).unique(
+        subset=["Date"], keep="last", maintain_order=True
     )
 
 
@@ -346,7 +478,14 @@ def _fetch_sp500_constituents() -> pd.DataFrame:
         timeout=REQUEST_TIMEOUT_SECONDS,
     )
     response.raise_for_status()
-    return pd.read_html(StringIO(response.text))[0]
+    tables = pd.read_html(StringIO(response.text))
+    for table in tables:
+        if "Symbol" in table.columns:
+            return table
+
+    raise ValueError(
+        "Wikipedia S&P 500 page did not contain a table with a 'Symbol' column"
+    )
 
 
 def _normalise_cik(value: Any) -> str | None:
@@ -421,8 +560,23 @@ def get_sp500_company_ciks() -> dict[str, str]:
         return dict(_SP500_CIK_CACHE)
 
 
+def _valid_market_cap(value: Any) -> float | None:
+    """Return a positive finite market cap as float, or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    return numeric if math.isfinite(numeric) and numeric > 0 else None
+
+
 def get_ticker_market_cap(ticker: str) -> tuple[str, float | None]:
     """Fetch market cap data for a single ticker from Yahoo Finance.
+
+    Prefer ``yf.Ticker(ticker).fast_info.get("marketCap")`` and fall back to
+    ``.info.get("marketCap")`` only when ``fast_info`` does not supply a
+    positive finite market cap.
 
     Args:
         ticker: The stock ticker symbol.
@@ -433,12 +587,33 @@ def get_ticker_market_cap(ticker: str) -> tuple[str, float | None]:
     """
     normalised_ticker = ticker.strip().upper()
     try:
-        data = yf.Ticker(normalised_ticker).info
+        ticker_obj = yf.Ticker(normalised_ticker)
     except Exception as exc:  # noqa: BLE001
         logger.error(f"Failed to fetch market cap for {normalised_ticker}: {exc}")
         return normalised_ticker, None
 
-    market_cap = data.get("marketCap")
+    market_cap: float | None = None
+    try:
+        fast_info = getattr(ticker_obj, "fast_info", None)
+        if fast_info is not None:
+            raw_fast_cap = (
+                fast_info.get("marketCap")
+                if hasattr(fast_info, "get")
+                else fast_info["marketCap"]
+            )
+            market_cap = _valid_market_cap(raw_fast_cap)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(f"fast_info market cap unavailable for {normalised_ticker}: {exc}")
+
+    if market_cap is None:
+        try:
+            data = ticker_obj.info
+            if isinstance(data, Mapping):
+                market_cap = _valid_market_cap(data.get("marketCap"))
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"Failed to fetch market cap for {normalised_ticker}: {exc}")
+            return normalised_ticker, None
+
     if market_cap is None:
         logger.error(f"Market cap data for {normalised_ticker} is unavailable")
         return normalised_ticker, None
@@ -454,12 +629,22 @@ def get_top_sp500_companies(num_companies: int) -> list[tuple[str, float]]:
     CIK column for same-company pair filtering.
 
     Args:
-        num_companies: The number of top companies to fetch.
+        num_companies: The number of top companies to fetch. Pass 0 to return
+            all retrieved companies.
 
     Returns:
         A list of tuples containing normalised ticker symbols and market caps
         of the top X S&P 500 companies, sorted descending by market cap.
+
+    Raises:
+        ValueError: If ``num_companies`` is negative or the Wikipedia table
+            contains no valid symbols.
+        RuntimeError: If zero or too few market caps are retrieved to build a
+            reliable ranking.
     """
+    if num_companies < 0:
+        raise ValueError("num_companies must be non-negative")
+
     sp500_constituents = _fetch_sp500_constituents()
     ciks = _extract_sp500_ciks(sp500_constituents)
     if ciks:
@@ -475,9 +660,11 @@ def get_top_sp500_companies(num_companies: int) -> list[tuple[str, float]]:
             and (normalised := normalise_yfinance_ticker(str(symbol)))
         )
     )
+    if not tickers:
+        raise ValueError("Wikipedia S&P 500 table contained no valid ticker symbols")
 
     # Fetch market cap data with bounded concurrency to limit rate-limiting.
-    sp500_companies = []
+    sp500_companies: list[tuple[str, float]] = []
     with ThreadPoolExecutor(max_workers=MAX_MARKET_CAP_WORKERS) as executor:
         future_to_ticker = {
             executor.submit(get_ticker_market_cap, ticker): ticker for ticker in tickers
@@ -486,6 +673,23 @@ def get_top_sp500_companies(num_companies: int) -> list[tuple[str, float]]:
             ticker, market_cap = future.result()
             if market_cap is not None:
                 sp500_companies.append((ticker, market_cap))
+
+    if not sp500_companies:
+        raise RuntimeError(
+            "Failed to retrieve market cap data for any S&P 500 companies"
+        )
+    if num_companies > 0 and len(sp500_companies) < num_companies:
+        raise RuntimeError(
+            f"Retrieved market caps for only {len(sp500_companies)} of "
+            f"{len(tickers)} S&P 500 companies, fewer than requested "
+            f"{num_companies}"
+        )
+    if len(sp500_companies) / len(tickers) < MIN_MARKET_CAP_COVERAGE:
+        raise RuntimeError(
+            f"Retrieved market caps for only {len(sp500_companies)} of "
+            f"{len(tickers)} S&P 500 companies; insufficient coverage for a "
+            "reliable market-cap ranking"
+        )
 
     # Sort companies by market cap (descending) and take the top X companies.
     sorted_companies = sorted(sp500_companies, key=lambda x: x[1], reverse=True)

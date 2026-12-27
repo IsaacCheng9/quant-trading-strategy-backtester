@@ -19,11 +19,14 @@ from quant_trading_strategy_backtester.app import (
 )
 from quant_trading_strategy_backtester.backtester import (
     TRADING_DAYS_PER_YEAR,
+    Backtester,
     build_trade_ledger,
 )
 from quant_trading_strategy_backtester.cointegration import CointegrationResult
+from quant_trading_strategy_backtester.data import extract_pair_close_data
 from quant_trading_strategy_backtester.optimiser import (
     PortfolioPosition,
+    _batch_pair_calendar_frame,
     _extract_closing_position,
     _has_prior_context,
     _split_data,
@@ -39,8 +42,12 @@ from quant_trading_strategy_backtester.optimiser import (
     optimise_strategy_params,
     run_backtest,
     run_optimisation,
+    split_data_by_cutoff_date,
     stitch_walk_forward_oos_results,
     walk_forward_optimise,
+)
+from quant_trading_strategy_backtester.strategies.pairs_trading import (
+    PairsTradingStrategy,
 )
 
 
@@ -816,10 +823,6 @@ def test_optimise_single_ticker_strategy_ticker(monkeypatch):
             return None, {"Sharpe Ratio": 1.0}
 
     monkeypatch.setattr(
-        "quant_trading_strategy_backtester.optimiser.load_yfinance_data_one_ticker",
-        mock_load_data,
-    )
-    monkeypatch.setattr(
         "quant_trading_strategy_backtester.optimiser.run_backtest",
         mock_run_backtest,
     )
@@ -830,7 +833,12 @@ def test_optimise_single_ticker_strategy_ticker(monkeypatch):
     strategy_params = {"short_window": 10, "long_window": 50}
 
     best_ticker = optimise_single_ticker_strategy_ticker(
-        mock_top_companies, start_date, end_date, strategy_type, strategy_params
+        mock_top_companies,
+        start_date,
+        end_date,
+        strategy_type,
+        strategy_params,
+        load_one_ticker=mock_load_data,
     )
 
     assert isinstance(best_ticker, str)
@@ -1571,23 +1579,13 @@ def test_optimise_buy_and_hold_ticker_uses_train_test_split(monkeypatch):
     mock_top_companies = [("AAPL", 1000000.0), ("GOOGL", 900000.0)]
 
     dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(100)]
-    mock_data = pl.DataFrame(
+    mock_batch_data = pl.DataFrame(
         {
             "Date": dates,
-            "Close": [100.0 + i for i in range(100)],
+            "AAPL": [100.0 + i for i in range(100)],
+            "GOOGL": [200.0 + i for i in range(100)],
         }
     )
-
-    def mock_load_data(*args, **kwargs):
-        return mock_data
-
-    split_calls = []
-    original_split = _split_data
-
-    def tracking_split(data, train_ratio=0.7):
-        train, test = original_split(data, train_ratio)
-        split_calls.append((len(train), len(test)))
-        return train, test
 
     backtest_calls = []
 
@@ -1613,15 +1611,8 @@ def test_optimise_buy_and_hold_ticker_uses_train_test_split(monkeypatch):
         return MockBacktester(data, strategy, tickers)
 
     monkeypatch.setattr(
-        "quant_trading_strategy_backtester.data.load_yfinance_data_one_ticker",
-        mock_load_data,
-    )
-    monkeypatch.setattr(
-        "quant_trading_strategy_backtester.optimiser.load_yfinance_data_one_ticker",
-        mock_load_data,
-    )
-    monkeypatch.setattr(
-        "quant_trading_strategy_backtester.optimiser._split_data", tracking_split
+        "quant_trading_strategy_backtester.optimiser.load_yfinance_data_many_tickers",
+        lambda *_args, **_kwargs: mock_batch_data,
     )
     monkeypatch.setattr(
         "quant_trading_strategy_backtester.optimiser.Backtester", mock_backtest_init
@@ -1635,12 +1626,6 @@ def test_optimise_buy_and_hold_ticker_uses_train_test_split(monkeypatch):
     assert params == {}
     assert metrics["Total Return"] == 0.3
     assert backtest_calls == [70, 70, 30]
-    # Verify _split_data was called (train/test split happened)
-    assert len(split_calls) >= 1
-    train_size, test_size = split_calls[0]
-    assert train_size + test_size == 100
-    assert train_size == 70  # 70% of 100
-    assert test_size == 30  # 30% of 100
 
 
 def test_importing_optimiser_does_not_import_streamlit_or_warn() -> None:
@@ -1744,19 +1729,15 @@ def test_optimise_strategy_params_invokes_callbacks(monkeypatch) -> None:
     assert "21 training rows" in status_messages[0]
 
 
-def test_optimise_buy_and_hold_ticker_invokes_callbacks(monkeypatch) -> None:
+def test_optimise_buy_and_hold_ticker_invokes_callbacks() -> None:
     """Verify buy-and-hold ticker selection reports progress and status."""
     top_companies = [("AAPL", 2.0), ("MSFT", 1.0)]
-    mock_data = pl.DataFrame(
+    mock_batch_data = pl.DataFrame(
         {
             "Date": [datetime.date(2020, 1, i) for i in range(1, 32)],
-            "Close": [100.0 + i for i in range(31)],
+            "AAPL": [100.0 + i for i in range(31)],
+            "MSFT": [100.0 + i for i in range(31)],
         }
-    )
-
-    monkeypatch.setattr(
-        "quant_trading_strategy_backtester.optimiser.load_yfinance_data_one_ticker",
-        lambda *_args, **_kwargs: mock_data,
     )
 
     progress_events: list[tuple[int, int, str]] = []
@@ -1770,6 +1751,7 @@ def test_optimise_buy_and_hold_ticker_invokes_callbacks(monkeypatch) -> None:
             (current, total, msg)
         ),
         status_callback=status_messages.append,
+        load_many_tickers=lambda *_args, **_kwargs: mock_batch_data,
     )
 
     assert progress_events == [
@@ -1785,17 +1767,15 @@ def test_optimise_single_ticker_strategy_ticker_invokes_callbacks(
 ) -> None:
     """Verify single-ticker selection reports progress and status."""
     top_companies = [("AAPL", 2.0), ("GOOGL", 1.5), ("MSFT", 1.0)]
-    mock_data = pl.DataFrame(
+    mock_batch_data = pl.DataFrame(
         {
             "Date": [datetime.date(2020, 1, i) for i in range(1, 32)],
-            "Close": [100.0 + i for i in range(31)],
+            "AAPL": [100.0 + i for i in range(31)],
+            "GOOGL": [100.0 + i for i in range(31)],
+            "MSFT": [100.0 + i for i in range(31)],
         }
     )
 
-    monkeypatch.setattr(
-        "quant_trading_strategy_backtester.optimiser.load_yfinance_data_one_ticker",
-        lambda *_args, **_kwargs: mock_data,
-    )
     monkeypatch.setattr(
         "quant_trading_strategy_backtester.optimiser.run_backtest",
         lambda *_args, **_kwargs: (None, {"Sharpe Ratio": 1.2}),
@@ -1814,6 +1794,7 @@ def test_optimise_single_ticker_strategy_ticker_invokes_callbacks(
             (current, total, msg)
         ),
         status_callback=status_messages.append,
+        load_many_tickers=lambda *_args, **_kwargs: mock_batch_data,
     )
 
     assert progress_events == [
@@ -1951,10 +1932,6 @@ def test_optimise_single_ticker_picks_first_valid_parameter_combination(
         return None, {"Sharpe Ratio": 1.0 if tickers == "AAPL" else 2.0}
 
     monkeypatch.setattr(
-        "quant_trading_strategy_backtester.optimiser.load_yfinance_data_one_ticker",
-        lambda *_args, **_kwargs: mock_data,
-    )
-    monkeypatch.setattr(
         "quant_trading_strategy_backtester.optimiser.run_backtest",
         tracking_run_backtest,
     )
@@ -1965,9 +1942,11 @@ def test_optimise_single_ticker_picks_first_valid_parameter_combination(
         dates[-1],
         "Moving Average Crossover",
         {"short_window": [25, 10], "long_window": [20, 50]},
+        load_one_ticker=lambda *_args, **_kwargs: mock_data,
         initial_capital=250_000.0,
         transaction_cost_bps=12.0,
         slippage_bps=6.0,
+        optimise=False,
     )
 
     assert best_ticker == "MSFT"
@@ -2503,16 +2482,20 @@ def test_evaluate_validation_period_reconciles_single_asset_fold_transition() ->
         prior_position=prior_position,
     )
 
+    # On bar 10 (Close=117.0), window=8 has mean=114.0 and upper_band=119.16.
+    # Seeded from Fold 1's LONG (+1.0), price >= mean exits cleanly to FLAT
+    # (0.0) instead of carrying Fold 2's phantom training-window SHORT (-1.0).
     expected_asset_ret = (117.0 - 115.0) / 115.0
     expected_gross_ret = 1.0 * expected_asset_ret
-    expected_cost = 2.0 * cost_rate
+    expected_cost = 1.0 * cost_rate
     expected_net_ret = expected_gross_ret - expected_cost
 
+    assert fold_2_results["signal"][0] == pytest.approx(0.0)
     assert fold_2_results["gross_strategy_returns"][0] == pytest.approx(
         expected_gross_ret
     )
-    assert fold_2_results["position_change"][0] == pytest.approx(-2.0)
-    assert fold_2_results["trade_turnover"][0] == pytest.approx(2.0)
+    assert fold_2_results["position_change"][0] == pytest.approx(-1.0)
+    assert fold_2_results["trade_turnover"][0] == pytest.approx(1.0)
     assert fold_2_results["transaction_costs"][0] == pytest.approx(expected_cost)
     assert fold_2_results["strategy_returns"][0] == pytest.approx(expected_net_ret)
     assert fold_2_results["cumulative_returns"][0] == pytest.approx(
@@ -2528,7 +2511,7 @@ def test_evaluate_validation_period_reconciles_single_asset_fold_transition() ->
         float(fold_2_results["cumulative_returns"][-1]) - 1.0
     )
 
-    # Stitching and trade ledger must capture the boundary flip accurately.
+    # Stitching and trade ledger must capture the boundary exit accurately.
     stitched_results, _ = stitch_walk_forward_oos_results(
         [
             {"fold": 1, "oos_results": fold_1_results},
@@ -2540,18 +2523,39 @@ def test_evaluate_validation_period_reconciles_single_asset_fold_transition() ->
     ledger = build_trade_ledger(stitched_results)
     boundary_rows = ledger.filter(pl.col("Date") == dates[10])
     assert boundary_rows.height == 1
-    assert boundary_rows["Action"][0] == "Flip Long To Short"
+    assert boundary_rows["Action"][0] == "Exit Long"
     assert boundary_rows["Previous Signal"][0] == pytest.approx(1.0)
-    assert boundary_rows["Signal"][0] == pytest.approx(-1.0)
-    assert boundary_rows["Position Change"][0] == pytest.approx(-2.0)
-    assert boundary_rows["Turnover"][0] == pytest.approx(2.0)
+    assert boundary_rows["Signal"][0] == pytest.approx(0.0)
+    assert boundary_rows["Position Change"][0] == pytest.approx(-1.0)
+    assert boundary_rows["Turnover"][0] == pytest.approx(1.0)
     assert boundary_rows["Gross Return"][0] == pytest.approx(expected_gross_ret)
     assert boundary_rows["Transaction Costs"][0] == pytest.approx(expected_cost)
     assert boundary_rows["Net Return"][0] == pytest.approx(expected_net_ret)
 
+    # Verify a boundary flip when bar 10 gaps above Fold 2's upper band.
+    gap_closes = list(closes)
+    gap_closes[10] = 135.0
+    gap_data = pl.DataFrame({"Date": dates, "Close": gap_closes})
+    flip_results, _ = evaluate_validation_period(
+        gap_data,
+        gap_data[10:],
+        "Mean Reversion",
+        fold_2_params,
+        "TEST",
+        transaction_cost_bps=tx_bps,
+        slippage_bps=slip_bps,
+        prior_position=prior_position,
+    )
+    gap_asset_ret = (135.0 - 115.0) / 115.0
+    assert flip_results["signal"][0] == pytest.approx(-1.0)
+    assert flip_results["position_change"][0] == pytest.approx(-2.0)
+    assert flip_results["trade_turnover"][0] == pytest.approx(2.0)
+    assert flip_results["gross_strategy_returns"][0] == pytest.approx(gap_asset_ret)
+    assert flip_results["transaction_costs"][0] == pytest.approx(2.0 * cost_rate)
+
 
 def test_evaluate_validation_period_reconciles_pairs_fold_transition() -> None:
-    """Verify pairs fold transitions carry leg weights and charge costs."""
+    """Verify pairs fold transitions seed locked weights and price flips."""
     data = _make_pairs_transition_data(24)
     tx_bps = 15.0
     slip_bps = 5.0
@@ -2574,9 +2578,7 @@ def test_evaluate_validation_period_reconciles_pairs_fold_transition() -> None:
     assert prior_w1 < 0.0
     assert prior_w2 > 0.0
 
-    # Fold 2 (bars 20..23) uses window=7, which is also SHORT (-1.0) on bar 20
-    # but with different entry-locked leg weights (and zero unreconciled
-    # turnover because window=7 was already SHORT on bar 19).
+    # Without seeding, Fold 2 (window=7) carries hypothetical bar-18 weights.
     fold_2_params = {"window": 7, "entry_z_score": 1.0, "exit_z_score": 0.2}
     unreconciled_results, _ = evaluate_validation_period(
         data,
@@ -2588,6 +2590,8 @@ def test_evaluate_validation_period_reconciles_pairs_fold_transition() -> None:
         slippage_bps=slip_bps,
     )
     assert unreconciled_results["trade_turnover"][0] == pytest.approx(0.0)
+    stale_w1 = float(unreconciled_results["leg_1_weight"][0])
+    assert not math.isclose(stale_w1, prior_w1, rel_tol=1e-9, abs_tol=1e-9)
 
     prior_pos = PortfolioPosition(
         signal=float(fold_1_results["signal"][-1]),
@@ -2605,50 +2609,30 @@ def test_evaluate_validation_period_reconciles_pairs_fold_transition() -> None:
         prior_position=prior_pos,
     )
 
-    target_sig = float(fold_2_results["signal"][0])
-    target_w1 = float(fold_2_results["leg_1_weight"][0])
-    target_w2 = float(fold_2_results["leg_2_weight"][0])
-    assert target_sig == pytest.approx(-1.0)
-    assert not math.isclose(target_w1, prior_w1, rel_tol=1e-9, abs_tol=1e-9)
+    # Seeded from Fold 1's SHORT, bar 20 stays SHORT with Fold 1's locked
+    # weights rather than adopting stale training-window weights.
+    assert fold_2_results["signal"][0] == pytest.approx(-1.0)
+    assert fold_2_results["leg_1_weight"][0] == pytest.approx(prior_w1)
+    assert fold_2_results["leg_2_weight"][0] == pytest.approx(prior_w2)
 
     a1_ret = (data["Close_1"][20] - data["Close_1"][19]) / data["Close_1"][19]
     a2_ret = (data["Close_2"][20] - data["Close_2"][19]) / data["Close_2"][19]
     expected_gross = prior_w1 * a1_ret + prior_w2 * a2_ret
-    expected_l1_change = target_w1 - prior_w1
-    expected_l2_change = target_w2 - prior_w2
-    expected_turnover = abs(expected_l1_change) + abs(expected_l2_change)
-    expected_cost = expected_turnover * cost_rate
-    expected_net = expected_gross - expected_cost
 
     assert fold_2_results["gross_strategy_returns"][0] == pytest.approx(expected_gross)
     assert fold_2_results["position_change"][0] == pytest.approx(0.0)
-    assert fold_2_results["leg_1_weight_change"][0] == pytest.approx(expected_l1_change)
-    assert fold_2_results["leg_2_weight_change"][0] == pytest.approx(expected_l2_change)
-    assert fold_2_results["trade_turnover"][0] == pytest.approx(expected_turnover)
-    assert fold_2_results["pair_turnover"][0] == pytest.approx(expected_turnover)
-    assert fold_2_results["transaction_costs"][0] == pytest.approx(expected_cost)
-    assert fold_2_results["strategy_returns"][0] == pytest.approx(expected_net)
+    assert fold_2_results["leg_1_weight_change"][0] == pytest.approx(0.0)
+    assert fold_2_results["leg_2_weight_change"][0] == pytest.approx(0.0)
+    assert fold_2_results["trade_turnover"][0] == pytest.approx(0.0)
+    assert fold_2_results["pair_turnover"][0] == pytest.approx(0.0)
+    assert fold_2_results["transaction_costs"][0] == pytest.approx(0.0)
+    assert fold_2_results["strategy_returns"][0] == pytest.approx(expected_gross)
     assert fold_2_metrics["Total Costs"] == pytest.approx(
         float(fold_2_results["transaction_costs"].sum())
     )
 
-    # Verify stitched trade ledger records the leg-weight rebalance.
-    stitched_rebalance, _ = stitch_walk_forward_oos_results(
-        [
-            {"fold": 1, "params": fold_1_params, "oos_results": fold_1_results},
-            {"fold": 2, "params": fold_2_params, "oos_results": fold_2_results},
-        ],
-        transaction_cost_bps=tx_bps,
-        slippage_bps=slip_bps,
-    )
-    rebalance_ledger = build_trade_ledger(stitched_rebalance)
-    rebalance_rows = rebalance_ledger.filter(pl.col("Date") == data["Date"][20])
-    assert rebalance_rows.height == 1
-    assert rebalance_rows["Action"][0] == "Rebalance"
-    assert rebalance_rows["Turnover"][0] == pytest.approx(expected_turnover)
-    assert rebalance_rows["Transaction Costs"][0] == pytest.approx(expected_cost)
-
-    # Verify a signal flip across the boundary (LONG prior -> SHORT target).
+    # Verify a signal flip across the boundary (LONG prior -> SHORT target)
+    # computes fresh bar-20 entry weights and charges full flip turnover.
     flip_prior = PortfolioPosition(signal=1.0, leg_1_weight=0.6, leg_2_weight=-0.4)
     flip_results, _ = evaluate_validation_period(
         data,
@@ -2660,12 +2644,22 @@ def test_evaluate_validation_period_reconciles_pairs_fold_transition() -> None:
         slippage_bps=slip_bps,
         prior_position=flip_prior,
     )
+    bar_20_hr = float(flip_results["hedge_ratio"][0])
+    l1_notional = abs(float(data["Close_1"][20]))
+    l2_notional = abs(bar_20_hr * float(data["Close_2"][20]))
+    gross_notional = l1_notional + l2_notional
+    fresh_w1 = -l1_notional / gross_notional
+    fresh_w2 = l2_notional / gross_notional
+
     flip_gross = 0.6 * a1_ret - 0.4 * a2_ret
-    flip_l1_change = target_w1 - 0.6
-    flip_l2_change = target_w2 - (-0.4)
+    flip_l1_change = fresh_w1 - 0.6
+    flip_l2_change = fresh_w2 - (-0.4)
     flip_turnover = abs(flip_l1_change) + abs(flip_l2_change)
     flip_cost = flip_turnover * cost_rate
 
+    assert flip_results["signal"][0] == pytest.approx(-1.0)
+    assert flip_results["leg_1_weight"][0] == pytest.approx(fresh_w1)
+    assert flip_results["leg_2_weight"][0] == pytest.approx(fresh_w2)
     assert flip_results["gross_strategy_returns"][0] == pytest.approx(flip_gross)
     assert flip_results["position_change"][0] == pytest.approx(-2.0)
     assert flip_results["leg_1_weight_change"][0] == pytest.approx(flip_l1_change)
@@ -2861,15 +2855,15 @@ def test_walk_forward_optimise_threads_prior_position_across_folds(
     assert fold_results[0]["params"] == {"window": 3, "std_dev": 0.5}
     assert fold_results[1]["params"] == {"window": 8, "std_dev": 0.5}
     assert fold_results[0]["oos_results"]["signal"][-1] == pytest.approx(1.0)
-    assert fold_results[1]["oos_results"]["signal"][0] == pytest.approx(-1.0)
+    assert fold_results[1]["oos_results"]["signal"][0] == pytest.approx(0.0)
     assert received_prior_positions == [None, PortfolioPosition(signal=1.0)]
 
     expected_asset_ret = (117.0 - 115.0) / 115.0
-    expected_cost = 2.0 * cost_rate
+    expected_cost = 1.0 * cost_rate
     fold_2_oos = fold_results[1]["oos_results"]
     assert fold_2_oos["gross_strategy_returns"][0] == pytest.approx(expected_asset_ret)
-    assert fold_2_oos["position_change"][0] == pytest.approx(-2.0)
-    assert fold_2_oos["trade_turnover"][0] == pytest.approx(2.0)
+    assert fold_2_oos["position_change"][0] == pytest.approx(-1.0)
+    assert fold_2_oos["trade_turnover"][0] == pytest.approx(1.0)
     assert fold_2_oos["transaction_costs"][0] == pytest.approx(expected_cost)
     assert fold_2_oos["strategy_returns"][0] == pytest.approx(
         expected_asset_ret - expected_cost
@@ -2884,8 +2878,8 @@ def test_walk_forward_optimise_threads_prior_position_across_folds(
     ledger = build_trade_ledger(stitched_results)
     boundary_rows = ledger.filter(pl.col("Date") == dates[10])
     assert boundary_rows.height == 1
-    assert boundary_rows["Action"][0] == "Flip Long To Short"
-    assert boundary_rows["Turnover"][0] == pytest.approx(2.0)
+    assert boundary_rows["Action"][0] == "Exit Long"
+    assert boundary_rows["Turnover"][0] == pytest.approx(1.0)
 
 
 def test_walk_forward_optimise_threads_pairs_leg_weights_across_folds(
@@ -2947,14 +2941,24 @@ def test_walk_forward_optimise_threads_pairs_leg_weights_across_folds(
         leg_2_weight=float(fold_1_oos["leg_2_weight"][-1]),
     )
     assert received_prior_positions == [None, expected_prior]
-    expected_turnover = abs(
-        float(fold_2_oos["leg_1_weight"][0]) - float(fold_1_oos["leg_1_weight"][-1])
-    ) + abs(
-        float(fold_2_oos["leg_2_weight"][0]) - float(fold_1_oos["leg_2_weight"][-1])
+    # Fold 2 stays LONG at bar 0 using Fold 1's locked leg weights (no
+    # spurious rebalance to hypothetical training-window weights).
+    assert fold_2_oos["signal"][0] == pytest.approx(1.0)
+    assert fold_2_oos["leg_1_weight"][0] == pytest.approx(
+        float(fold_1_oos["leg_1_weight"][-1])
     )
-    assert expected_turnover > 0.0
-    assert fold_2_oos["trade_turnover"][0] == pytest.approx(expected_turnover)
-    assert fold_2_oos["pair_turnover"][0] == pytest.approx(expected_turnover)
+    assert fold_2_oos["leg_2_weight"][0] == pytest.approx(
+        float(fold_1_oos["leg_2_weight"][-1])
+    )
+    assert fold_2_oos["trade_turnover"][0] == pytest.approx(0.0)
+    assert fold_2_oos["pair_turnover"][0] == pytest.approx(0.0)
+    # When Fold 2 later exits LONG to FLAT on bar 2, turnover unwinds Fold 1's
+    # locked weights.
+    exit_turnover = abs(float(fold_1_oos["leg_1_weight"][-1])) + abs(
+        float(fold_1_oos["leg_2_weight"][-1])
+    )
+    assert fold_2_oos["signal"][2] == pytest.approx(0.0)
+    assert fold_2_oos["trade_turnover"][2] == pytest.approx(exit_turnover)
 
 
 def test_fold_transition_reconciliation_validates_inputs(
@@ -3379,3 +3383,1178 @@ def test_evaluate_validation_period_duplicate_boundary_date_does_not_freeze() ->
     )
     assert _has_prior_context(same_date_context, same_date_context[4:]) is True
     assert _has_prior_context(same_date_context[4:], same_date_context[4:]) is False
+
+
+def test_optimise_pairs_trading_tickers_skips_untradable_pair_when_optimising(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ValueError in optimise_strategy_params skips only that pair."""
+    top_companies = [("AAPL", 3.0), ("GOOGL", 2.0), ("MSFT", 1.0)]
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(20)]
+    batch_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "AAPL": [100.0 + i for i in range(20)],
+            "GOOGL": [200.0 + i for i in range(20)],
+            "MSFT": [300.0 + i for i in range(20)],
+        }
+    )
+    optimised_pairs: list[tuple[str, str]] = []
+
+    def flaky_optimise_params(data, strategy_type, param_ranges, tickers, **_kwargs):
+        pair = (tickers[0], tickers[1])
+        optimised_pairs.append(pair)
+        if pair == ("AAPL", "GOOGL"):
+            raise ValueError("Parameter optimisation failed")
+        return {"window": 5, "entry_z_score": 2.0, "exit_z_score": 0.5}, {
+            "Sharpe Ratio": 1.8 if pair == ("AAPL", "MSFT") else 0.9,
+        }
+
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.evaluate_cointegration",
+        lambda *_a, **_k: _cointegration_result(True),
+    )
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.optimise_strategy_params",
+        flaky_optimise_params,
+    )
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.evaluate_validation_period",
+        lambda *_a, **_k: (pl.DataFrame(), {"Sharpe Ratio": 1.4}),
+    )
+
+    best_pair, best_params, metrics = optimise_pairs_trading_tickers(
+        top_companies,
+        dates[0],
+        dates[-1],
+        {"window": [5, 10], "entry_z_score": [2.0], "exit_z_score": [0.5]},
+        optimise=True,
+        load_many_tickers=lambda *_a, **_k: batch_data,
+        same_company_check=lambda *_a: False,
+    )
+
+    assert optimised_pairs == [
+        ("AAPL", "GOOGL"),
+        ("AAPL", "MSFT"),
+        ("GOOGL", "MSFT"),
+    ]
+    assert best_pair == ("AAPL", "MSFT")
+    assert best_params == {"window": 5, "entry_z_score": 2.0, "exit_z_score": 0.5}
+    assert metrics["Sharpe Ratio"] == 1.4
+
+
+def test_shared_calendar_cutoff_skips_late_ipo_and_prevents_lookahead(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify multi-candidate selection uses one shared calendar cutoff."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(100)]
+    cutoff = dates[70]
+
+    # FULL spans all 100 dates; MID starts on day 30 (40/70 training rows,
+    # above the 50% minimum history requirement); LATE_IPO starts on day 70
+    # (entirely inside the validation window) and explodes upward.
+    batch_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "FULL": [100.0 + i * 0.5 for i in range(100)],
+            "MID": [None if i < 30 else 100.0 + (i - 30) * 0.2 for i in range(100)],
+            "LATE_IPO": [
+                None if i < 70 else 100.0 * (1.1 ** (i - 70)) for i in range(100)
+            ],
+        }
+    )
+    top_companies = [("FULL", 3.0), ("MID", 2.0), ("LATE_IPO", 1.0)]
+
+    # Buy and Hold must skip LATE_IPO (0 training rows) and pick FULL.
+    best_bh, _, _ = optimise_buy_and_hold_ticker(
+        top_companies,
+        dates[0],
+        dates[-1],
+        load_many_tickers=lambda *_a, **_k: batch_data,
+    )
+    assert best_bh == "FULL"
+
+    # Single-ticker selection must split candidates strictly before cutoff.
+    seen_max_train_dates: dict[str, datetime.date] = {}
+
+    def spy_run_backtest(frame, strategy_type, params, tickers, **_kwargs):
+        seen_max_train_dates[str(tickers)] = frame["Date"].max()
+        return None, {"Sharpe Ratio": 1.5 if tickers == "FULL" else 1.0}
+
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.run_backtest",
+        spy_run_backtest,
+    )
+
+    best_single = optimise_single_ticker_strategy_ticker(
+        top_companies,
+        dates[0],
+        dates[-1],
+        "Moving Average Crossover",
+        {"short_window": 5, "long_window": 15},
+        load_many_tickers=lambda *_a, **_k: batch_data,
+    )
+    assert best_single == "FULL"
+    assert "LATE_IPO" not in seen_max_train_dates
+    assert set(seen_max_train_dates.keys()) == {"FULL", "MID"}
+    for max_date in seen_max_train_dates.values():
+        assert max_date < cutoff
+
+    # Pairs selection must also split all pairs at the shared cutoff date.
+    # Include a second full-history ticker so a candidate pair spans all 100
+    # dates and defines the same shared cutoff as the single-ticker checks.
+    pairs_batch_data = batch_data.with_columns(
+        pl.Series("FULL_2", [150.0 + i * 0.4 for i in range(100)])
+    )
+    pairs_top_companies = [
+        ("FULL", 4.0),
+        ("FULL_2", 3.0),
+        ("MID", 2.0),
+        ("LATE_IPO", 1.0),
+    ]
+    pair_train_bounds: dict[tuple[str, str], datetime.date] = {}
+
+    def spy_pair_backtest(frame, strategy_type, params, tickers, **_kwargs):
+        pair = (tickers[0], tickers[1])
+        pair_train_bounds[pair] = frame["Date"].max()
+        return None, {"Sharpe Ratio": 1.5 if pair == ("FULL", "MID") else 1.2}
+
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.evaluate_cointegration",
+        lambda *_a, **_k: _cointegration_result(True),
+    )
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.run_backtest",
+        spy_pair_backtest,
+    )
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.evaluate_validation_period",
+        lambda *_a, **_k: (pl.DataFrame(), {"Sharpe Ratio": 1.1}),
+    )
+
+    best_pair, _, _ = optimise_pairs_trading_tickers(
+        pairs_top_companies,
+        dates[0],
+        dates[-1],
+        {"window": 10, "entry_z_score": 2.0, "exit_z_score": 0.5},
+        optimise=False,
+        load_many_tickers=lambda *_a, **_k: pairs_batch_data,
+        same_company_check=lambda *_a: False,
+    )
+    assert best_pair == ("FULL", "MID")
+    assert set(pair_train_bounds.keys()) == {
+        ("FULL", "FULL_2"),
+        ("FULL", "MID"),
+        ("FULL_2", "MID"),
+    }
+    for max_date in pair_train_bounds.values():
+        assert max_date < cutoff
+
+
+def test_optimise_single_ticker_optimises_per_candidate_and_skips_untradable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify parameter grids optimise per ticker and skip failures."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(40)]
+    batch_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "DEAD": [100.0] * 40,
+            "AAPL": [100.0 + i for i in range(40)],
+            "MSFT": [200.0 + i for i in range(40)],
+        }
+    )
+    evaluated: list[tuple[str, int, int]] = []
+
+    def mock_run_backtest(frame, strategy_type, params, tickers, **_kwargs):
+        evaluated.append((str(tickers), params["short_window"], params["long_window"]))
+        if tickers == "DEAD":
+            return None, {"Sharpe Ratio": float("nan")}
+        # First combo (5, 20) favours AAPL; second combo (10, 20) favours MSFT.
+        if tickers == "AAPL":
+            sharpe = 1.2 if params["short_window"] == 5 else 0.8
+        else:
+            sharpe = 0.5 if params["short_window"] == 5 else 2.5
+        return None, {"Sharpe Ratio": sharpe}
+
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.run_backtest",
+        mock_run_backtest,
+    )
+
+    # Default optimise=None auto-detects multi-combination parameter ranges.
+    best_ticker = optimise_single_ticker_strategy_ticker(
+        [("DEAD", 3.0), ("AAPL", 2.0), ("MSFT", 1.0)],
+        dates[0],
+        dates[-1],
+        "Moving Average Crossover",
+        {"short_window": [5, 10], "long_window": [20]},
+        load_many_tickers=lambda *_a, **_k: batch_data,
+    )
+
+    assert best_ticker == "MSFT"
+    assert ("MSFT", 10, 20) in evaluated
+    assert ("DEAD", 5, 20) in evaluated
+
+
+def test_single_ticker_selection_batch_downloads_and_honours_load_one_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify single-ticker selection batches by default and honours hooks."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(20)]
+    batch_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "AAPL": [100.0 + i for i in range(20)],
+            "MSFT": [100.0 + i * 2.0 for i in range(20)],
+        }
+    )
+    batch_calls: list[tuple[str, ...]] = []
+    one_calls: list[str] = []
+
+    def tracking_batch(tickers, *_args):
+        batch_calls.append(tuple(tickers))
+        return batch_data
+
+    def tracking_one(ticker, *_args):
+        one_calls.append(ticker)
+        return pl.DataFrame({"Date": dates, "Close": [100.0 + i for i in range(20)]})
+
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.load_yfinance_data_many_tickers",
+        tracking_batch,
+    )
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.run_backtest",
+        lambda *_a, **_k: (None, {"Sharpe Ratio": 1.0}),
+    )
+
+    optimise_buy_and_hold_ticker([("AAPL", 2.0), ("MSFT", 1.0)], dates[0], dates[-1])
+    optimise_single_ticker_strategy_ticker(
+        [("AAPL", 2.0), ("MSFT", 1.0)],
+        dates[0],
+        dates[-1],
+        "Mean Reversion",
+        {"window": 5, "std_dev": 2.0},
+    )
+    assert batch_calls == [("AAPL", "MSFT"), ("AAPL", "MSFT")]
+    assert one_calls == []
+
+    # Injecting load_one_ticker bypasses batch loading.
+    batch_calls.clear()
+    optimise_buy_and_hold_ticker(
+        [("AAPL", 2.0), ("MSFT", 1.0)],
+        dates[0],
+        dates[-1],
+        load_one_ticker=tracking_one,
+    )
+    optimise_single_ticker_strategy_ticker(
+        [("AAPL", 2.0), ("MSFT", 1.0)],
+        dates[0],
+        dates[-1],
+        "Mean Reversion",
+        {"window": 5, "std_dev": 2.0},
+        load_one_ticker=tracking_one,
+    )
+    assert batch_calls == []
+    assert one_calls == ["AAPL", "MSFT", "AAPL", "MSFT"]
+
+
+def test_evaluate_validation_period_seeds_flat_and_open_hold_band_states() -> None:
+    """Verify stateful strategies do not carry phantom training positions."""
+    # Mean Reversion: bar 5 enters LONG (80 < lower_band), bars 6-7 are inside
+    # the LONG hold band (lower_band < close < mean).
+    mr_dates = [
+        datetime.date(2023, 1, 1) + datetime.timedelta(days=i) for i in range(9)
+    ]
+    mr_data = pl.DataFrame(
+        {
+            "Date": mr_dates,
+            "Close": [100.0, 100.0, 100.0, 100.0, 100.0, 80.0, 85.0, 90.0, 95.0],
+        }
+    )
+    unseeded_mr, _ = evaluate_validation_period(
+        mr_data, mr_data[6:], "Mean Reversion", {"window": 5, "std_dev": 1.0}, "TEST"
+    )
+    assert unseeded_mr["signal"].to_list() == [1.0, 1.0, 0.0]
+
+    # Seeded with FLAT prior_position, bars 6-7 must stay FLAT.
+    seeded_mr, _ = evaluate_validation_period(
+        mr_data,
+        mr_data[6:],
+        "Mean Reversion",
+        {"window": 5, "std_dev": 1.0},
+        "TEST",
+        prior_position=PortfolioPosition(signal=0.0),
+    )
+    assert seeded_mr["signal"].to_list() == [0.0, 0.0, 0.0]
+    assert seeded_mr["trade_turnover"].to_list() == [0.0, 0.0, 0.0]
+
+    # Pairs Trading: bar 14 enters LONG and bar 15 is inside the LONG hold band
+    # (-entry_z_score < z_score < -exit_z_score for window=5).
+    pairs_data = _make_pairs_transition_data(20)
+    unseeded_pairs, _ = evaluate_validation_period(
+        pairs_data[:17],
+        pairs_data[15:17],
+        "Pairs Trading",
+        {"window": 5, "entry_z_score": 1.0, "exit_z_score": 0.2},
+        ["A", "B"],
+    )
+    assert unseeded_pairs["signal"][0] == pytest.approx(1.0)
+
+    # Seeded with FLAT prior_position, bar 15 (hold band, z=-0.87) stays FLAT.
+    seeded_flat_pairs, _ = evaluate_validation_period(
+        pairs_data[:17],
+        pairs_data[15:17],
+        "Pairs Trading",
+        {"window": 5, "entry_z_score": 1.0, "exit_z_score": 0.2},
+        ["A", "B"],
+        prior_position=PortfolioPosition(
+            signal=0.0, leg_1_weight=0.0, leg_2_weight=0.0
+        ),
+    )
+    assert seeded_flat_pairs["signal"][0] == pytest.approx(0.0)
+    assert seeded_flat_pairs["leg_1_weight"][0] == pytest.approx(0.0)
+    assert seeded_flat_pairs["leg_2_weight"][0] == pytest.approx(0.0)
+    assert seeded_flat_pairs["trade_turnover"][0] == pytest.approx(0.0)
+
+    # Seeded with custom locked LONG weights, bar 15 holds those exact weights.
+    seeded_open_pairs, _ = evaluate_validation_period(
+        pairs_data[:17],
+        pairs_data[15:17],
+        "Pairs Trading",
+        {"window": 5, "entry_z_score": 1.0, "exit_z_score": 0.2},
+        ["A", "B"],
+        prior_position=PortfolioPosition(
+            signal=1.0, leg_1_weight=0.62, leg_2_weight=-0.38
+        ),
+    )
+    assert seeded_open_pairs["signal"][0] == pytest.approx(1.0)
+    assert seeded_open_pairs["leg_1_weight"][0] == pytest.approx(0.62)
+    assert seeded_open_pairs["leg_2_weight"][0] == pytest.approx(-0.38)
+    assert seeded_open_pairs["trade_turnover"][0] == pytest.approx(0.0)
+
+
+def test_optimise_strategy_params_accepts_empty_params_and_run_backtest_raises() -> (
+    None
+):
+    """Verify empty {} params succeed and empty backtest raises ValueError."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(10)]
+    data = pl.DataFrame(
+        {"Date": dates, "Close": [100.0 + i + (i % 2) * 0.5 for i in range(10)]}
+    )
+
+    best_params, metrics = optimise_strategy_params(data, "Buy and Hold", {}, "AAPL")
+    assert best_params == {}
+    assert math.isfinite(metrics["Sharpe Ratio"])
+
+    empty_data = pl.DataFrame(schema={"Date": pl.Date, "Close": pl.Float64})
+    with pytest.raises(ValueError, match="No results available"):
+        run_backtest(empty_data, "Buy and Hold", {}, "AAPL")
+
+
+def test_shared_calendar_minimum_history_skips_short_history_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify short-history high-Sharpe candidates cannot beat full-history ones."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(100)]
+    # Shared calendar has 70 training dates (requires >= 35) and 30 validation
+    # dates (requires >= 15). RECENT_IPO has only 9 pre-cutoff rows;
+    # EARLY_DELIST has only 5 post-cutoff rows.
+    batch_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "FULL": [100.0 + i * 0.5 for i in range(100)],
+            "FULL_2": [200.0 + i * 0.6 for i in range(100)],
+            "RECENT_IPO": [
+                None if i < 61 else 100.0 * (1.15 ** (i - 61)) for i in range(100)
+            ],
+            "EARLY_DELIST": [
+                None if i >= 75 else 100.0 * (1.05**i) for i in range(100)
+            ],
+        }
+    )
+    top_companies = [
+        ("RECENT_IPO", 4.0),
+        ("EARLY_DELIST", 3.0),
+        ("FULL", 2.0),
+        ("FULL_2", 1.0),
+    ]
+
+    # Buy and Hold skips RECENT_IPO and EARLY_DELIST despite higher returns.
+    best_bh, _, _ = optimise_buy_and_hold_ticker(
+        top_companies,
+        dates[0],
+        dates[-1],
+        load_many_tickers=lambda *_a, **_k: batch_data,
+    )
+    assert best_bh == "FULL"
+
+    # Single-ticker strategy skips RECENT_IPO and EARLY_DELIST despite higher
+    # noisy Sharpe ratios.
+    evaluated_single: list[str] = []
+
+    def spy_single_backtest(frame, strategy_type, params, tickers, **_kwargs):
+        ticker = str(tickers)
+        evaluated_single.append(ticker)
+        sharpe = (
+            12.0
+            if ticker in {"RECENT_IPO", "EARLY_DELIST"}
+            else (1.8 if ticker == "FULL" else 1.2)
+        )
+        return None, {"Sharpe Ratio": sharpe}
+
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.run_backtest",
+        spy_single_backtest,
+    )
+    best_single = optimise_single_ticker_strategy_ticker(
+        top_companies,
+        dates[0],
+        dates[-1],
+        "Moving Average Crossover",
+        {"short_window": 5, "long_window": 15},
+        load_many_tickers=lambda *_a, **_k: batch_data,
+    )
+    assert best_single == "FULL"
+    assert evaluated_single == ["FULL", "FULL_2"]
+
+    # Pairs trading skips any pair involving RECENT_IPO or EARLY_DELIST.
+    evaluated_pairs: list[tuple[str, str]] = []
+
+    def spy_pair_backtest(frame, strategy_type, params, tickers, **_kwargs):
+        pair = (tickers[0], tickers[1])
+        evaluated_pairs.append(pair)
+        return None, {"Sharpe Ratio": 1.5}
+
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.evaluate_cointegration",
+        lambda *_a, **_k: _cointegration_result(True),
+    )
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.run_backtest",
+        spy_pair_backtest,
+    )
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.evaluate_validation_period",
+        lambda *_a, **_k: (pl.DataFrame(), {"Sharpe Ratio": 1.2}),
+    )
+    best_pair, _, _ = optimise_pairs_trading_tickers(
+        top_companies,
+        dates[0],
+        dates[-1],
+        {"window": 10, "entry_z_score": 2.0, "exit_z_score": 0.5},
+        optimise=False,
+        load_many_tickers=lambda *_a, **_k: batch_data,
+        same_company_check=lambda *_a: False,
+    )
+    assert best_pair == ("FULL", "FULL_2")
+    assert evaluated_pairs == [("FULL", "FULL_2")]
+
+
+@pytest.mark.parametrize(
+    "invalid_params,match",
+    [
+        (
+            {"window": 0, "entry_z_score": 2.0, "exit_z_score": 0.5},
+            "window must be positive",
+        ),
+        (
+            {"window": 20, "entry_z_score": 1.5, "exit_z_score": 1.5},
+            "exit_z_score must be less than entry_z_score",
+        ),
+        (
+            {"window": 20, "entry_z_score": 2.0},
+            "Missing required parameter: exit_z_score",
+        ),
+    ],
+)
+def test_optimise_pairs_trading_tickers_validates_fixed_params_before_loading(
+    invalid_params: dict[str, Any],
+    match: str,
+) -> None:
+    """Verify optimise=False rejects invalid scalar params before data loading."""
+    top_companies = [("AAPL", 2.0), ("MSFT", 1.0)]
+    start = datetime.date(2020, 1, 1)
+    end = datetime.date(2020, 1, 31)
+
+    with pytest.raises(ValueError, match=match):
+        optimise_pairs_trading_tickers(
+            top_companies,
+            start,
+            end,
+            invalid_params,
+            optimise=False,
+            load_many_tickers=lambda *_a, **_k: pytest.fail(
+                "Data loader must not be called for invalid params"
+            ),
+            same_company_check=lambda *_a: pytest.fail(
+                "same_company_check must not be called for invalid params"
+            ),
+        )
+
+
+def test_optimise_pairs_trading_tickers_skips_untradable_pair_when_fixed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify optimise=False skips only a pair whose backtest raises ValueError."""
+    top_companies = [("AAPL", 3.0), ("GOOGL", 2.0), ("MSFT", 1.0)]
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(20)]
+    batch_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "AAPL": [100.0 + i for i in range(20)],
+            "GOOGL": [200.0 + i for i in range(20)],
+            "MSFT": [300.0 + i for i in range(20)],
+        }
+    )
+    attempted_pairs: list[tuple[str, str]] = []
+
+    def flaky_run_backtest(frame, strategy_type, params, tickers, **_kwargs):
+        pair = (tickers[0], tickers[1])
+        attempted_pairs.append(pair)
+        if pair == ("AAPL", "GOOGL"):
+            raise ValueError("No results available")
+        return None, {
+            "Sharpe Ratio": 2.1 if pair == ("AAPL", "MSFT") else 0.7,
+        }
+
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.evaluate_cointegration",
+        lambda *_a, **_k: _cointegration_result(True),
+    )
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.run_backtest",
+        flaky_run_backtest,
+    )
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.evaluate_validation_period",
+        lambda *_a, **_k: (pl.DataFrame(), {"Sharpe Ratio": 1.6}),
+    )
+
+    fixed_params = {"window": 5, "entry_z_score": 2.0, "exit_z_score": 0.5}
+    best_pair, best_params, metrics = optimise_pairs_trading_tickers(
+        top_companies,
+        dates[0],
+        dates[-1],
+        fixed_params,
+        optimise=False,
+        load_many_tickers=lambda *_a, **_k: batch_data,
+        same_company_check=lambda *_a: False,
+    )
+
+    assert attempted_pairs == [
+        ("AAPL", "GOOGL"),
+        ("AAPL", "MSFT"),
+        ("GOOGL", "MSFT"),
+    ]
+    assert best_pair == ("AAPL", "MSFT")
+    assert best_params == fixed_params
+    assert metrics["Sharpe Ratio"] == 1.6
+
+
+def test_sequential_loaders_invoke_progress_callback_while_loading(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify sequential single-ticker and pair loaders emit progress updates."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(20)]
+    single_frame = pl.DataFrame(
+        {"Date": dates, "Close": [100.0 + i for i in range(20)]}
+    )
+    pair_frame = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close_1": [100.0 + i for i in range(20)],
+            "Close_2": [200.0 + i for i in range(20)],
+        }
+    )
+    top_companies = [("AAPL", 3.0), ("MSFT", 2.0), ("GOOGL", 1.0)]
+
+    # Buy and Hold sequential loading emits progress interleaved with loads.
+    bh_trace: list[str] = []
+
+    def bh_load_one(ticker: str, *_args: Any) -> pl.DataFrame:
+        bh_trace.append(f"load:{ticker}")
+        return single_frame
+
+    optimise_buy_and_hold_ticker(
+        top_companies,
+        dates[0],
+        dates[-1],
+        load_one_ticker=bh_load_one,
+        progress_callback=lambda c, t, msg: bh_trace.append(f"{c}/{t}:{msg}"),
+    )
+    assert bh_trace[:6] == [
+        "1/3:Loading ticker 1 / 3: AAPL",
+        "load:AAPL",
+        "2/3:Loading ticker 2 / 3: MSFT",
+        "load:MSFT",
+        "3/3:Loading ticker 3 / 3: GOOGL",
+        "load:GOOGL",
+    ]
+    assert bh_trace[6:] == [
+        "1/3:Evaluating ticker 1 / 3: AAPL",
+        "2/3:Evaluating ticker 2 / 3: MSFT",
+        "3/3:Evaluating ticker 3 / 3: GOOGL",
+    ]
+
+    # Single-ticker strategy sequential loading emits loading then evaluation.
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.run_backtest",
+        lambda *_a, **_k: (None, {"Sharpe Ratio": 1.2}),
+    )
+    single_trace: list[str] = []
+
+    def single_load_one(ticker: str, *_args: Any) -> pl.DataFrame:
+        single_trace.append(f"load:{ticker}")
+        return single_frame
+
+    optimise_single_ticker_strategy_ticker(
+        top_companies,
+        dates[0],
+        dates[-1],
+        "Mean Reversion",
+        {"window": 5, "std_dev": 2.0},
+        load_one_ticker=single_load_one,
+        progress_callback=lambda c, t, msg: single_trace.append(f"{c}/{t}:{msg}"),
+    )
+    assert single_trace[:6] == [
+        "1/3:Loading ticker 1 / 3: AAPL",
+        "load:AAPL",
+        "2/3:Loading ticker 2 / 3: MSFT",
+        "load:MSFT",
+        "3/3:Loading ticker 3 / 3: GOOGL",
+        "load:GOOGL",
+    ]
+    assert single_trace[6:] == [
+        "1/3:Evaluating ticker 1 / 3: AAPL",
+        "2/3:Evaluating ticker 2 / 3: MSFT",
+        "3/3:Evaluating ticker 3 / 3: GOOGL",
+    ]
+
+    # Pairs sequential loading emits progress interleaved with pair downloads.
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.evaluate_cointegration",
+        lambda *_a, **_k: _cointegration_result(True),
+    )
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.evaluate_validation_period",
+        lambda *_a, **_k: (pl.DataFrame(), {"Sharpe Ratio": 1.1}),
+    )
+    pair_trace: list[str] = []
+
+    def pair_load_two(t1: str, t2: str, *_args: Any) -> pl.DataFrame:
+        pair_trace.append(f"load:{t1}-{t2}")
+        return pair_frame
+
+    optimise_pairs_trading_tickers(
+        top_companies,
+        dates[0],
+        dates[-1],
+        {"window": 5, "entry_z_score": 2.0, "exit_z_score": 0.5},
+        optimise=False,
+        load_two_tickers=pair_load_two,
+        same_company_check=lambda *_a: False,
+        progress_callback=lambda c, t, msg: pair_trace.append(f"{c}/{t}:{msg}"),
+    )
+    assert pair_trace[:6] == [
+        "1/3:Loading pair 1 / 3: AAPL vs. MSFT",
+        "load:AAPL-MSFT",
+        "2/3:Loading pair 2 / 3: AAPL vs. GOOGL",
+        "load:AAPL-GOOGL",
+        "3/3:Loading pair 3 / 3: MSFT vs. GOOGL",
+        "load:MSFT-GOOGL",
+    ]
+    assert len(pair_trace) == 9
+    assert pair_trace[6].startswith("1/3:Evaluating pair 1 / 3: AAPL vs. MSFT")
+
+
+def test_pairs_trading_generate_signals_validates_seed_arguments() -> None:
+    """Verify PairsTradingStrategy validates state_start_index and initial_state."""
+    strategy = PairsTradingStrategy(
+        {"window": 5, "entry_z_score": 2.0, "exit_z_score": 0.5}
+    )
+    data = _make_pairs_transition_data(12)
+
+    with pytest.raises(ValueError, match="state_start_index must be non-negative"):
+        strategy.generate_signals(data, state_start_index=-1)
+
+    for bad_state in (
+        (float("nan"), 0.5, -0.5),
+        (1.0, float("inf"), -0.5),
+        (1.0, 0.5, float("-inf")),
+    ):
+        with pytest.raises(ValueError, match="initial_state values must be finite"):
+            strategy.generate_signals(data, initial_state=bad_state)
+
+
+def test_split_data_by_cutoff_date_handles_date_datetime_and_edge_cases() -> None:
+    """Verify split_data_by_cutoff_date handles Date, Datetime, empty, errors."""
+    cutoff = datetime.date(2020, 1, 4)
+    date_frame = pl.DataFrame(
+        {
+            "Date": [datetime.date(2020, 1, d) for d in range(1, 7)],
+            "Close": [100.0 + d for d in range(1, 7)],
+        }
+    )
+    train_d, val_d = split_data_by_cutoff_date(date_frame, cutoff)
+    assert train_d["Date"].to_list() == [
+        datetime.date(2020, 1, 1),
+        datetime.date(2020, 1, 2),
+        datetime.date(2020, 1, 3),
+    ]
+    assert val_d["Date"].to_list() == [
+        datetime.date(2020, 1, 4),
+        datetime.date(2020, 1, 5),
+        datetime.date(2020, 1, 6),
+    ]
+    assert get_training_data(date_frame, cutoff_date=cutoff).equals(train_d)
+    assert get_validation_data(date_frame, cutoff_date=cutoff).equals(val_d)
+
+    datetime_frame = pl.DataFrame(
+        {
+            "Date": [
+                datetime.datetime(2020, 1, 3, 16, 0, tzinfo=datetime.UTC),
+                datetime.datetime(2020, 1, 4, 9, 30, tzinfo=datetime.UTC),
+                datetime.datetime(2020, 1, 5, 16, 0, tzinfo=datetime.UTC),
+            ],
+            "Close": [101.0, 102.0, 103.0],
+        }
+    )
+    train_dt, val_dt = split_data_by_cutoff_date(
+        datetime_frame, datetime.datetime(2020, 1, 4, 12, 0, tzinfo=datetime.UTC)
+    )
+    assert train_dt["Date"].dt.date().to_list() == [datetime.date(2020, 1, 3)]
+    assert val_dt["Date"].dt.date().to_list() == [
+        datetime.date(2020, 1, 4),
+        datetime.date(2020, 1, 5),
+    ]
+
+    empty_frame = pl.DataFrame(schema={"Date": pl.Date, "Close": pl.Float64})
+    empty_train, empty_val = split_data_by_cutoff_date(empty_frame, cutoff)
+    assert empty_train.is_empty() and empty_val.is_empty()
+
+    with pytest.raises(ValueError, match="must contain a 'Date' column"):
+        split_data_by_cutoff_date(pl.DataFrame({"Close": [100.0]}), cutoff)
+
+
+def test_selection_cutoff_callback_prevents_validation_leakage_for_missing_final_date(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify cutoff_callback aligns held-out validation when winner lacks last day."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(100)]
+    expected_cutoff = dates[70]
+    batch_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "OTHER": [100.0 + i * 0.2 for i in range(100)],
+            "OTHER_2": [150.0 + i * 0.3 for i in range(100)],
+            "WINNER": [None if i == 99 else 100.0 + i * 1.5 for i in range(100)],
+            "PAIR_MATE": [None if i == 99 else 200.0 + i * 3.0 for i in range(100)],
+        }
+    )
+    winner_data = pl.DataFrame(
+        {
+            "Date": dates[:99],
+            "Close": [100.0 + i * 1.5 for i in range(99)],
+        }
+    )
+    winner_pair_data = pl.DataFrame(
+        {
+            "Date": dates[:99],
+            "Close_1": [100.0 + i * 1.5 for i in range(99)],
+            "Close_2": [200.0 + i * 3.0 for i in range(99)],
+        }
+    )
+
+    # Confirm the row-count split would leak training date[69] into validation.
+    row_count_val = get_validation_data(winner_data, walk_forward=False)
+    assert row_count_val["Date"][0] == dates[69]
+
+    # 1. Buy and Hold exposes the shared calendar cutoff via cutoff_callback.
+    bh_cutoffs: list[datetime.date] = []
+    best_bh, _, _ = optimise_buy_and_hold_ticker(
+        [("OTHER", 2.0), ("WINNER", 1.0)],
+        dates[0],
+        dates[-1],
+        load_many_tickers=lambda *_a, **_k: batch_data,
+        cutoff_callback=bh_cutoffs.append,
+    )
+    assert best_bh == "WINNER"
+    assert bh_cutoffs == [expected_cutoff]
+
+    bh_train = get_training_data(winner_data, cutoff_date=bh_cutoffs[0])
+    bh_val = get_validation_data(winner_data, cutoff_date=bh_cutoffs[0])
+    assert bh_train["Date"].to_list() == dates[:70]
+    assert bh_val["Date"].to_list() == dates[70:99]
+    assert set(bh_train["Date"].to_list()).isdisjoint(bh_val["Date"].to_list())
+
+    # 2. Single-ticker selection exposes the exact same cutoff and zero overlap.
+    single_train_dates: dict[str, set[datetime.date]] = {}
+
+    def spy_single_backtest(frame, strategy_type, params, tickers, **_kwargs):
+        ticker = str(tickers)
+        single_train_dates[ticker] = set(frame["Date"].dt.date().to_list())
+        return None, {"Sharpe Ratio": 2.5 if ticker == "WINNER" else 1.0}
+
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.run_backtest",
+        spy_single_backtest,
+    )
+    single_cutoffs: list[datetime.date] = []
+    best_single = optimise_single_ticker_strategy_ticker(
+        [("OTHER", 2.0), ("WINNER", 1.0)],
+        dates[0],
+        dates[-1],
+        "Moving Average Crossover",
+        {"short_window": 5, "long_window": 15},
+        load_many_tickers=lambda *_a, **_k: batch_data,
+        cutoff_callback=single_cutoffs.append,
+    )
+    assert best_single == "WINNER"
+    assert single_cutoffs == [expected_cutoff]
+
+    single_train = get_training_data(winner_data, cutoff_date=single_cutoffs[0])
+    single_val = get_validation_data(winner_data, cutoff_date=single_cutoffs[0])
+    assert set(single_train["Date"].to_list()) == single_train_dates["WINNER"]
+    assert single_train_dates["WINNER"].isdisjoint(single_val["Date"].to_list())
+    assert single_val["Date"][0] == expected_cutoff
+
+    # 3. Pairs selection exposes the shared cutoff with zero overlap on winner.
+    pair_train_dates: dict[tuple[str, str], set[datetime.date]] = {}
+
+    def spy_pair_backtest(frame, strategy_type, params, tickers, **_kwargs):
+        pair = (tickers[0], tickers[1])
+        pair_train_dates[pair] = set(frame["Date"].dt.date().to_list())
+        return None, {"Sharpe Ratio": 3.0 if pair == ("WINNER", "PAIR_MATE") else 1.0}
+
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.evaluate_cointegration",
+        lambda *_a, **_k: _cointegration_result(True),
+    )
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.run_backtest",
+        spy_pair_backtest,
+    )
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.evaluate_validation_period",
+        lambda *_a, **_k: (pl.DataFrame(), {"Sharpe Ratio": 1.8}),
+    )
+    pair_cutoffs: list[datetime.date] = []
+    best_pair, _, _ = optimise_pairs_trading_tickers(
+        [("OTHER", 4.0), ("OTHER_2", 3.0), ("WINNER", 2.0), ("PAIR_MATE", 1.0)],
+        dates[0],
+        dates[-1],
+        {"window": 10, "entry_z_score": 2.0, "exit_z_score": 0.5},
+        optimise=False,
+        load_many_tickers=lambda *_a, **_k: batch_data,
+        same_company_check=lambda *_a: False,
+        cutoff_callback=pair_cutoffs.append,
+    )
+    assert best_pair == ("WINNER", "PAIR_MATE")
+    assert pair_cutoffs == [expected_cutoff]
+
+    pair_train = get_training_data(winner_pair_data, cutoff_date=pair_cutoffs[0])
+    pair_val = get_validation_data(winner_pair_data, cutoff_date=pair_cutoffs[0])
+    assert set(pair_train["Date"].to_list()) == pair_train_dates[best_pair]
+    assert pair_train_dates[best_pair].isdisjoint(pair_val["Date"].to_list())
+    assert pair_val["Date"][0] == expected_cutoff
+
+
+def test_optimise_buy_and_hold_ticker_skips_candidate_value_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Buy and Hold skips candidates whose backtest raises ValueError."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(20)]
+    batch_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "BAD": [100.0 + i * 2.0 for i in range(20)],
+            "GOOD": [100.0 + i * 0.5 for i in range(20)],
+        }
+    )
+    attempted_tickers: list[str] = []
+
+    class FlakyBacktester(Backtester):
+        def run(self, *, freeze_post_bankruptcy: bool = True) -> pl.DataFrame:
+            ticker = str(self.tickers)
+            attempted_tickers.append(ticker)
+            if ticker == "BAD":
+                raise ValueError("Untradable candidate")
+            return super().run(freeze_post_bankruptcy=freeze_post_bankruptcy)
+
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.Backtester",
+        FlakyBacktester,
+    )
+
+    best_ticker, params, metrics = optimise_buy_and_hold_ticker(
+        [("BAD", 2.0), ("GOOD", 1.0)],
+        dates[0],
+        dates[-1],
+        load_many_tickers=lambda *_a, **_k: batch_data,
+    )
+
+    assert attempted_tickers == ["BAD", "GOOD", "GOOD"]
+    assert best_ticker == "GOOD"
+    assert params == {}
+    assert math.isfinite(metrics["Total Return"])
+
+
+def test_optimise_pairs_trading_tickers_rejects_invalid_grid_before_loading() -> None:
+    """Verify optimise=True rejects invalid grids before enumeration or loading."""
+    top_companies = [("AAPL", 2.0), ("MSFT", 1.0)]
+    start = datetime.date(2020, 1, 1)
+    end = datetime.date(2020, 1, 31)
+
+    with pytest.raises(
+        ValueError, match="No valid parameter combinations for Pairs Trading"
+    ):
+        optimise_pairs_trading_tickers(
+            top_companies,
+            start,
+            end,
+            {"window": [20], "entry_z_score": [1.0], "exit_z_score": [2.0]},
+            optimise=True,
+            load_many_tickers=lambda *_a, **_k: pytest.fail(
+                "Data loader must not be called for invalid parameter grids"
+            ),
+            same_company_check=lambda *_a: pytest.fail(
+                "same_company_check must not be called for invalid parameter grids"
+            ),
+        )
+
+
+def test_run_optimisation_respects_cutoff_date_and_cutoff_callback() -> None:
+    """Verify run_optimisation honours cutoff_date and forwards cutoff_callback."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(40)]
+    prices = [100.0 + 4.0 * (1 if (i // 3) % 2 == 0 else -1) for i in range(40)]
+    data = pl.DataFrame({"Date": dates, "Close": prices})
+    cutoff = dates[30]
+
+    # Standard parameter optimisation splits on cutoff_date rather than 70/30.
+    params_a, _ = run_optimisation(
+        data,
+        "Mean Reversion",
+        {"window": [3, 5], "std_dev": [0.5, 1.5]},
+        dates[0],
+        dates[-1],
+        "AAPL",
+        walk_forward=False,
+        cutoff_date=cutoff,
+    )
+    perturbed = data.with_columns(
+        pl.when(pl.col("Date") >= cutoff)
+        .then(pl.lit(1.0))
+        .otherwise(pl.col("Close"))
+        .alias("Close")
+    )
+    params_b, _ = run_optimisation(
+        perturbed,
+        "Mean Reversion",
+        {"window": [3, 5], "std_dev": [0.5, 1.5]},
+        dates[0],
+        dates[-1],
+        "AAPL",
+        walk_forward=False,
+        cutoff_date=cutoff,
+    )
+    assert params_a == params_b
+
+    # Buy and Hold branch forwards cutoff_callback.
+    captured_cutoffs: list[datetime.date] = []
+    batch = pl.DataFrame(
+        {
+            "Date": dates,
+            "AAPL": [100.0 + i for i in range(40)],
+            "MSFT": [100.0 + i * 0.5 for i in range(40)],
+        }
+    )
+    run_optimisation(
+        data,
+        "Buy and Hold",
+        {},
+        dates[0],
+        dates[-1],
+        "AAPL",
+        get_top_companies=lambda _n: [("AAPL", 2.0), ("MSFT", 1.0)],
+        load_many_tickers=lambda *_a, **_k: batch,
+        cutoff_callback=captured_cutoffs.append,
+    )
+    assert captured_cutoffs == [dates[int(40 * 0.7)]]
+
+
+def test_optimise_pairs_batch_matches_sequential_for_staggered_history() -> None:
+    """Verify batch and sequential pair calendars match on staggered history."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(200)]
+    cointegrated = _make_pairs_transition_data(80)
+    close_1 = cointegrated["Close_1"].to_list()
+    close_2 = cointegrated["Close_2"].to_list()
+    batch_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "AAPL": [100.0 + 0.3 * i for i in range(120)] + close_1,
+            "META": [None] * 120 + close_2,
+        }
+    )
+    top_companies = [("AAPL", 2.0), ("META", 1.0)]
+    params = {"window": 10, "entry_z_score": 1.5, "exit_z_score": 0.2}
+    expected_cutoff = dates[120 + int(80 * 0.7)]
+
+    batch_cutoffs: list[datetime.date] = []
+    batch_pair, batch_params, batch_metrics = optimise_pairs_trading_tickers(
+        top_companies,
+        dates[0],
+        dates[-1],
+        params,
+        optimise=False,
+        load_many_tickers=lambda *_a, **_k: batch_data,
+        same_company_check=lambda *_a: False,
+        cutoff_callback=batch_cutoffs.append,
+    )
+
+    seq_cutoffs: list[datetime.date] = []
+    seq_pair, seq_params, seq_metrics = optimise_pairs_trading_tickers(
+        top_companies,
+        dates[0],
+        dates[-1],
+        params,
+        optimise=False,
+        load_two_tickers=lambda t1, t2, *_a: extract_pair_close_data(
+            batch_data, t1, t2
+        ),
+        same_company_check=lambda *_a: False,
+        cutoff_callback=seq_cutoffs.append,
+    )
+
+    assert batch_pair == seq_pair == ("AAPL", "META")
+    assert batch_cutoffs == seq_cutoffs == [expected_cutoff]
+    assert batch_params == seq_params == params
+    assert batch_metrics == pytest.approx(seq_metrics)
+
+
+def test_optimise_pairs_batch_matches_sequential_with_same_company_filter() -> None:
+    """Verify excluded same-company pairs do not stretch the batch pair calendar."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(200)]
+    cointegrated = _make_pairs_transition_data(80)
+    close_1 = cointegrated["Close_1"].to_list()
+    close_2 = cointegrated["Close_2"].to_list()
+    # Both GOOG and GOOGL span all 200 dates, but (GOOG, GOOGL) is excluded by
+    # same_company_check so only pairs with META (80 dates) are candidates.
+    batch_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "GOOG": [120.0 + 0.25 * i for i in range(120)] + close_1,
+            "GOOGL": [122.0 + 0.26 * i for i in range(120)]
+            + [price * 1.01 + 0.5 for price in close_1],
+            "META": [None] * 120 + close_2,
+        }
+    )
+    top_companies = [("GOOG", 3.0), ("GOOGL", 2.5), ("META", 1.0)]
+    params = {"window": 10, "entry_z_score": 1.5, "exit_z_score": 0.2}
+    expected_cutoff = dates[120 + int(80 * 0.7)]
+
+    def same_company(ticker1: str, ticker2: str) -> bool:
+        return {ticker1, ticker2} == {"GOOG", "GOOGL"}
+
+    batch_cutoffs: list[datetime.date] = []
+    batch_pair, batch_params, batch_metrics = optimise_pairs_trading_tickers(
+        top_companies,
+        dates[0],
+        dates[-1],
+        params,
+        optimise=False,
+        load_many_tickers=lambda *_a, **_k: batch_data,
+        same_company_check=same_company,
+        cutoff_callback=batch_cutoffs.append,
+    )
+
+    seq_cutoffs: list[datetime.date] = []
+    seq_pair, seq_params, seq_metrics = optimise_pairs_trading_tickers(
+        top_companies,
+        dates[0],
+        dates[-1],
+        params,
+        optimise=False,
+        load_two_tickers=lambda t1, t2, *_a: extract_pair_close_data(
+            batch_data, t1, t2
+        ),
+        same_company_check=same_company,
+        cutoff_callback=seq_cutoffs.append,
+    )
+
+    assert batch_pair == seq_pair
+    assert batch_pair in {("GOOG", "META"), ("GOOGL", "META")}
+    assert batch_cutoffs == seq_cutoffs == [expected_cutoff]
+    assert batch_params == seq_params == params
+    assert batch_metrics == pytest.approx(seq_metrics)
+
+
+def test_optimise_pairs_batch_matches_sequential_on_split_duplicate_dates() -> None:
+    """Verify duplicate dates with legs valid on separate rows are excluded."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(140)]
+    cointegrated = _make_pairs_transition_data(80)
+    close_1 = cointegrated["Close_1"].to_list()
+    close_2 = cointegrated["Close_2"].to_list()
+
+    # On the first 60 dates, leg 1 and leg 2 appear on separate duplicate rows
+    # (mixing None and NaN) so no single row has both closes valid.
+    dup_dates: list[datetime.date] = []
+    dup_aapl: list[float | None] = []
+    dup_msft: list[float | None] = []
+    for i in range(60):
+        dup_dates.append(dates[i])
+        dup_aapl.append(100.0 + 0.2 * i)
+        dup_msft.append(float("nan") if i % 2 == 0 else None)
+
+        dup_dates.append(dates[i])
+        dup_aapl.append(None if i % 2 == 0 else float("nan"))
+        dup_msft.append(200.0 + 0.2 * i)
+
+    batch_data = pl.DataFrame(
+        {
+            "Date": dup_dates + dates[60:],
+            "AAPL": dup_aapl + close_1,
+            "MSFT": dup_msft + close_2,
+        }
+    )
+
+    pair_calendar = _batch_pair_calendar_frame(batch_data, [("aapl", " msft ")])
+    assert pair_calendar is not None
+    assert pair_calendar.columns == ["Date"]
+    assert pair_calendar["Date"].to_list() == dates[60:]
+
+    top_companies = [("AAPL", 2.0), ("MSFT", 1.0)]
+    params = {"window": 10, "entry_z_score": 1.5, "exit_z_score": 0.2}
+    expected_cutoff = dates[60 + int(80 * 0.7)]
+
+    batch_cutoffs: list[datetime.date] = []
+    batch_pair, batch_params, batch_metrics = optimise_pairs_trading_tickers(
+        top_companies,
+        dates[0],
+        dates[-1],
+        params,
+        optimise=False,
+        load_many_tickers=lambda *_a, **_k: batch_data,
+        same_company_check=lambda *_a: False,
+        cutoff_callback=batch_cutoffs.append,
+    )
+
+    seq_cutoffs: list[datetime.date] = []
+    seq_pair, seq_params, seq_metrics = optimise_pairs_trading_tickers(
+        top_companies,
+        dates[0],
+        dates[-1],
+        params,
+        optimise=False,
+        load_two_tickers=lambda t1, t2, *_a: extract_pair_close_data(
+            batch_data, t1, t2
+        ),
+        same_company_check=lambda *_a: False,
+        cutoff_callback=seq_cutoffs.append,
+    )
+
+    assert batch_pair == seq_pair == ("AAPL", "MSFT")
+    assert batch_cutoffs == seq_cutoffs == [expected_cutoff]
+    assert batch_params == seq_params == params
+    assert batch_metrics == pytest.approx(seq_metrics)

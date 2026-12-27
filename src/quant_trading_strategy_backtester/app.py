@@ -39,6 +39,7 @@ from quant_trading_strategy_backtester.data import (
 )
 from quant_trading_strategy_backtester.optimiser import (
     WALK_FORWARD_FOLDS,
+    CutoffCallback,
     ProgressCallback,
     _first_valid_parameter_combination,
     create_strategy,
@@ -182,6 +183,8 @@ def _run_optimisation_with_ui(
     initial_capital: float = DEFAULT_INITIAL_CAPITAL,
     transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+    *,
+    cutoff_date: datetime.date | None = None,
 ) -> tuple[dict[str, Any], dict[str, float]]:
     """Run optimisation with Streamlit progress and summary widgets."""
     st.info("Optimising strategy. This may take a while...")
@@ -199,11 +202,12 @@ def _run_optimisation_with_ui(
             progress_callback=progress_callback,
             status_callback=_display_status_message,
             fold_results_callback=display_walk_forward_results,
-            load_one_ticker=_cached_load_yfinance_data_one_ticker,
+            load_many_tickers=_cached_load_yfinance_data_many_tickers,
             get_top_companies=_cached_get_top_sp500_companies,
             initial_capital=initial_capital,
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
+            cutoff_date=cutoff_date,
         )
 
     duration = time.time() - start_time
@@ -300,6 +304,7 @@ def _get_final_backtest_data(
     use_validation_data: bool,
     walk_forward: bool,
     walk_forward_results: pl.DataFrame | None = None,
+    selection_cutoff_date: datetime.date | None = None,
 ) -> pl.DataFrame:
     """Return the data used for the displayed and saved final backtest.
 
@@ -311,6 +316,9 @@ def _get_final_backtest_data(
             validation.
         walk_forward_results: Optional stitched walk-forward out-of-sample
             results used to align raw price data by date.
+        selection_cutoff_date: Optional shared calendar cutoff date (first
+            validation date, inclusive) captured from multi-candidate
+            selection.
 
     Returns:
         Full data for plain backtests, stitched out-of-sample data for
@@ -345,8 +353,12 @@ def _get_final_backtest_data(
         )
         return oos_data
 
-    validation_data = get_validation_data(data, walk_forward=False)
-    training_data = get_training_data(data, walk_forward=False)
+    validation_data = get_validation_data(
+        data, walk_forward=False, cutoff_date=selection_cutoff_date
+    )
+    training_data = get_training_data(
+        data, walk_forward=False, cutoff_date=selection_cutoff_date
+    )
     st.info(
         "Displaying held-out test-period backtest results over "
         f"{len(validation_data)} rows after selection or optimisation "
@@ -535,6 +547,8 @@ def prepare_buy_and_hold_strategy_with_optimisation(
     initial_capital: float = DEFAULT_INITIAL_CAPITAL,
     transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+    *,
+    cutoff_callback: CutoffCallback | None = None,
 ) -> tuple[pl.DataFrame, str, dict[str, Any]]:
     """Prepare the Buy and Hold strategy with automatic ticker selection.
 
@@ -546,6 +560,9 @@ def prepare_buy_and_hold_strategy_with_optimisation(
         initial_capital: Starting capital for the backtest.
         transaction_cost_bps: Transaction cost per trade in basis points.
         slippage_bps: Slippage per trade in basis points.
+        cutoff_callback: Optional callback invoked with the shared calendar
+            cutoff date (first validation date, inclusive) used during ticker
+            selection.
 
     Returns:
         A tuple containing:
@@ -573,10 +590,11 @@ def prepare_buy_and_hold_strategy_with_optimisation(
             end_date,
             progress_callback=progress_callback,
             status_callback=_display_status_message,
-            load_one_ticker=_cached_load_yfinance_data_one_ticker,
+            load_many_tickers=_cached_load_yfinance_data_many_tickers,
             initial_capital=initial_capital,
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
+            cutoff_callback=cutoff_callback,
         )
 
     # Calculate and display the time taken for optimisation.
@@ -603,6 +621,8 @@ def prepare_single_ticker_strategy_with_optimisation(
     initial_capital: float = DEFAULT_INITIAL_CAPITAL,
     transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+    *,
+    cutoff_callback: CutoffCallback | None = None,
 ) -> tuple[pl.DataFrame, str, dict[str, Any]]:
     """Prepare a single-ticker strategy with automatic ticker selection.
 
@@ -619,6 +639,9 @@ def prepare_single_ticker_strategy_with_optimisation(
         initial_capital: Starting capital for the backtest.
         transaction_cost_bps: Transaction cost per trade in basis points.
         slippage_bps: Slippage per trade in basis points.
+        cutoff_callback: Optional callback invoked with the shared calendar
+            cutoff date (first validation date, inclusive) used during ticker
+            selection.
 
     Returns:
         A tuple containing:
@@ -639,6 +662,14 @@ def prepare_single_ticker_strategy_with_optimisation(
     with st.spinner("Fetching top S&P 500 companies..."):
         top_companies = _cached_get_top_sp500_companies(NUM_TOP_COMPANIES_ONE_TICKER)
 
+    selection_cutoff_date: datetime.date | None = None
+
+    def _capture_cutoff(cutoff_date: datetime.date) -> None:
+        nonlocal selection_cutoff_date
+        selection_cutoff_date = cutoff_date
+        if cutoff_callback is not None:
+            cutoff_callback(cutoff_date)
+
     # Optimise ticker selection.
     with _streamlit_progress() as progress_callback:
         best_ticker = optimise_single_ticker_strategy_ticker(
@@ -649,17 +680,19 @@ def prepare_single_ticker_strategy_with_optimisation(
             strategy_params,
             progress_callback=progress_callback,
             status_callback=_display_status_message,
-            load_one_ticker=_cached_load_yfinance_data_one_ticker,
+            load_many_tickers=_cached_load_yfinance_data_many_tickers,
+            optimise=optimise,
             initial_capital=initial_capital,
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
+            cutoff_callback=_capture_cutoff,
         )
 
     # Load historical data for the selected ticker.
     data = _cached_load_yfinance_data_one_ticker(best_ticker, start_date, end_date)
 
     # Optimise strategy parameters if requested.
-    if optimise:
+    if optimise and strategy_type != "Buy and Hold":
         st.warning(
             "Parameter optimisation without walk-forward validation "
             "uses a single 70/30 train/test split. Results may still "
@@ -677,6 +710,7 @@ def prepare_single_ticker_strategy_with_optimisation(
             initial_capital=initial_capital,
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
+            cutoff_date=selection_cutoff_date,
         )
     else:
         best_params = _first_valid_parameter_combination(strategy_type, strategy_params)
@@ -710,6 +744,8 @@ def prepare_pairs_trading_strategy_with_optimisation(
     initial_capital: float = DEFAULT_INITIAL_CAPITAL,
     transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+    *,
+    cutoff_callback: CutoffCallback | None = None,
 ) -> tuple[pl.DataFrame, str, dict[str, int | float]]:
     """Prepare the pairs trading strategy with automatic pair selection.
 
@@ -725,6 +761,9 @@ def prepare_pairs_trading_strategy_with_optimisation(
         initial_capital: Starting capital for the backtest.
         transaction_cost_bps: Transaction cost per trade in basis points.
         slippage_bps: Slippage per trade in basis points.
+        cutoff_callback: Optional callback invoked with the shared calendar
+            cutoff date (first validation date, inclusive) used during pair
+            selection.
 
     Returns:
         A tuple containing:
@@ -746,6 +785,14 @@ def prepare_pairs_trading_strategy_with_optimisation(
     with st.spinner("Fetching top S&P 500 companies..."):
         top_companies = _cached_get_top_sp500_companies(NUM_TOP_COMPANIES_TWO_TICKERS)
 
+    selection_cutoff_date: datetime.date | None = None
+
+    def _capture_cutoff(cutoff_date: datetime.date) -> None:
+        nonlocal selection_cutoff_date
+        selection_cutoff_date = cutoff_date
+        if cutoff_callback is not None:
+            cutoff_callback(cutoff_date)
+
     # Optimise ticker pair selection and strategy parameters.
     with _streamlit_progress() as progress_callback:
         ticker, selected_strategy_params, _ = optimise_pairs_trading_tickers(
@@ -761,6 +808,7 @@ def prepare_pairs_trading_strategy_with_optimisation(
             initial_capital=initial_capital,
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
+            cutoff_callback=_capture_cutoff,
         )
     ticker1, ticker2 = ticker
 
@@ -770,7 +818,7 @@ def prepare_pairs_trading_strategy_with_optimisation(
     )
     ticker_display = f"{ticker1} vs. {ticker2}"
     _display_cointegration_result(
-        get_training_data(data),
+        get_training_data(data, walk_forward=False, cutoff_date=selection_cutoff_date),
         "training split used for pair selection",
     )
 
@@ -1117,6 +1165,11 @@ def main() -> None:
     company_name1 = None
     company_name2 = None
     walk_forward_oos: tuple[pl.DataFrame, dict[str, float]] | None = None
+    selection_cutoff_date: datetime.date | None = None
+
+    def _capture_selection_cutoff(cutoff_date: datetime.date) -> None:
+        nonlocal selection_cutoff_date
+        selection_cutoff_date = cutoff_date
 
     # Prepare the trading strategy based on user inputs.
     if strategy_type == "Pairs Trading" and auto_select_tickers:
@@ -1130,6 +1183,7 @@ def main() -> None:
                 initial_capital=initial_capital,
                 transaction_cost_bps=transaction_cost_bps,
                 slippage_bps=slippage_bps,
+                cutoff_callback=_capture_selection_cutoff,
             )
         )
         # Update company names with the selected pair.
@@ -1169,6 +1223,7 @@ def main() -> None:
                 initial_capital=initial_capital,
                 transaction_cost_bps=transaction_cost_bps,
                 slippage_bps=slippage_bps,
+                cutoff_callback=_capture_selection_cutoff,
             )
         )
         company_name1 = _cached_get_full_company_name(ticker_display)
@@ -1212,6 +1267,7 @@ def main() -> None:
         use_validation_data,
         walk_forward=walk_forward,
         walk_forward_results=walk_forward_results,
+        selection_cutoff_date=selection_cutoff_date,
     )
     if backtest_data.is_empty():
         st.write("No validation data available for the selected ticker and date range")

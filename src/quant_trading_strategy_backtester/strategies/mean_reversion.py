@@ -38,7 +38,12 @@ class MeanReversionStrategy(BaseStrategy):
         # (mean +/- std_dev).
         self.std_dev = float(params["std_dev"])
 
-    def generate_signals(self, data: pl.DataFrame) -> pl.DataFrame:
+    def generate_signals(
+        self,
+        data: pl.DataFrame,
+        initial_state: float | None = None,
+        state_start_index: int = 0,
+    ) -> pl.DataFrame:
         """Generate trading signals for the given price data.
 
         Requires a finite positive close price and positive rolling standard
@@ -53,12 +58,27 @@ class MeanReversionStrategy(BaseStrategy):
         Args:
             data: A DataFrame containing the price data. Must have a 'Close'
                 column.
+            initial_state: Optional starting directional signal (-1.0, 0.0, or
+                1.0) seeded immediately before ``state_start_index`` so
+                walk-forward folds inherit actual prior portfolio state rather
+                than a hypothetical training-window position.
+            state_start_index: Zero-based row index at which ``initial_state``
+                is seeded into the stateful signal machine.
 
         Returns:
             A DataFrame containing the generated trading signals. Columns
             include 'signal', 'mean', 'std', 'upper_band', 'lower_band', and
             'position_change'.
+
+        Raises:
+            ValueError: If ``state_start_index`` is negative or
+                ``initial_state`` is not finite.
         """
+        if state_start_index < 0:
+            raise ValueError("state_start_index must be non-negative")
+        if initial_state is not None and not math.isfinite(initial_state):
+            raise ValueError("initial_state must be finite")
+
         if data.is_empty():
             return pl.DataFrame(
                 schema=[
@@ -104,8 +124,17 @@ class MeanReversionStrategy(BaseStrategy):
             )
             .collect()
         )
-        signal_values = self._generate_stateful_signals(indicators)
-        position_changes = self._calculate_position_changes(signal_values)
+        seed_signal = float(initial_state) if initial_state is not None else None
+        signal_values = self._generate_stateful_signals(
+            indicators,
+            initial_state=seed_signal,
+            state_start_index=state_start_index,
+        )
+        position_changes = self._calculate_position_changes(
+            signal_values,
+            seed_signal=seed_signal,
+            state_start_index=state_start_index,
+        )
 
         return indicators.with_columns(
             [
@@ -118,14 +147,24 @@ class MeanReversionStrategy(BaseStrategy):
             ]
         )
 
-    def _generate_stateful_signals(self, indicators: pl.DataFrame) -> list[float]:
+    def _generate_stateful_signals(
+        self,
+        indicators: pl.DataFrame,
+        initial_state: float | None = None,
+        state_start_index: int = 0,
+    ) -> list[float]:
         """Generate mean-reversion signals using entry and exit state."""
         signal = 0.0
         signals: list[float] = []
 
-        for close, mean, std, upper_band, lower_band in indicators.select(
-            ["Close", "mean", "std", "upper_band", "lower_band"]
-        ).iter_rows():
+        for idx, (close, mean, std, upper_band, lower_band) in enumerate(
+            indicators.select(
+                ["Close", "mean", "std", "upper_band", "lower_band"]
+            ).iter_rows()
+        ):
+            if initial_state is not None and idx == state_start_index:
+                signal = initial_state
+
             if not self._has_valid_band(close, mean, std, upper_band, lower_band):
                 signal = 0.0
             else:
@@ -189,11 +228,17 @@ class MeanReversionStrategy(BaseStrategy):
             return False
 
     @staticmethod
-    def _calculate_position_changes(signals: list[float]) -> list[float]:
-        """Calculate signal changes from a flat starting position."""
+    def _calculate_position_changes(
+        signals: list[float],
+        seed_signal: float | None = None,
+        state_start_index: int = 0,
+    ) -> list[float]:
+        """Calculate signal changes from a flat or seeded starting position."""
         previous_signal = 0.0
-        position_changes = []
-        for signal in signals:
+        position_changes: list[float] = []
+        for idx, signal in enumerate(signals):
+            if seed_signal is not None and idx == state_start_index:
+                previous_signal = seed_signal
             position_changes.append(signal - previous_signal)
             previous_signal = signal
 
