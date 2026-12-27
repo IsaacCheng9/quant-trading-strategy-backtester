@@ -62,7 +62,7 @@ best_params, oos_metrics, _ = walk_forward_optimise(
 - **Trade and spread visualisation** – equity curves with trade markers and
   pairs spread z-score charts with entry/exit threshold bands
 - **Performance metrics** – total return, Sharpe, Sortino, Calmar, drawdown
-  depth/duration, and monthly performance table with rolling returns
+  depth/duration, and monthly performance table with cumulative returns
 - **Real-time data fetching** – adjusted historical market data from Yahoo
   Finance
 

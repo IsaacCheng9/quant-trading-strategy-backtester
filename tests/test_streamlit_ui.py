@@ -1,6 +1,7 @@
 """Test Streamlit sidebar input behaviour."""
 
 import datetime
+from types import SimpleNamespace
 from typing import Any
 
 from streamlit.testing.v1 import AppTest
@@ -27,6 +28,7 @@ class _FakeStreamlitHarness:
         initial_capital: float = DEFAULT_INITIAL_CAPITAL,
         transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
         slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+        text_inputs: dict[str, str] | None = None,
     ) -> None:
         self.strategy_type = strategy_type
         self.auto_select_tickers = auto_select_tickers
@@ -36,11 +38,13 @@ class _FakeStreamlitHarness:
         self.initial_capital = initial_capital
         self.transaction_cost_bps = transaction_cost_bps
         self.slippage_bps = slippage_bps
+        self.text_inputs = text_inputs or {}
         self.in_form = False
         self.form_keys: list[str] = []
         self.outside_widgets: list[str] = []
         self.inside_widgets: list[str] = []
         self.checkbox_kwargs: dict[str, dict[str, Any]] = {}
+        self.date_input_kwargs: dict[str, dict[str, Any]] = {}
         self.number_input_defaults: dict[str, float] = {}
         self.sidebar = self
 
@@ -76,10 +80,13 @@ class _FakeStreamlitHarness:
 
     def text_input(self, label: str, value: str = "") -> str:
         self._record(label)
-        return value
+        return self.text_inputs.get(label, value)
 
-    def date_input(self, label: str, value: datetime.date) -> datetime.date:
+    def date_input(
+        self, label: str, value: datetime.date, **kwargs: Any
+    ) -> datetime.date:
         self._record(label)
+        self.date_input_kwargs[label] = kwargs
         return value
 
     def slider(self, label: str, **kwargs: Any) -> int | float:
@@ -256,3 +263,73 @@ def test_apptest_pairs_form_preserves_exit_z_and_surfaces_invalid_params() -> No
     }
     assert len(app_test.error) == 1
     assert "exit_z_score" in app_test.error[0].value
+
+
+def test_get_sidebar_inputs_strips_tickers_and_sets_date_bounds(monkeypatch) -> None:
+    """Verify ticker inputs are stripped/uppercased and dates allow 1990+."""
+    single_harness = _FakeStreamlitHarness(
+        strategy_type="Buy and Hold",
+        text_inputs={"Ticker Symbol": "  msft \t"},
+    )
+    monkeypatch.setattr(streamlit_ui, "st", single_harness)
+
+    before = datetime.datetime.now(datetime.UTC).date()
+    config, _ = streamlit_ui.get_sidebar_inputs()
+    after = datetime.datetime.now(datetime.UTC).date()
+
+    assert config.ticker == "MSFT"
+    for label, expected_key in (("Start Date", "start_date"), ("End Date", "end_date")):
+        assert single_harness.date_input_kwargs[label]["min_value"] == datetime.date(
+            1990, 1, 1
+        )
+        assert before <= single_harness.date_input_kwargs[label]["max_value"] <= after
+        assert single_harness.date_input_kwargs[label]["key"] == expected_key
+
+    pairs_harness = _FakeStreamlitHarness(
+        strategy_type="Pairs Trading",
+        text_inputs={"Ticker Symbol 1": " aapl ", "Ticker Symbol 2": "\tgoogl  "},
+    )
+    monkeypatch.setattr(streamlit_ui, "st", pairs_harness)
+
+    pairs_config, _ = streamlit_ui.get_sidebar_inputs()
+    assert pairs_config.ticker == ("AAPL", "GOOGL")
+
+
+def test_apptest_date_inputs_survive_midnight_utc_rollover(monkeypatch) -> None:
+    """Verify keyed date inputs retain user choices when UTC date advances."""
+    current_day = [datetime.date(2024, 6, 1)]
+
+    class _ControllableDateTime(datetime.datetime):
+        @classmethod
+        def now(cls, tz: datetime.tzinfo | None = None) -> "_ControllableDateTime":
+            day = current_day[0]
+            return cls(day.year, day.month, day.day, 23, 59, 0, tzinfo=tz)
+
+    monkeypatch.setattr(
+        streamlit_ui,
+        "datetime",
+        SimpleNamespace(
+            date=datetime.date,
+            datetime=_ControllableDateTime,
+            UTC=datetime.UTC,
+        ),
+    )
+
+    chosen_start = datetime.date(2021, 3, 15)
+    chosen_end = datetime.date(2022, 6, 20)
+
+    app_test = AppTest.from_function(_render_sidebar_for_apptest).run()
+    app_test.sidebar.date_input(key="start_date").set_value(chosen_start)
+    app_test.sidebar.date_input(key="end_date").set_value(chosen_end)
+    app_test.sidebar.button[0].click().run()
+
+    assert app_test.session_state["last_submitted"] is True
+    assert app_test.session_state["last_config"].start_date == chosen_start
+    assert app_test.session_state["last_config"].end_date == chosen_end
+
+    # Advance past midnight UTC so max_value changes on the next rerun.
+    current_day[0] = datetime.date(2024, 6, 2)
+    app_test.sidebar.selectbox[0].select("Mean Reversion").run()
+
+    assert app_test.session_state["last_config"].start_date == chosen_start
+    assert app_test.session_state["last_config"].end_date == chosen_end

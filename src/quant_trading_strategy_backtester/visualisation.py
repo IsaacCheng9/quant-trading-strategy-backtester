@@ -113,6 +113,37 @@ def display_benchmark_metrics(metrics: dict[str, float], benchmark_ticker: str) 
     )
 
 
+def _split_trade_markers(
+    results: pl.DataFrame,
+) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
+    """Split trade events into buy/long, sell/short, and exits to flat.
+
+    When a signal column is present, transitions to signal == 0 are separated
+    first as exits to flat, and remaining non-flat trades are classified by
+    the sign of position_change so partial reductions reflect trade direction.
+
+    Args:
+        results: Backtest results containing position_change and optional
+            signal columns.
+
+    Returns:
+        A tuple of (buys_or_longs, sells_or_shorts, exits_to_flat).
+    """
+    if "signal" in results.columns:
+        changed = pl.col("position_change") != 0
+        is_exit = changed & (pl.col("signal") == 0).fill_null(False)
+        exits = results.filter(is_exit)
+        non_flat = changed & ~is_exit
+        longs = results.filter(non_flat & (pl.col("position_change") > 0))
+        shorts = results.filter(non_flat & (pl.col("position_change") < 0))
+        return longs, shorts, exits
+
+    longs = results.filter(pl.col("position_change") > 0)
+    shorts = results.filter(pl.col("position_change") < 0)
+    exits = results.head(0)
+    return longs, shorts, exits
+
+
 def plot_equity_curve(
     results: pl.DataFrame,
     ticker_display: str,
@@ -127,7 +158,7 @@ def plot_equity_curve(
         ticker_display: The stock ticker symbol or pair to display.
         company_name: The full name of the company or companies.
         is_pairs: Whether this is a pairs trading strategy. Changes
-            marker labels from Buy/Sell to Long/Short Spread.
+            marker labels from Buy/Sell/Exit to Flat to Long/Short/Exit Spread.
     """
     st.subheader("Equity Curve")
     fig = go.Figure()
@@ -141,30 +172,40 @@ def plot_equity_curve(
         )
     )
 
-    # Overlay trade markers where position changes.
+    # Overlay trade markers where position changes, separating exits to flat.
     long_label = "Long Spread" if is_pairs else "Buy"
     short_label = "Short Spread" if is_pairs else "Sell"
-    buys = results.filter(pl.col("position_change") > 0)
-    sells = results.filter(pl.col("position_change") < 0)
+    exit_label = "Exit Spread" if is_pairs else "Exit to Flat"
+    longs, shorts, exits = _split_trade_markers(results)
 
-    if not buys.is_empty():
+    if not longs.is_empty():
         fig.add_trace(
             go.Scatter(
-                x=buys["Date"].to_list(),
-                y=buys["equity_curve"].to_list(),
+                x=longs["Date"].to_list(),
+                y=longs["equity_curve"].to_list(),
                 mode="markers",
                 marker={"size": 6, "color": "green", "opacity": 0.7},
                 name=long_label,
             )
         )
-    if not sells.is_empty():
+    if not shorts.is_empty():
         fig.add_trace(
             go.Scatter(
-                x=sells["Date"].to_list(),
-                y=sells["equity_curve"].to_list(),
+                x=shorts["Date"].to_list(),
+                y=shorts["equity_curve"].to_list(),
                 mode="markers",
                 marker={"size": 6, "color": "red", "opacity": 0.7},
                 name=short_label,
+            )
+        )
+    if not exits.is_empty():
+        fig.add_trace(
+            go.Scatter(
+                x=exits["Date"].to_list(),
+                y=exits["equity_curve"].to_list(),
+                mode="markers",
+                marker={"size": 6, "color": "orange", "symbol": "x", "opacity": 0.8},
+                name=exit_label,
             )
         )
 
@@ -283,28 +324,37 @@ def plot_pairs_spread(
                 annotation_text=label,
             )
 
-    # Mark position changes on the z-score line.
-    buys = results.filter(pl.col("position_change") > 0)
-    sells = results.filter(pl.col("position_change") < 0)
+    # Mark position changes on the z-score line, separating exits to flat.
+    longs, shorts, exits = _split_trade_markers(results)
 
-    if not buys.is_empty():
+    if not longs.is_empty():
         fig.add_trace(
             go.Scatter(
-                x=buys["Date"].to_list(),
-                y=buys["z_score"].to_list(),
+                x=longs["Date"].to_list(),
+                y=longs["z_score"].to_list(),
                 mode="markers",
                 marker={"size": 6, "color": "green", "opacity": 0.7},
                 name="Long Spread",
             )
         )
-    if not sells.is_empty():
+    if not shorts.is_empty():
         fig.add_trace(
             go.Scatter(
-                x=sells["Date"].to_list(),
-                y=sells["z_score"].to_list(),
+                x=shorts["Date"].to_list(),
+                y=shorts["z_score"].to_list(),
                 mode="markers",
                 marker={"size": 6, "color": "red", "opacity": 0.7},
                 name="Short Spread",
+            )
+        )
+    if not exits.is_empty():
+        fig.add_trace(
+            go.Scatter(
+                x=exits["Date"].to_list(),
+                y=exits["z_score"].to_list(),
+                mode="markers",
+                marker={"size": 6, "color": "orange", "symbol": "x", "opacity": 0.8},
+                name="Exit Spread",
             )
         )
 
@@ -317,7 +367,7 @@ def plot_pairs_spread(
 
 
 def calculate_monthly_returns(results: pl.DataFrame) -> pl.DataFrame:
-    """Calculate compounded monthly and rolling returns from backtest results.
+    """Calculate compounded monthly and cumulative returns from results.
 
     Args:
         results: The backtest results DataFrame containing Date and
@@ -325,14 +375,14 @@ def calculate_monthly_returns(results: pl.DataFrame) -> pl.DataFrame:
 
     Returns:
         A DataFrame with Month (YYYY-MM), Monthly Return (%), and
-        Rolling Return (%) columns sorted chronologically.
+        Cumulative Return (%) columns sorted chronologically.
     """
     if results.is_empty():
         return pl.DataFrame(
             schema={
                 "Month (YYYY-MM)": pl.String,
                 "Monthly Return (%)": pl.Float64,
-                "Rolling Return (%)": pl.Float64,
+                "Cumulative Return (%)": pl.Float64,
             }
         )
 
@@ -364,16 +414,16 @@ def calculate_monthly_returns(results: pl.DataFrame) -> pl.DataFrame:
                 .alias("Monthly Return (%)"),
                 ((pl.col("monthly_factor").cum_prod() - 1) * 100)
                 .round(2)
-                .alias("Rolling Return (%)"),
+                .alias("Cumulative Return (%)"),
             ]
         )
-        .select(["Month (YYYY-MM)", "Monthly Return (%)", "Rolling Return (%)"])
+        .select(["Month (YYYY-MM)", "Monthly Return (%)", "Cumulative Return (%)"])
         .collect()
     )
 
 
 def display_returns_by_month(results: pl.DataFrame) -> None:
-    """Display monthly and rolling returns for each month in the backtest.
+    """Display monthly and cumulative returns for each month in the backtest.
 
     Args:
         results: The backtest results DataFrame.
