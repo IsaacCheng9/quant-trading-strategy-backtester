@@ -691,10 +691,7 @@ def score_optimisation_returns(
         else:
             cum_arr = np.cumprod(np.where(null_mask, 1.0, growth))
             dead_now = (cum_arr <= 0.0) & ~null_mask
-            dead_before = np.empty(n_rows, dtype=np.bool_)
-            dead_before[0] = False
-            dead_before[1:] = np.maximum.accumulate(dead_now[:-1])
-            if bool(dead_before[-1]) or bool(dead_now[-1]):
+            if bool(dead_now.any()):
                 total_return = -1.0
             elif bool(null_mask[-1]):
                 total_return = float("nan")
