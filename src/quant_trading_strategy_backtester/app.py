@@ -1307,6 +1307,17 @@ def _get_strategy_store() -> StrategyStore:
     return SQLiteStrategyStore()
 
 
+def _persist_strategy_record(
+    strategy_store: StrategyStore,
+    record: StrategyRecord,
+) -> bool:
+    """Persist a strategy record via upsert when supported, else save."""
+    upsert = getattr(strategy_store, "upsert", None)
+    if callable(upsert):
+        return bool(upsert(record))
+    return strategy_store.save(record)
+
+
 def _build_save_key(
     strategy_type: str,
     strategy_params: dict[str, Any],
@@ -1903,7 +1914,7 @@ def main() -> None:
             slippage_bps=slippage_bps,
         )
         try:
-            strategy_store.save(record)
+            _persist_strategy_record(strategy_store, record)
             st.session_state["_last_saved_key"] = _save_key
         except ValueError as exc:
             st.warning(f"Unable to save strategy result: {exc}")

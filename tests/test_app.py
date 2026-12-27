@@ -2219,19 +2219,19 @@ def test_apptest_from_file_reuses_cached_optimisation_bundle_on_sidebar_toggle(
         benchmark_calcs += 1
         return real_benchmark_calc(*args, **kwargs)
 
-    real_save = storage.InMemoryStrategyStore.save
+    real_upsert = storage.InMemoryStrategyStore.upsert
     save_calls = 0
 
-    def spy_save(self: storage.InMemoryStrategyStore, record: StrategyRecord) -> bool:
+    def spy_upsert(self: storage.InMemoryStrategyStore, record: StrategyRecord) -> bool:
         nonlocal save_calls
         save_calls += 1
-        return real_save(self, record)
+        return real_upsert(self, record)
 
     monkeypatch.setattr(data, "load_yfinance_data_one_ticker", spy_load_one)
     monkeypatch.setattr(
         benchmark, "calculate_benchmark_relative_metrics", spy_benchmark_calc
     )
-    monkeypatch.setattr(storage.InMemoryStrategyStore, "save", spy_save)
+    monkeypatch.setattr(storage.InMemoryStrategyStore, "upsert", spy_upsert)
     monkeypatch.setattr(
         data,
         "get_full_company_name",
@@ -3225,15 +3225,15 @@ def test_main_persists_refreshed_trading_day_to_sqlite_despite_same_requested_en
         ]
     )
 
-    real_save = sqlite_store.save
+    real_upsert = sqlite_store.upsert
     save_calls = 0
 
-    def spy_save(record: StrategyRecord) -> bool:
+    def spy_upsert(record: StrategyRecord) -> bool:
         nonlocal save_calls
         save_calls += 1
-        return real_save(record)
+        return real_upsert(record)
 
-    monkeypatch.setattr(sqlite_store, "save", spy_save)
+    monkeypatch.setattr(sqlite_store, "upsert", spy_upsert)
 
     fake_session_state: dict[str, Any] = {}
     monkeypatch.setattr(app.st, "session_state", fake_session_state)
@@ -3919,3 +3919,121 @@ def test_main_rejected_download_evicts_only_rejected_cache_entry(
     app.main()
     assert download_counts[bad_ticker] == 2
     assert download_counts[good_ticker] == 1
+
+
+@pytest.mark.parametrize("store_kind", ["sqlite", "memory"])
+def test_main_resubmitting_revised_closes_over_same_dates_upserts_metrics(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_store: SQLiteStrategyStore,
+    store_kind: str,
+) -> None:
+    """Verify revised AAPL closes over identical dates update stored metrics."""
+    dates = [datetime.date(2024, 1, 2), datetime.date(2024, 1, 3)]
+    first_frame = pl.DataFrame({"Date": dates, "Close": [100.0, 110.0]})
+    revised_frame = pl.DataFrame({"Date": dates, "Close": [100.0, 130.0]})
+    active_frame = {"df": first_frame}
+
+    store: SQLiteStrategyStore | InMemoryStrategyStore = (
+        sqlite_store if store_kind == "sqlite" else InMemoryStrategyStore()
+    )
+    real_upsert = store.upsert
+    persist_calls = 0
+
+    def spy_upsert(record: StrategyRecord) -> bool:
+        nonlocal persist_calls
+        persist_calls += 1
+        return real_upsert(record)
+
+    monkeypatch.setattr(store, "upsert", spy_upsert)
+
+    config = BacktestConfig(
+        ticker="AAPL",
+        start_date=dates[0],
+        end_date=dates[-1],
+        strategy_type="Buy and Hold",
+        auto_select_tickers=False,
+        optimise=False,
+        walk_forward=False,
+        strategy_params={},
+    )
+    unsubmitted_config = BacktestConfig(
+        ticker="MSFT",
+        start_date=dates[0],
+        end_date=dates[-1],
+        strategy_type="Buy and Hold",
+        auto_select_tickers=False,
+        optimise=False,
+        walk_forward=False,
+        strategy_params={},
+    )
+    sidebar_calls = iter(
+        [
+            (config, True),
+            (unsubmitted_config, False),
+            (config, True),
+        ]
+    )
+
+    monkeypatch.setattr(app.st, "session_state", {})
+    monkeypatch.setattr(app, "get_sidebar_inputs", lambda: next(sidebar_calls))
+    monkeypatch.setattr(
+        app, "load_yfinance_data_one_ticker", lambda *_a: active_frame["df"]
+    )
+    monkeypatch.setattr(app, "get_full_company_name", lambda _t: "Apple Inc.")
+    monkeypatch.setattr(
+        app, "_compute_benchmark_comparison", lambda *_a, **_k: (None, None)
+    )
+    monkeypatch.setattr(app, "display_performance_metrics", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "plot_equity_curve", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "plot_strategy_returns", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "display_returns_by_month", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "display_trade_ledger", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "display_historical_results", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "_get_strategy_store", lambda: store)
+
+    # First fresh submission saves the 100 -> 110 run.
+    app.main()
+    assert persist_calls == 1
+    first_persisted = store.list_recent()
+    assert len(first_persisted) == 1
+    assert first_persisted[0].total_return == pytest.approx(0.09912)
+
+    # Unsubmitted replay performs zero redundant writes.
+    app.main()
+    assert persist_calls == 1
+
+    # Second fresh submission with revised 100 -> 130 closes updates metrics.
+    active_frame["df"] = revised_frame
+    app._cached_load_yfinance_data_one_ticker.clear()
+    app.main()
+
+    assert persist_calls == 2
+    updated = store.list_recent()
+    assert len(updated) == 1
+    assert updated[0].total_return == pytest.approx(0.29896)
+
+
+def test_persist_strategy_record_falls_back_to_save_for_minimal_store() -> None:
+    """Verify minimal StrategyStore doubles without upsert still work via save."""
+    saved: list[StrategyRecord] = []
+
+    class _MinimalStore:
+        def save(self, record: StrategyRecord) -> bool:
+            saved.append(record)
+            return True
+
+        def list_recent(self, limit: int | None = None) -> list[StrategyRecord]:
+            return list(saved) if limit is None else list(saved[:limit])
+
+    record = StrategyRecord(
+        name="BuyAndHoldStrategy",
+        parameters={},
+        total_return=0.10,
+        sharpe_ratio=1.0,
+        max_drawdown=-0.02,
+        tickers="AAPL",
+        start_date=datetime.date(2024, 1, 2),
+        end_date=datetime.date(2024, 1, 3),
+    )
+    assert app._persist_strategy_record(_MinimalStore(), record) is True
+    assert saved == [record]
