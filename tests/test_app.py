@@ -1,6 +1,7 @@
 """Tests for Streamlit app helpers."""
 
 import datetime
+import math
 import random
 import threading
 from pathlib import Path
@@ -5129,3 +5130,344 @@ def test_clear_full_company_name_cache_resets_scoped_failed_names(
         assert app._lookup_company_name_for_identity("CCC") == "CCC Inc."
         assert app._lookup_company_name_for_identity("DDD") == "DDD Inc."
         assert calls == ["AAA", "BBB", "AAA", "BBB", "CCC", "DDD", "CCC", "DDD"]
+
+
+def test_configurable_benchmark_ticker_normalisation_and_cache_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify custom benchmark tickers normalise and cache independently."""
+    dates = [datetime.date(2023, 1, 2) + datetime.timedelta(days=i) for i in range(6)]
+    backtest_data = pl.DataFrame(
+        {"Date": dates, "Close": [100.0, 102.0, 101.0, 104.0, 106.0, 108.0]}
+    )
+    results = pl.DataFrame(
+        {
+            "Date": dates,
+            "strategy_returns": [0.0, 0.02, -0.01, 0.03, 0.02, 0.01],
+        }
+    )
+
+    benchmark_frames = {
+        "SPY": pl.DataFrame(
+            {"Date": dates, "Close": [400.0, 404.0, 402.0, 408.0, 412.0, 416.0]}
+        ),
+        "QQQ": pl.DataFrame(
+            {"Date": dates, "Close": [300.0, 309.0, 303.0, 315.0, 321.0, 330.0]}
+        ),
+    }
+    download_calls: list[tuple[str, datetime.date, datetime.date]] = []
+
+    def fake_load_one(
+        ticker: str, start: datetime.date, end: datetime.date
+    ) -> pl.DataFrame:
+        download_calls.append((ticker, start, end))
+        return benchmark_frames.get(ticker, pl.DataFrame())
+
+    monkeypatch.setattr(app, "load_yfinance_data_one_ticker", fake_load_one)
+
+    # Normalisation: " qqq " and "QQQ" hit the same cache entry and stay isolated
+    # from "SPY".
+    qqq_metrics_1, qqq_warn_1 = app._compute_benchmark_comparison(
+        results, backtest_data, benchmark_ticker=" qqq "
+    )
+    qqq_metrics_2, qqq_warn_2 = app._compute_benchmark_comparison(
+        results, backtest_data, benchmark_ticker="QQQ"
+    )
+    spy_metrics, spy_warn = app._compute_benchmark_comparison(
+        results, backtest_data, benchmark_ticker="   "
+    )
+
+    assert qqq_warn_1 is None
+    assert qqq_warn_2 is None
+    assert spy_warn is None
+    assert qqq_metrics_1 is not None
+    assert qqq_metrics_2 is not None
+    assert spy_metrics is not None
+    assert qqq_metrics_1["Benchmark Total Return"] == pytest.approx(0.10)
+    assert qqq_metrics_2["Benchmark Total Return"] == pytest.approx(0.10)
+    assert spy_metrics["Benchmark Total Return"] == pytest.approx(0.04)
+    assert download_calls == [
+        ("QQQ", dates[0], dates[-1]),
+        ("SPY", dates[0], dates[-1]),
+    ]
+
+    # Distinct benchmark tickers produce distinct config keys.
+    cfg_spy = BacktestConfig(
+        ticker="AAPL",
+        start_date=dates[0],
+        end_date=dates[-1],
+        strategy_type="Buy and Hold",
+        auto_select_tickers=False,
+        optimise=False,
+        walk_forward=False,
+        strategy_params={},
+        benchmark_ticker="SPY",
+    )
+    cfg_qqq = BacktestConfig(
+        ticker="AAPL",
+        start_date=dates[0],
+        end_date=dates[-1],
+        strategy_type="Buy and Hold",
+        auto_select_tickers=False,
+        optimise=False,
+        walk_forward=False,
+        strategy_params={},
+        benchmark_ticker=" qqq ",
+    )
+    assert app._build_config_key(cfg_spy) != app._build_config_key(cfg_qqq)
+
+    # Render passes the custom ticker label to display_benchmark_metrics.
+    rendered_labels: list[str] = []
+    monkeypatch.setattr(
+        app,
+        "display_benchmark_metrics",
+        lambda _metrics, ticker: rendered_labels.append(ticker),
+    )
+    app._render_benchmark_comparison(qqq_metrics_1, None, benchmark_ticker="QQQ")
+    assert rendered_labels == ["QQQ"]
+
+
+def test_app_main_renders_analytics_overlay_drawdown_heatmap_dsr_csv_and_replays(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify full analytics pipeline renders and replays cleanly from bundle."""
+    n_rows = 90
+    dates = [
+        datetime.date(2023, 1, 2) + datetime.timedelta(days=i) for i in range(n_rows)
+    ]
+    # Oscillating upward price series so MA crossover generates closed trades.
+    closes = [100.0 + 0.4 * i + 6.0 * math.sin(i / 4.0) for i in range(n_rows)]
+    spy_closes = [400.0 + 0.5 * i for i in range(n_rows)]
+    qqq_closes = [300.0 + 0.9 * i for i in range(n_rows)]
+    asset_df = pl.DataFrame({"Date": dates, "Close": closes})
+    bench_map = {
+        "AAPL": asset_df,
+        "SPY": pl.DataFrame({"Date": dates, "Close": spy_closes}),
+        "QQQ": pl.DataFrame({"Date": dates, "Close": qqq_closes}),
+    }
+
+    load_calls: list[str] = []
+
+    def fake_load_one(
+        ticker: str, start: datetime.date, end: datetime.date
+    ) -> pl.DataFrame:
+        load_calls.append(ticker)
+        frame = bench_map[ticker]
+        return frame.filter((pl.col("Date") >= start) & (pl.col("Date") <= end))
+
+    config = BacktestConfig(
+        ticker="AAPL",
+        start_date=dates[0],
+        end_date=dates[-1],
+        strategy_type="Moving Average Crossover",
+        auto_select_tickers=False,
+        optimise=True,
+        walk_forward=False,
+        strategy_params={"short_window": [3, 5], "long_window": [10, 15]},
+        initial_capital=50_000.0,
+        transaction_cost_bps=5.0,
+        slippage_bps=2.0,
+        benchmark_ticker="QQQ",
+    )
+    # Second rerun is unsubmitted -> must replay entirely from cached bundle.
+    sidebar_calls = iter([(config, True), (config, False)])
+
+    fake_session_state: dict[str, Any] = {}
+    saved_store = InMemoryStrategyStore()
+    displayed_trade_analytics: list[dict[str, float]] = []
+    displayed_benchmarks: list[tuple[dict[str, float], str]] = []
+    equity_curve_calls: list[dict[str, Any]] = []
+    plotly_figs: list[Any] = []
+    download_calls: list[dict[str, Any]] = []
+    metrics_recorded: dict[str, str] = {}
+
+    class _FakeMetricCol:
+        def metric(self, label: str, value: str) -> None:
+            metrics_recorded[label] = value
+
+        def download_button(self, **kwargs: Any) -> bool:
+            download_calls.append(kwargs)
+            return False
+
+    monkeypatch.setattr(app.st, "session_state", fake_session_state)
+    monkeypatch.setattr(app, "get_sidebar_inputs", lambda: next(sidebar_calls))
+    monkeypatch.setattr(app, "load_yfinance_data_one_ticker", fake_load_one)
+    monkeypatch.setattr(app, "get_full_company_name", lambda t: f"{t} Corp.")
+    monkeypatch.setattr(app, "_get_strategy_store", lambda: saved_store)
+    monkeypatch.setattr(app, "display_performance_metrics", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        app,
+        "display_trade_analytics",
+        lambda stats: displayed_trade_analytics.append(dict(stats)),
+    )
+    monkeypatch.setattr(
+        app,
+        "display_benchmark_metrics",
+        lambda m, ticker: displayed_benchmarks.append((dict(m), ticker)),
+    )
+    monkeypatch.setattr(
+        app,
+        "plot_equity_curve",
+        lambda results, ticker_display, company_display, **kwargs: (
+            equity_curve_calls.append(
+                {
+                    "rows": results.height,
+                    "ticker": ticker_display,
+                    "company": company_display,
+                    **kwargs,
+                }
+            )
+        ),
+    )
+    monkeypatch.setattr(app, "plot_strategy_returns", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "display_returns_by_month", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "display_trade_ledger", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "display_historical_results", lambda *_a, **_k: None)
+    monkeypatch.setattr(app.st, "plotly_chart", plotly_figs.append)
+    monkeypatch.setattr(
+        app.st, "columns", lambda n: [_FakeMetricCol() for _ in range(n)]
+    )
+
+    # Run 1: fresh submitted run.
+    app.main()
+
+    bundle = fake_session_state["cached_backtest_bundle"]
+    assert bundle["benchmark_ticker"] == "QQQ"
+    assert isinstance(bundle["benchmark_data"], pl.DataFrame)
+    assert not bundle["benchmark_data"].is_empty()
+    assert isinstance(bundle["trade_analytics"], dict)
+    assert "Closed Trades" in bundle["trade_analytics"]
+    assert isinstance(bundle["grid_results"], list)
+    assert len(bundle["grid_results"]) == 4
+    assert bundle["deflated_sharpe"] is not None
+
+    assert len(displayed_trade_analytics) == 1
+    assert displayed_benchmarks[0][1] == "QQQ"
+    assert equity_curve_calls[0]["benchmark_ticker"] == "QQQ"
+    assert equity_curve_calls[0]["benchmark_data"] is bundle["benchmark_data"]
+    assert equity_curve_calls[0]["initial_capital"] == 50_000.0
+
+    # Two plotly charts rendered directly by app.main: underwater drawdown + heatmap.
+    assert len(plotly_figs) == 2
+    fig_titles = [fig.to_dict()["layout"]["title"]["text"] for fig in plotly_figs]
+    assert any("Underwater Drawdown (AAPL)" in title for title in fig_titles)
+    assert any(
+        "Parameter Sensitivity Heatmap (Sharpe Ratio)" in title for title in fig_titles
+    )
+    assert "Deflated Sharpe Ratio" in metrics_recorded
+    assert metrics_recorded["Evaluated Parameter Trials"] == "4"
+
+    # CSV exports produce valid UTF-8 CSV bytes for results and trade ledger.
+    exports_by_name = {call["file_name"]: call for call in download_calls}
+    assert set(exports_by_name.keys()) == {"backtest_results.csv", "trade_ledger.csv"}
+    results_bytes = exports_by_name["backtest_results.csv"]["data"]
+    ledger_bytes = exports_by_name["trade_ledger.csv"]["data"]
+    assert isinstance(results_bytes, bytes)
+    assert isinstance(ledger_bytes, bytes)
+    parsed_results = pl.read_csv(results_bytes)
+    assert parsed_results.height == bundle["results"].height
+    assert "equity_curve" in parsed_results.columns
+    parsed_ledger = pl.read_csv(ledger_bytes)
+    assert "Action" in parsed_ledger.columns
+
+    # Run 2: unsubmitted rerun must replay from cached bundle without re-running
+    # optimisation or re-downloading market data.
+    calls_after_run_1 = list(load_calls)
+    monkeypatch.setattr(
+        app,
+        "_execute_active_config",
+        lambda *_a, **_k: pytest.fail("Replay must not re-execute active config"),
+    )
+    app.main()
+
+    assert load_calls == calls_after_run_1
+    assert len(displayed_trade_analytics) == 2
+    assert len(displayed_benchmarks) == 2
+    assert displayed_benchmarks[1][1] == "QQQ"
+    assert len(equity_curve_calls) == 2
+    assert len(plotly_figs) == 4
+    assert len(download_calls) == 4
+
+    # Edge cases: empty results export is a no-op; missing ledger columns only
+    # renders the backtest_results.csv button; NaN DSR renders as N/A.
+    download_calls.clear()
+    app._render_csv_exports(pl.DataFrame())
+    assert download_calls == []
+
+    app._render_csv_exports(
+        pl.DataFrame({"Date": [dates[0]], "equity_curve": [10_000.0]})
+    )
+    assert [call["file_name"] for call in download_calls] == ["backtest_results.csv"]
+
+    metrics_recorded.clear()
+    app._render_parameter_sensitivity_diagnostics(
+        [
+            {"window": 10, "std_dev": 2.0, "Sharpe Ratio": 0.5, "Total Return": 0.1},
+            {"window": 20, "std_dev": 2.0, "Sharpe Ratio": 0.8, "Total Return": 0.2},
+        ],
+        float("nan"),
+        "Mean Reversion",
+        {"window": 20, "std_dev": 2.0},
+    )
+    assert metrics_recorded["Deflated Sharpe Ratio"] == "N/A"
+    assert metrics_recorded["Evaluated Parameter Trials"] == "2"
+
+
+def test_compute_deflated_sharpe_invalidates_bankrupt_non_negative_mean() -> None:
+    """Verify bankrupt runs with non-negative excess mean yield NaN DSR."""
+    grid_results = [
+        {
+            "short_window": 3,
+            "long_window": 10,
+            "Sharpe Ratio": 0.5,
+            "Total Return": 0.1,
+        },
+        {
+            "short_window": 3,
+            "long_window": 15,
+            "Sharpe Ratio": 0.8,
+            "Total Return": 0.2,
+        },
+        {
+            "short_window": 5,
+            "long_window": 10,
+            "Sharpe Ratio": 1.1,
+            "Total Return": 0.3,
+        },
+        {
+            "short_window": 5,
+            "long_window": 15,
+            "Sharpe Ratio": 1.4,
+            "Total Return": 0.4,
+        },
+    ]
+    windfall_then_wipeout = pl.DataFrame(
+        {
+            "strategy_returns": [0.0, 5.0, -1.0, 0.0, 0.0, 0.0],
+            "cumulative_returns": [1.0, 6.0, 0.0, 0.0, 0.0, 0.0],
+        }
+    )
+    dsr = app._compute_deflated_sharpe_from_results(
+        windfall_then_wipeout,
+        grid_results,
+        include_initial_period=False,
+    )
+    assert dsr is not None
+    assert math.isnan(dsr)
+
+    # A bankrupt run with a negative finite excess mean still produces a valid
+    # low DSR probability rather than NaN.
+    negative_bankrupt = pl.DataFrame(
+        {
+            "strategy_returns": [0.0, -0.5, -1.0, 0.0, 0.0, 0.0],
+            "cumulative_returns": [1.0, 0.5, 0.0, 0.0, 0.0, 0.0],
+        }
+    )
+    dsr_neg = app._compute_deflated_sharpe_from_results(
+        negative_bankrupt,
+        grid_results,
+        include_initial_period=False,
+    )
+    assert dsr_neg is not None
+    assert math.isfinite(dsr_neg)
+    assert 0.0 <= dsr_neg < 0.5

@@ -11,7 +11,9 @@ import pytest
 
 from quant_trading_strategy_backtester.backtester import TRADING_DAYS_PER_YEAR
 from quant_trading_strategy_backtester.benchmark import (
+    _norm_ppf,
     calculate_benchmark_relative_metrics,
+    calculate_deflated_sharpe_ratio,
 )
 
 
@@ -1224,3 +1226,139 @@ def test_benchmark_metrics_empty_inputs_return_undefined_zero_obs() -> None:
         for key, value in metrics.items():
             if key != "Benchmark Observations":
                 assert math.isnan(value)
+
+
+def test_norm_ppf_matches_normal_cdf_across_domain() -> None:
+    """Verify Acklam inverse normal CDF round-trips within 1.15e-9."""
+    test_probabilities = [
+        1e-9,
+        1e-6,
+        0.001,
+        0.01,
+        0.02424,
+        0.02425,
+        0.1,
+        0.25,
+        0.5,
+        0.75,
+        0.9,
+        0.97575,
+        0.97576,
+        0.99,
+        0.999,
+        1.0 - 1e-6,
+        1.0 - 1e-9,
+    ]
+    for prob in test_probabilities:
+        z = _norm_ppf(prob)
+        recovered = 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+        assert recovered == pytest.approx(prob, abs=1.15e-9)
+
+    assert _norm_ppf(0.5) == pytest.approx(0.0, abs=1e-12)
+    assert _norm_ppf(0.05) == pytest.approx(-_norm_ppf(0.95), abs=1e-9)
+
+    for bad_p in (0.0, 1.0, -0.1, 1.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="strictly inside"):
+            _norm_ppf(bad_p)
+
+
+def test_calculate_deflated_sharpe_ratio_monotonic_in_trials_and_variance() -> None:
+    """Verify higher trial count and higher Sharpe variance both lower DSR."""
+    rng = np.random.default_rng(42)
+    returns = rng.normal(loc=0.0012, scale=0.01, size=252)
+
+    dsr_1 = calculate_deflated_sharpe_ratio(returns, n_trials=1)
+    dsr_5 = calculate_deflated_sharpe_ratio(returns, n_trials=5)
+    dsr_50 = calculate_deflated_sharpe_ratio(returns, n_trials=50)
+    dsr_500 = calculate_deflated_sharpe_ratio(returns, n_trials=500)
+
+    assert 0.0 <= dsr_500 < dsr_50 < dsr_5 < dsr_1 <= 1.0
+
+    # Higher variance across trials increases expected max Sharpe, lowering DSR.
+    dsr_low_var = calculate_deflated_sharpe_ratio(
+        returns, n_trials=20, sharpe_variance=0.0005
+    )
+    dsr_high_var = calculate_deflated_sharpe_ratio(
+        returns, n_trials=20, sharpe_variance=0.01
+    )
+    assert dsr_high_var < dsr_low_var
+
+    # Non-positive sharpe_variance falls back to default 1 / (n_obs - 1).
+    dsr_default = calculate_deflated_sharpe_ratio(returns, n_trials=20)
+    dsr_zero_var = calculate_deflated_sharpe_ratio(
+        returns, n_trials=20, sharpe_variance=0.0
+    )
+    dsr_neg_var = calculate_deflated_sharpe_ratio(
+        returns, n_trials=20, sharpe_variance=-0.5
+    )
+    assert dsr_zero_var == pytest.approx(dsr_default)
+    assert dsr_neg_var == pytest.approx(dsr_default)
+
+    # Higher risk-free rate reduces excess returns and lowers DSR.
+    dsr_rf = calculate_deflated_sharpe_ratio(
+        returns, n_trials=10, risk_free_rate_annual=0.05
+    )
+    dsr_no_rf = calculate_deflated_sharpe_ratio(
+        returns, n_trials=10, risk_free_rate_annual=0.0
+    )
+    assert dsr_rf < dsr_no_rf
+
+
+def test_calculate_deflated_sharpe_ratio_single_trial_matches_psr() -> None:
+    """Verify n_trials=1 equals the Probabilistic Sharpe Ratio formula."""
+    returns = np.array([0.01, -0.005, 0.02, 0.005, -0.01, 0.015, 0.008, -0.002])
+    dsr = calculate_deflated_sharpe_ratio(returns, n_trials=1)
+    dsr_with_var = calculate_deflated_sharpe_ratio(
+        returns, n_trials=1, sharpe_variance=0.5
+    )
+
+    mean_r = float(np.mean(returns))
+    std_r = float(np.std(returns, ddof=1))
+    std_pop = float(np.std(returns, ddof=0))
+    sr_hat = mean_r / std_r
+    z_vals = (returns - mean_r) / std_pop
+    g3 = float(np.mean(z_vals**3))
+    g4 = float(np.mean(z_vals**4))
+    denom = math.sqrt(1.0 - g3 * sr_hat + ((g4 - 1.0) / 4.0) * sr_hat**2)
+    z_psr = sr_hat * math.sqrt(len(returns) - 1) / denom
+    expected_psr = 0.5 * (1.0 + math.erf(z_psr / math.sqrt(2.0)))
+
+    assert dsr == pytest.approx(expected_psr)
+    assert dsr_with_var == pytest.approx(expected_psr)
+
+    # Small-N bimodal series preserves Pearson's inequality (gamma_4 >= 1).
+    bimodal_dsr = calculate_deflated_sharpe_ratio(
+        np.array([0.1, 0.11, 0.1, 0.11]), n_trials=1
+    )
+    assert math.isfinite(bimodal_dsr)
+    assert bimodal_dsr == pytest.approx(1.0)
+
+
+def test_calculate_deflated_sharpe_ratio_degenerate_and_invalid_inputs() -> None:
+    """Verify degenerate series return NaN and invalid args raise ValueError."""
+    assert math.isnan(calculate_deflated_sharpe_ratio([], n_trials=1))
+    assert math.isnan(calculate_deflated_sharpe_ratio([0.01, 0.02], n_trials=1))
+    assert math.isnan(
+        calculate_deflated_sharpe_ratio([0.01, float("nan"), float("inf")], n_trials=1)
+    )
+    assert math.isnan(calculate_deflated_sharpe_ratio([0.01, 0.01, 0.01], n_trials=5))
+
+    # Non-finite values are filtered before computing DSR on valid remainder.
+    valid = [0.01, -0.005, 0.02, 0.008, -0.003]
+    padded = [float("nan"), *valid, float("inf")]
+    assert calculate_deflated_sharpe_ratio(padded, n_trials=5) == pytest.approx(
+        calculate_deflated_sharpe_ratio(valid, n_trials=5)
+    )
+
+    with pytest.raises(ValueError, match="n_trials"):
+        calculate_deflated_sharpe_ratio(valid, n_trials=0)
+    with pytest.raises(ValueError, match="n_trials"):
+        calculate_deflated_sharpe_ratio(valid, n_trials=-2)
+    with pytest.raises(ValueError, match="n_trials"):
+        calculate_deflated_sharpe_ratio(valid, n_trials=True)
+    with pytest.raises(ValueError, match="annualisation_factor"):
+        calculate_deflated_sharpe_ratio(valid, n_trials=1, annualisation_factor=0.0)
+    with pytest.raises(ValueError, match="annualisation_factor"):
+        calculate_deflated_sharpe_ratio(valid, n_trials=1, annualisation_factor=-252.0)
+    with pytest.raises(ValueError, match="risk_free_rate_annual"):
+        calculate_deflated_sharpe_ratio(valid, n_trials=1, risk_free_rate_annual=-1.0)
