@@ -561,7 +561,8 @@ def test_benchmark_metrics_cross_calendar_with_prior_date_and_bankruptcy() -> No
 
 def test_benchmark_metrics_cross_calendar_exchange_holidays() -> None:
     """Verify LSE vs US holiday divergence preserves full shared span returns."""
-    # LSE open on Wed (US holiday), closed on Mon next week (UK bank holiday).
+    # LSE trades on Fri 2020-07-03 while US markets are closed for
+    # Independence Day.
     lse_dates = [
         datetime.date(2020, 7, 1),  # Wed
         datetime.date(2020, 7, 2),  # Thu
@@ -672,3 +673,98 @@ def test_benchmark_metrics_leading_invalid_strategy_return_with_prior_date(
     assert metrics["Strategy Aligned Total Return"] == pytest.approx(expected_total)
     assert metrics["Benchmark Total Return"] == pytest.approx(expected_total)
     assert metrics["Excess Return"] == pytest.approx(0.0)
+
+
+def test_benchmark_metrics_duplicate_dates_do_not_fan_out_observations() -> None:
+    """Verify joining effective span returns by _row_id prevents date fan-out."""
+    strategy_results = pl.DataFrame(
+        {
+            "Date": [
+                datetime.date(2020, 1, 1),
+                datetime.date(2020, 1, 2),
+                datetime.date(2020, 1, 2),
+                datetime.date(2020, 1, 3),
+            ],
+            "strategy_returns": [0.0, 0.02, 0.01, 0.03],
+        }
+    )
+    benchmark_data = pl.DataFrame(
+        {
+            "Date": [
+                datetime.date(2020, 1, 1),
+                datetime.date(2020, 1, 2),
+                datetime.date(2020, 1, 3),
+            ],
+            "Close": [100.0, 101.0, 103.02],
+        }
+    )
+
+    metrics = calculate_benchmark_relative_metrics(strategy_results, benchmark_data)
+
+    # Matched daily intervals are row 1 (1/2, prev 1/1) and row 3 (1/3, prev 1/2).
+    # Row 2 (1/2, prev 1/2) must not fan out row 1 during the effective join.
+    matched_strategy = np.array([0.02, 0.03])
+    matched_benchmark = np.array([0.01, 0.02])
+    expected_beta = float(np.cov(matched_strategy, matched_benchmark)[0, 1]) / float(
+        np.var(matched_benchmark, ddof=1)
+    )
+    expected_alpha = float(
+        (np.mean(matched_strategy) - expected_beta * np.mean(matched_benchmark))
+        * TRADING_DAYS_PER_YEAR
+    )
+    expected_strategy_total = (1.02 * 1.01 * 1.03) - 1.0
+    expected_benchmark_total = 103.02 / 100.0 - 1.0
+
+    assert metrics["Benchmark Observations"] == 2
+    assert metrics["Beta"] == pytest.approx(expected_beta)
+    assert metrics["Alpha"] == pytest.approx(expected_alpha)
+    assert metrics["Strategy Aligned Total Return"] == pytest.approx(
+        expected_strategy_total
+    )
+    assert metrics["Benchmark Total Return"] == pytest.approx(expected_benchmark_total)
+    assert metrics["Excess Return"] == pytest.approx(
+        expected_strategy_total - expected_benchmark_total
+    )
+
+    # Degenerate duplicate-date inputs still return undefined metrics cleanly.
+    single_date_metrics = calculate_benchmark_relative_metrics(
+        pl.DataFrame(
+            {
+                "Date": [datetime.date(2020, 1, 1)] * 3,
+                "strategy_returns": [0.0, 0.01, 0.02],
+            }
+        ),
+        pl.DataFrame(
+            {
+                "Date": [datetime.date(2020, 1, 1)] * 2,
+                "Close": [100.0, 101.0],
+            }
+        ),
+    )
+    assert math.isnan(single_date_metrics["Strategy Aligned Total Return"])
+    assert math.isnan(single_date_metrics["Beta"])
+
+    boundary_dup_metrics = calculate_benchmark_relative_metrics(
+        pl.DataFrame(
+            {
+                "Date": [
+                    datetime.date(2020, 1, 1),
+                    datetime.date(2020, 1, 1),
+                    datetime.date(2020, 1, 2),
+                ],
+                "strategy_returns": [0.0, 0.01, 0.02],
+            }
+        ),
+        pl.DataFrame(
+            {
+                "Date": [
+                    datetime.date(2020, 1, 1),
+                    datetime.date(2020, 1, 1),
+                    datetime.date(2020, 1, 2),
+                ],
+                "Close": [100.0, 101.0, 103.02],
+            }
+        ),
+    )
+    assert math.isnan(boundary_dup_metrics["Beta"])
+    assert boundary_dup_metrics["Benchmark Observations"] == 1

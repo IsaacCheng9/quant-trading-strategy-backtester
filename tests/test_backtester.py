@@ -1572,3 +1572,71 @@ def test_unfrozen_post_bankruptcy_results_ignored_by_ledger_and_metrics() -> Non
     assert metrics["Trade Events"] == 1.0
     assert metrics["Sharpe Ratio"] < 0.0
     assert metrics["Sortino Ratio"] < 0.0
+
+
+def test_null_row_zero_position_change_is_not_treated_as_bankruptcy() -> None:
+    """Verify unfilled signal.diff() null on row 0 does not freeze row 1."""
+
+    class UnfilledDiffStrategy(BaseStrategy):
+        """Custom strategy leaving row-0 position_change as null."""
+
+        def __init__(self, params: dict[str, Any]) -> None:
+            super().__init__(params)
+
+        def generate_signals(self, data: pl.DataFrame) -> pl.DataFrame:
+            signals = pl.Series("signal", self.params["signals"], dtype=pl.Float64)
+            return data.select([pl.col("Date"), pl.col("Close")]).with_columns(
+                [
+                    signals,
+                    signals.diff().alias("position_change"),
+                ]
+            )
+
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(6)]
+    # Row 0 leaves position_change=None -> cumulative_returns[0]=None.
+    # Row 1 enters long; row 2 gains +10%; row 3 flips short; row 4 jumps
+    # +150% (wipeout); row 5 attempts a zombie signal that must freeze.
+    data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": [100.0, 100.0, 110.0, 110.0, 275.0, 200.0],
+        }
+    )
+    strategy = UnfilledDiffStrategy({"signals": [0.0, 1.0, 1.0, -1.0, -1.0, 1.0]})
+    backtester = Backtester(
+        data,
+        strategy,
+        initial_capital=100_000.0,
+        transaction_cost_bps=10.0,
+        slippage_bps=0.0,
+    )
+
+    results = backtester.run()
+    metrics = backtester.get_performance_metrics()
+    assert metrics is not None
+
+    cost_rate = 10.0 / 10_000
+    assert results["position_change"][0] is None
+    assert results["cumulative_returns"][0] is None
+    # Row 1 must remain active (not frozen due to null prior cumulative return).
+    assert results["signal"].to_list() == [0.0, 1.0, 1.0, -1.0, -1.0, 0.0]
+    assert results["position_change"].to_list()[1:] == pytest.approx(
+        [1.0, 0.0, -2.0, 0.0, 0.0]
+    )
+    assert results["trade_turnover"].to_list()[1:] == pytest.approx(
+        [1.0, 0.0, 2.0, 0.0, 0.0]
+    )
+    assert results["transaction_costs"].to_list()[1:] == pytest.approx(
+        [cost_rate, 0.0, 2.0 * cost_rate, 0.0, 0.0]
+    )
+    assert results["gross_strategy_returns"].to_list() == pytest.approx(
+        [0.0, 0.0, 0.1, 0.0, -1.5, 0.0]
+    )
+    assert results["equity_curve"].to_list()[1] == pytest.approx(
+        100_000.0 * (1.0 - cost_rate)
+    )
+    assert results["equity_curve"].to_list()[4:] == pytest.approx([0.0, 0.0])
+    assert metrics["Trade Events"] == 2.0
+    assert metrics["Total Turnover"] == pytest.approx(3.0)
+    assert metrics["Total Costs"] == pytest.approx(3.0 * cost_rate)
+    assert metrics["Total Return"] == pytest.approx(-1.0)

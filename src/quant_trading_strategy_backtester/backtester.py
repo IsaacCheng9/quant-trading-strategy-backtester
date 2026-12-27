@@ -298,6 +298,17 @@ def _with_cumulative_columns(
     )
 
 
+def _prior_alive_expr() -> pl.Expr:
+    """Return a boolean expression that is False strictly after bankruptcy."""
+    dead = (
+        (pl.col("cumulative_returns").cast(pl.Float64) <= 0.0)
+        .fill_null(False)
+        .cum_max()
+        .shift(1, fill_value=False)
+    )
+    return ~dead
+
+
 def freeze_post_bankruptcy_results(
     results: pl.DataFrame, initial_capital: float
 ) -> pl.DataFrame:
@@ -316,10 +327,10 @@ def freeze_post_bankruptcy_results(
     if result.is_empty():
         return result
 
-    prior_alive = (
-        result["cumulative_returns"].cast(pl.Float64).shift(1, fill_value=1.0) > 0.0
-    )
-    if prior_alive.fill_null(False).all():
+    prior_alive = result.select(_prior_alive_expr().alias("_prior_alive"))[
+        "_prior_alive"
+    ]
+    if prior_alive.all():
         return result
 
     # Freeze post-bankruptcy bars so zero-equity portfolios do not accrue
@@ -651,10 +662,9 @@ class Backtester:
             )
             - 1
         )
-        prior_alive = (
-            self.results["cumulative_returns"].cast(pl.Float64).shift(1, fill_value=1.0)
-            > 0.0
-        )
+        prior_alive = self.results.select(_prior_alive_expr().alias("_prior_alive"))[
+            "_prior_alive"
+        ]
         alive_results = self.results.filter(prior_alive)
         total_costs = float(alive_results["transaction_costs"].cast(pl.Float64).sum())
         total_turnover = float(alive_results["trade_turnover"].cast(pl.Float64).sum())

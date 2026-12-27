@@ -30,7 +30,10 @@ def calculate_benchmark_relative_metrics(
             strategy_results (used to align validation-boundary returns).
 
     Returns:
-        Benchmark-relative metrics aligned on common trading dates.
+        Benchmark-relative metrics dictionary. Strategy Aligned Total Return,
+        Benchmark Total Return, and Excess Return compound over the shared
+        calendar span, whereas Beta, Alpha (annualised alpha), Information
+        Ratio, and Benchmark Observations use matched daily return intervals.
 
     Raises:
         ValueError: If required columns are missing.
@@ -62,6 +65,7 @@ def calculate_benchmark_relative_metrics(
         )
         .drop_nulls(["Date"])
         .sort("Date")
+        .with_row_index("_row_id")
         .with_columns(strategy_previous_date.alias("strategy_previous_date"))
     )
     benchmark_prices = (
@@ -132,8 +136,6 @@ def calculate_benchmark_relative_metrics(
         .join(valid_benchmark.select("Date"), on="Date", how="inner")
         .sort("Date")
     )
-    if shared_dates.is_empty() or valid_shared_dates.is_empty():
-        return _undefined_metrics(aligned_returns.height)
 
     first_shared_date: datetime.date = shared_dates["Date"][0]
     last_shared_date: datetime.date = valid_shared_dates["Date"][-1]
@@ -168,7 +170,7 @@ def calculate_benchmark_relative_metrics(
     span_prior_alive = np.concatenate(([True], span_strategy_growth[:-1] > 0.0))
     span_effective_df = pl.DataFrame(
         {
-            "Date": span_strategy_df["Date"],
+            "_row_id": span_strategy_df["_row_id"],
             "effective_strategy_returns": np.where(
                 span_prior_alive, np.maximum(span_strategy_returns, -1.0), 0.0
             ),
@@ -186,8 +188,10 @@ def calculate_benchmark_relative_metrics(
     excess_return = strategy_total_return - benchmark_total_return
 
     aligned_effective = aligned_returns.join(
-        span_effective_df, on="Date", how="inner"
-    ).sort("Date")
+        span_effective_df.select(["_row_id", "effective_strategy_returns"]),
+        on="_row_id",
+        how="inner",
+    ).sort(["Date", "_row_id"])
     if aligned_effective.height < 2:
         return _undefined_metrics(aligned_effective.height)
 
