@@ -656,7 +656,6 @@ def score_optimisation_returns(
     strategy_returns: np.ndarray,
     *,
     cumulative_returns: np.ndarray | None = None,
-    null_mask: np.ndarray | None = None,
     risk_free_return_rate_annual: float = 0.0,
     include_initial_period: bool = False,
 ) -> dict[str, float]:
@@ -671,8 +670,6 @@ def score_optimisation_returns(
             any Polars nulls encoded as NaN).
         cumulative_returns: Optional precomputed cumulative growth array. When
             omitted, computed from ``strategy_returns``.
-        null_mask: Optional boolean mask marking originally null return rows
-            when ``cumulative_returns`` is omitted.
         risk_free_return_rate_annual: Annualised risk-free rate.
         include_initial_period: Whether row 0 is included in Sharpe risk
             statistics.
@@ -686,20 +683,11 @@ def score_optimisation_returns(
 
     if cumulative_returns is None:
         growth = np.maximum(1.0 + strategy_returns, 0.0)
-        if null_mask is not None and null_mask.any():
-            cum_arr = np.cumprod(np.where(null_mask, 1.0, growth))
-            total_return = (
-                float("nan") if bool(null_mask[-1]) else float(cum_arr[-1]) - 1.0
-            )
-            dead_now = (cum_arr <= 0.0) & ~null_mask
-        else:
-            cum_arr = np.cumprod(growth)
-            total_return = float(cum_arr[-1]) - 1.0
-            dead_now = cum_arr <= 0.0
+        cum_arr = np.cumprod(growth)
     else:
         cum_arr = cumulative_returns
-        total_return = float(cum_arr[-1]) - 1.0
-        dead_now = cum_arr <= 0.0
+    total_return = float(cum_arr[-1]) - 1.0
+    dead_now = cum_arr <= 0.0
 
     eff = np.maximum(strategy_returns, -1.0)
     if dead_now.any():
@@ -743,8 +731,8 @@ def score_optimisation_returns(
 
 
 def _simulate_single_asset_net_returns(
-    signals: Sequence[float],
-    position_changes: Sequence[float],
+    signals: Sequence[float | None],
+    position_changes: Sequence[float | None],
     asset_returns: Sequence[float | None],
     cost_rate: float,
     n_rows: int,
@@ -766,7 +754,7 @@ def _simulate_single_asset_net_returns(
             break
 
         s_val = signals[idx]
-        raw_signal = s_val if isfinite(s_val) else None
+        raw_signal = s_val if s_val is not None and isfinite(s_val) else None
         is_initial_position = not has_initialised_position and raw_signal is not None
         if is_initial_position:
             has_initialised_position = True
@@ -822,7 +810,11 @@ def _simulate_single_asset_net_returns(
         else:
             pre_weight = prev_weight
 
-        pos_change_val = pos_change_raw if isfinite(pos_change_raw) else 0.0
+        pos_change_val = (
+            pos_change_raw
+            if pos_change_raw is not None and isfinite(pos_change_raw)
+            else 0.0
+        )
         if pos_change_val != 0.0:
             is_trade = True
             turnover = abs(target_weight - pre_weight)
@@ -860,10 +852,10 @@ def _simulate_single_asset_net_returns(
 
 
 def _simulate_pairs_net_returns(
-    leg_1_weights: Sequence[float],
-    leg_2_weights: Sequence[float],
-    leg_1_weight_changes: Sequence[float],
-    leg_2_weight_changes: Sequence[float],
+    leg_1_weights: Sequence[float | None],
+    leg_2_weights: Sequence[float | None],
+    leg_1_weight_changes: Sequence[float | None],
+    leg_2_weight_changes: Sequence[float | None],
     asset_1_returns: Sequence[float | None],
     asset_2_returns: Sequence[float | None],
     cost_rate: float,
@@ -888,17 +880,17 @@ def _simulate_pairs_net_returns(
 
         w1_val = leg_1_weights[idx]
         w2_val = leg_2_weights[idx]
-        w1_ok = isfinite(w1_val)
-        w2_ok = isfinite(w2_val)
-        if not has_initialised_position and (not w1_ok or not w2_ok):
+        raw_w1 = w1_val if w1_val is not None and isfinite(w1_val) else None
+        raw_w2 = w2_val if w2_val is not None and isfinite(w2_val) else None
+        if not has_initialised_position and (raw_w1 is None or raw_w2 is None):
             is_initial_position = False
             target_w1 = 0.0
             target_w2 = 0.0
         else:
             is_initial_position = not has_initialised_position
             has_initialised_position = True
-            target_w1 = w1_val if w1_ok else 0.0
-            target_w2 = w2_val if w2_ok else 0.0
+            target_w1 = 0.0 if raw_w1 is None else raw_w1
+            target_w2 = 0.0 if raw_w2 is None else raw_w2
 
         prev_w1 = leg_1_value / equity
         prev_w2 = leg_2_value / equity
@@ -974,8 +966,8 @@ def _simulate_pairs_net_returns(
 
         raw_chg_1 = leg_1_weight_changes[idx]
         raw_chg_2 = leg_2_weight_changes[idx]
-        chg_1 = raw_chg_1 if isfinite(raw_chg_1) else 0.0
-        chg_2 = raw_chg_2 if isfinite(raw_chg_2) else 0.0
+        chg_1 = raw_chg_1 if raw_chg_1 is not None and isfinite(raw_chg_1) else 0.0
+        chg_2 = raw_chg_2 if raw_chg_2 is not None and isfinite(raw_chg_2) else 0.0
         if chg_1 != 0.0 or chg_2 != 0.0:
             is_trade = True
             turnover = abs(target_w1 - pre_w1) + abs(target_w2 - pre_w2)
@@ -1073,8 +1065,8 @@ def score_binary_long_only_signals(
 
 
 def score_single_asset_signals(
-    signals: Sequence[float],
-    position_changes: Sequence[float],
+    signals: Sequence[float | None],
+    position_changes: Sequence[float | None],
     precomputed: PrecomputedSingleAssetReturns,
     cost_rate: float,
     *,
@@ -1106,10 +1098,10 @@ def score_single_asset_signals(
 
 
 def score_pairs_signals(
-    leg_1_weights: Sequence[float],
-    leg_2_weights: Sequence[float],
-    leg_1_weight_changes: Sequence[float],
-    leg_2_weight_changes: Sequence[float],
+    leg_1_weights: Sequence[float | None],
+    leg_2_weights: Sequence[float | None],
+    leg_1_weight_changes: Sequence[float | None],
+    leg_2_weight_changes: Sequence[float | None],
     precomputed: PrecomputedPairsAssetReturns,
     cost_rate: float,
     *,

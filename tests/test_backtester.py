@@ -3430,3 +3430,125 @@ def test_fast_signal_scorers_insolvent_bankrupt_and_non_finite_parity() -> None:
         _assert_metrics_match(
             trade_pairs_actual, trade_pairs_bt.get_performance_metrics()
         )
+
+
+def test_fast_signal_scorers_handle_none_warmup_entries_with_backtester_parity() -> (
+    None
+):
+    """Verify None warm-up entries match Backtester on single-asset and pairs."""
+
+    class NullWarmupSingleStrategy(BaseStrategy):
+        """Emit predetermined single-asset signals and changes with None warm-up."""
+
+        def __init__(self, params: dict[str, Any]) -> None:
+            super().__init__(params)
+            self.signals: list[float | None] = params["signals"]
+            self.changes: list[float | None] = params["changes"]
+
+        def generate_signals(self, data: pl.DataFrame) -> pl.DataFrame:
+            return data.select([pl.col("Date"), pl.col("Close")]).with_columns(
+                [
+                    pl.Series("signal", self.signals, dtype=pl.Float64),
+                    pl.Series("position_change", self.changes, dtype=pl.Float64),
+                ]
+            )
+
+    class NullWarmupPairsStrategy(BaseStrategy):
+        """Emit predetermined pairs weights and changes with None warm-up."""
+
+        def __init__(self, params: dict[str, Any]) -> None:
+            super().__init__(params)
+            self.signals: list[float | None] = params["signals"]
+            self.w1: list[float | None] = params["w1"]
+            self.w2: list[float | None] = params["w2"]
+            self.dw1: list[float | None] = params["dw1"]
+            self.dw2: list[float | None] = params["dw2"]
+
+        def generate_signals(self, data: pl.DataFrame) -> pl.DataFrame:
+            return data.select(
+                [pl.col("Date"), pl.col("Close_1"), pl.col("Close_2")]
+            ).with_columns(
+                [
+                    pl.Series("signal", self.signals, dtype=pl.Float64),
+                    pl.Series("leg_1_weight", self.w1, dtype=pl.Float64),
+                    pl.Series("leg_2_weight", self.w2, dtype=pl.Float64),
+                    pl.Series("leg_1_weight_change", self.dw1, dtype=pl.Float64),
+                    pl.Series("leg_2_weight_change", self.dw2, dtype=pl.Float64),
+                    pl.Series("position_change", self.dw1, dtype=pl.Float64),
+                ]
+            )
+
+    dates = [datetime.date(2021, 5, 1) + datetime.timedelta(days=i) for i in range(6)]
+    cost_bps = 10.0
+    slip_bps = 5.0
+    cost_rate = (cost_bps + slip_bps) / 10_000
+
+    single_df = pl.DataFrame(
+        {"Date": dates, "Close": [90.0, 100.0, 110.0, 105.0, 115.0, 120.0]}
+    )
+    pre_single = precompute_single_asset_returns(single_df)
+
+    # Both single-bar None on signal+change and multi-bar None warm-up on signal.
+    for sigs, chgs in (
+        ([None, 1.0, 1.0, 1.0, 0.0, 0.0], [None, 0.0, 0.0, 0.0, -1.0, 0.0]),
+        ([None, None, -1.0, -1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+    ):
+        strat = NullWarmupSingleStrategy({"signals": sigs, "changes": chgs})
+        bt = Backtester(
+            single_df,
+            strat,
+            transaction_cost_bps=cost_bps,
+            slippage_bps=slip_bps,
+        )
+        bt.run()
+        expected = bt.get_performance_metrics()
+        actual = score_single_asset_signals(sigs, chgs, pre_single, cost_rate)
+        assert expected is not None
+        assert actual["Total Return"] == pytest.approx(expected["Total Return"])
+        assert actual["Sharpe Ratio"] == pytest.approx(expected["Sharpe Ratio"])
+
+    pair_df = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close_1": [90.0, 100.0, 112.0, 108.0, 118.0, 122.0],
+            "Close_2": [100.0, 100.0, 102.0, 105.0, 103.0, 104.0],
+        }
+    )
+    pre_pairs = precompute_pairs_asset_returns(pair_df)
+
+    # Both full-leg None warm-up and partial-leg None warm-up match Backtester.
+    for w1, w2, dw1, dw2 in (
+        (
+            [None, 0.5, 0.5, 0.5, 0.0, 0.0],
+            [None, -0.5, -0.5, -0.5, 0.0, 0.0],
+            [None, 0.0, 0.0, 0.0, -0.5, 0.0],
+            [None, 0.0, 0.0, 0.0, 0.5, 0.0],
+        ),
+        (
+            [0.5, 0.5, 0.5, 0.5, 0.0, 0.0],
+            [None, -0.5, -0.5, -0.5, 0.0, 0.0],
+            [None, 0.0, 0.0, 0.0, -0.5, 0.0],
+            [None, 0.0, 0.0, 0.0, 0.5, 0.0],
+        ),
+    ):
+        p_strat = NullWarmupPairsStrategy(
+            {
+                "signals": [None, 1.0, 1.0, 1.0, 0.0, 0.0],
+                "w1": w1,
+                "w2": w2,
+                "dw1": dw1,
+                "dw2": dw2,
+            }
+        )
+        p_bt = Backtester(
+            pair_df,
+            p_strat,
+            transaction_cost_bps=cost_bps,
+            slippage_bps=slip_bps,
+        )
+        p_bt.run()
+        p_expected = p_bt.get_performance_metrics()
+        p_actual = score_pairs_signals(w1, w2, dw1, dw2, pre_pairs, cost_rate)
+        assert p_expected is not None
+        assert p_actual["Total Return"] == pytest.approx(p_expected["Total Return"])
+        assert p_actual["Sharpe Ratio"] == pytest.approx(p_expected["Sharpe Ratio"])
