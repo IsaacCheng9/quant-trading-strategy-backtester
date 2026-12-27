@@ -15,6 +15,8 @@ from quant_trading_strategy_backtester.backtester import (
     TRADING_DAYS_PER_YEAR,
     Backtester,
     build_trade_ledger,
+    simulate_pairs_positions,
+    simulate_single_asset_positions,
 )
 from quant_trading_strategy_backtester.models import StrategyModel
 from quant_trading_strategy_backtester.storage import InMemoryStrategyStore
@@ -454,15 +456,16 @@ def test_transaction_costs_reduce_returns():
     )
 
     # There are 2 position changes (entry on day 2, exit on day 5),
-    # each costing 15bps = 0.0015. Verify the cost is deducted on
-    # those days only.
+    # each costing 15bps = 0.0015 of traded post-move notional, converted
+    # to start-of-bar equity units via (1 + gross_return).
     cost_per_trade = 15.0 / 10_000
+    gross_returns = results_with_costs["gross_strategy_returns"].to_list()
     returns_no = results_no_costs["strategy_returns"].to_list()
     returns_with = results_with_costs["strategy_returns"].to_list()
 
     for i in range(len(returns_no)):
-        position_change = abs(results_with_costs["position_change"][i])
-        expected_diff = position_change * cost_per_trade
+        turnover = abs(results_with_costs["trade_turnover"][i])
+        expected_diff = max(1.0 + gross_returns[i], 0.0) * turnover * cost_per_trade
         actual_diff = returns_no[i] - returns_with[i]
         assert abs(actual_diff - expected_diff) < 1e-10, (
             f"Day {i + 1}: expected cost deduction {expected_diff}, got {actual_diff}"
@@ -495,11 +498,12 @@ def test_backtester_reports_cost_attribution_metrics():
     assert results["gross_strategy_returns"].to_list() == pytest.approx(
         [0.0, 0.0, 0.1, 0.1]
     )
+    # Day 4 exits after a +10% move, so start-of-bar exit cost is 1.1 * 0.0015.
     assert results["transaction_costs"].to_list() == pytest.approx(
-        [0.0, 0.0015, 0.0, 0.0015]
+        [0.0, 0.0015, 0.0, 0.00165]
     )
     assert metrics["Gross Total Return"] > metrics["Total Return"]
-    assert metrics["Total Costs"] == pytest.approx(0.003)
+    assert metrics["Total Costs"] == pytest.approx(0.00315)
     assert metrics["Cost Drag"] > 0
     assert metrics["Trade Events"] == 2
     assert metrics["Total Turnover"] == 2
@@ -842,7 +846,8 @@ def test_trade_ledger_records_single_asset_entries_and_exits():
         "Strategy signal changed",
         "Strategy signal changed",
     ]
-    assert ledger["Transaction Costs"].to_list() == pytest.approx([0.0015, 0.0015])
+    # Day 4 exits after a +10% move, so start-of-bar exit cost is 1.1 * 0.0015.
+    assert ledger["Transaction Costs"].to_list() == pytest.approx([0.0015, 0.00165])
     assert ledger["Holding Period Days"].to_list() == [None, 2]
 
 
@@ -1753,7 +1758,8 @@ def test_single_asset_short_path_independent_breakeven_and_drifted_turnover() ->
     )
     assert metrics_zero["Total Return"] == pytest.approx(0.0)
 
-    # Exiting at 150 (after drifting to w_pre = -3.0) charges turnover of 3.0.
+    # Exiting at 150 (after drifting to w_pre = -3.0 on a -37.5% bar) charges
+    # turnover 3.0 and start-of-bar cost (1 - 0.375) * 3.0 * cost_rate.
     exit_data = data.head(4)
     exit_strategy = MockHoldingStrategy({"signals": [0.0, -1.0, -1.0, 0.0]})
     bt_exit = Backtester(
@@ -1763,7 +1769,10 @@ def test_single_asset_short_path_independent_breakeven_and_drifted_turnover() ->
     cost_rate = 15.0 / 10_000
     assert res_exit["trade_turnover"].to_list() == pytest.approx([0.0, 1.0, 0.0, 3.0])
     assert res_exit["transaction_costs"].to_list() == pytest.approx(
-        [0.0, cost_rate, 0.0, 3.0 * cost_rate]
+        [0.0, cost_rate, 0.0, (1.0 - 0.375) * 3.0 * cost_rate]
+    )
+    assert res_exit["strategy_returns"].to_list() == pytest.approx(
+        (res_exit["gross_strategy_returns"] - res_exit["transaction_costs"]).to_list()
     )
 
     # Flipping short -> long at 150 charges drifted flip turnover |1 - (-3)| = 4.
@@ -1860,7 +1869,10 @@ def test_pairs_fixed_share_path_independent_pnl_and_drifted_exit_turnover() -> N
     )
 
     # Pre-exit drifted weights on day 4: w1=0.78/1.26, w2=-0.32/1.26.
+    # Start-of-bar equity on day 4 is 0.98 and post-move equity is 1.26, so
+    # start-of-bar exit cost is (1.26 / 0.98) * expected_exit_turnover * cost.
     expected_exit_turnover = (0.78 + 0.32) / 1.26
+    expected_exit_gross = 1.26 / 0.98 - 1.0
     cost_rate = 15.0 / 10_000
     bt_cost = Backtester(data, strategy, transaction_cost_bps=10.0, slippage_bps=5.0)
     res_cost = bt_cost.run()
@@ -1871,7 +1883,16 @@ def test_pairs_fixed_share_path_independent_pnl_and_drifted_exit_turnover() -> N
         [0.0, 1.0, 0.0, 0.0, expected_exit_turnover]
     )
     assert res_cost["transaction_costs"].to_list() == pytest.approx(
-        [0.0, cost_rate, 0.0, 0.0, expected_exit_turnover * cost_rate]
+        [
+            0.0,
+            cost_rate,
+            0.0,
+            0.0,
+            (1.0 + expected_exit_gross) * expected_exit_turnover * cost_rate,
+        ]
+    )
+    assert res_cost["strategy_returns"].to_list() == pytest.approx(
+        (res_cost["gross_strategy_returns"] - res_cost["transaction_costs"]).to_list()
     )
 
 
@@ -1989,3 +2010,338 @@ def test_fixed_share_non_finite_returns_while_holding_preserve_finite_state() ->
     )
     assert all(math.isfinite(float(val)) for val in pairs_res["equity_curve"].to_list())
     assert pairs_res["gross_strategy_returns"][4] == pytest.approx(0.05)
+
+
+def test_multistep_and_float32_exact_wipeouts_hit_bankruptcy_without_resurrection() -> (
+    None
+):
+    """Verify multi-step Float64/Float32 exact wipeouts never resurrect."""
+    # Float64 Mean Reversion multi-step short reaching exact 2x at bar 5.
+    closes_f64 = [90.0, 90.0, 100.0, 100.01, 199.99, 200.0, 150.0]
+    dates_f64 = [
+        datetime.date(2020, 1, 1) + datetime.timedelta(days=i)
+        for i in range(len(closes_f64))
+    ]
+    data_f64 = pl.DataFrame({"Date": dates_f64, "Close": closes_f64})
+    res_f64 = Backtester(
+        data_f64,
+        MeanReversionStrategy({"window": 3, "std_dev": 0.5}),
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    ).run()
+    assert res_f64["equity_curve"][5] == pytest.approx(0.0)
+    assert res_f64["equity_curve"][6] == pytest.approx(0.0)
+    assert res_f64["effective_weight"][5] == pytest.approx(0.0)
+    assert res_f64["effective_weight"][6] == pytest.approx(0.0)
+
+    # Float32 Mean Reversion multi-step short reaching exact 2x at bar 4.
+    closes_f32 = pl.Series([90.0, 90.0, 100.0, 170.0, 200.0, 150.0], dtype=pl.Float32)
+    dates_f32 = [
+        datetime.date(2020, 1, 1) + datetime.timedelta(days=i)
+        for i in range(len(closes_f32))
+    ]
+    data_f32 = pl.DataFrame({"Date": dates_f32, "Close": closes_f32})
+    res_f32 = Backtester(
+        data_f32,
+        MeanReversionStrategy({"window": 3, "std_dev": 0.5}),
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    ).run()
+    assert res_f32["equity_curve"][4] == pytest.approx(0.0)
+    assert res_f32["equity_curve"][5] == pytest.approx(0.0)
+    assert res_f32["effective_weight"][4] == pytest.approx(0.0)
+    assert res_f32["effective_weight"][5] == pytest.approx(0.0)
+
+    # Single-asset linear 100 -> 200 across 1..500 steps (including 318).
+    for n_steps in (1, 17, 100, 318, 500):
+        prices = [100.0 + 100.0 * k / n_steps for k in range(n_steps + 1)] + [150.0]
+        rets = [None] + [
+            (prices[i] - prices[i - 1]) / prices[i - 1] for i in range(1, len(prices))
+        ]
+        res_lin = simulate_single_asset_positions(
+            [-1.0] * len(prices),
+            [0.0] * len(prices),
+            rets,
+            0.0,
+            initial_effective_weight=-1.0,
+        )
+        assert res_lin.gross_strategy_returns[-2] <= -1.0
+        assert res_lin.effective_weight[-2] == 0.0
+        assert res_lin.gross_strategy_returns[-1] == 0.0
+        assert res_lin.effective_weight[-1] == 0.0
+
+    # Pairs exact wipeout: w1=0.5, w2=-0.5 with Close_2 [100, 299.999, 300, 200].
+    pair_dates = [
+        datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(5)
+    ]
+    pair_data = pl.DataFrame(
+        {
+            "Date": pair_dates,
+            "Close_1": [100.0, 100.0, 100.0, 100.0, 100.0],
+            "Close_2": [100.0, 100.0, 299.999, 300.0, 200.0],
+        }
+    )
+    pair_res = Backtester(
+        pair_data,
+        MockPairsWeightedStrategy(
+            {
+                "signals": [0.0, 1.0, 1.0, 1.0, 1.0],
+                "leg_1_weights": [0.0, 0.5, 0.5, 0.5, 0.5],
+                "leg_2_weights": [0.0, -0.5, -0.5, -0.5, -0.5],
+            }
+        ),
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    ).run()
+    assert pair_res["equity_curve"][3] == pytest.approx(0.0)
+    assert pair_res["equity_curve"][4] == pytest.approx(0.0)
+    assert pair_res["effective_leg_1_weight"][3] == pytest.approx(0.0)
+    assert pair_res["effective_leg_2_weight"][3] == pytest.approx(0.0)
+
+    # Pairs linear 100 -> 300 across multiple step counts (including 355).
+    for n_steps in (1, 25, 100, 355, 500):
+        p2 = [100.0 + 200.0 * k / n_steps for k in range(n_steps + 1)] + [200.0]
+        r1 = [None] + [0.0] * (len(p2) - 1)
+        r2 = [None] + [(p2[i] - p2[i - 1]) / p2[i - 1] for i in range(1, len(p2))]
+        res_pair_lin = simulate_pairs_positions(
+            [0.5] * len(p2),
+            [-0.5] * len(p2),
+            [0.0] * len(p2),
+            [0.0] * len(p2),
+            r1,
+            r2,
+            0.0,
+            initial_effective_weights=(0.5, -0.5),
+        )
+        assert res_pair_lin.gross_strategy_returns[-2] <= -1.0
+        assert res_pair_lin.effective_leg_1_weight[-2] == 0.0
+        assert res_pair_lin.effective_leg_2_weight[-2] == 0.0
+        assert res_pair_lin.gross_strategy_returns[-1] == 0.0
+
+    # Near-miss 199.999999 must stay solvent and recover on a subsequent drop.
+    near_miss_dates = [
+        datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(5)
+    ]
+    near_miss_data = pl.DataFrame(
+        {
+            "Date": near_miss_dates,
+            "Close": [100.0, 100.0, 199.99, 199.999999, 150.0],
+        }
+    )
+    near_miss_res = Backtester(
+        near_miss_data,
+        MockHoldingStrategy({"signals": [0.0, -1.0, -1.0, -1.0, -1.0]}),
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    ).run()
+    assert near_miss_res["equity_curve"][3] > 0.0
+    assert near_miss_res["effective_weight"][3] < 0.0
+    assert near_miss_res["equity_curve"][4] == pytest.approx(50_000.0)
+
+
+def test_exit_costs_are_path_independent_and_avoid_false_bankruptcy() -> None:
+    """Verify trade costs scale by post-move equity consistently across paths."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(6)]
+    params = {"window": 3, "std_dev": 0.5}
+    path_a = pl.DataFrame(
+        {"Date": dates, "Close": [90.0, 90.0, 100.0, 150.0, 175.0, 155.0]}
+    )
+    path_b = pl.DataFrame(
+        {"Date": dates, "Close": [90.0, 90.0, 100.0, 155.0, 155.0, 155.0]}
+    )
+
+    res_a = Backtester(
+        path_a,
+        MeanReversionStrategy(params),
+        initial_capital=100_000.0,
+        transaction_cost_bps=10.0,
+        slippage_bps=0.0,
+    ).run()
+    res_b = Backtester(
+        path_b,
+        MeanReversionStrategy(params),
+        initial_capital=100_000.0,
+        transaction_cost_bps=10.0,
+        slippage_bps=0.0,
+    ).run()
+
+    assert res_a["equity_curve"][-1] == pytest.approx(44_800.155)
+    assert res_b["equity_curve"][-1] == pytest.approx(44_800.155)
+    exit_fee_a = float(res_a["equity_curve"][4]) * float(res_a["transaction_costs"][5])
+    exit_fee_b = float(res_b["equity_curve"][4]) * float(res_b["transaction_costs"][5])
+    assert exit_fee_a == pytest.approx(154.845)
+    assert exit_fee_b == pytest.approx(154.845)
+
+    # Surviving short exit near wipeout: 100 -> 199 -> 199.5 at 15 bps retains
+    # positive equity (0.0020075 unit equity, net_ret = -0.79925).
+    surv_res = simulate_single_asset_positions(
+        [-1.0, -1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [None, 0.99, 0.5 / 199.0],
+        15.0 / 10_000,
+        initial_effective_weight=-1.0,
+    )
+    assert surv_res.strategy_returns[2] == pytest.approx(-0.79925)
+    unit_equity = (1.0 + float(surv_res.strategy_returns[1] or 0.0)) * (
+        1.0 + float(surv_res.strategy_returns[2] or 0.0)
+    )
+    assert unit_equity == pytest.approx(0.0020075)
+
+    # Pairs trade-bar cost consistency across different intermediate paths with
+    # identical entry (100, 100) and exit (130, 80) prices.
+    pair_dates = [
+        datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(5)
+    ]
+    pair_strategy = MockPairsWeightedStrategy(
+        {
+            "signals": [0.0, 1.0, 1.0, 1.0, 0.0],
+            "leg_1_weights": [0.0, 0.6, 0.6, 0.6, 0.0],
+            "leg_2_weights": [0.0, -0.4, -0.4, -0.4, 0.0],
+        }
+    )
+    pair_path_a = pl.DataFrame(
+        {
+            "Date": pair_dates,
+            "Close_1": [100.0, 100.0, 140.0, 85.0, 130.0],
+            "Close_2": [100.0, 100.0, 70.0, 120.0, 80.0],
+        }
+    )
+    pair_path_b = pl.DataFrame(
+        {
+            "Date": pair_dates,
+            "Close_1": [100.0, 100.0, 130.0, 130.0, 130.0],
+            "Close_2": [100.0, 100.0, 80.0, 80.0, 80.0],
+        }
+    )
+    pair_res_a = Backtester(
+        pair_path_a,
+        pair_strategy,
+        initial_capital=100_000.0,
+        transaction_cost_bps=10.0,
+        slippage_bps=5.0,
+    ).run()
+    pair_res_b = Backtester(
+        pair_path_b,
+        pair_strategy,
+        initial_capital=100_000.0,
+        transaction_cost_bps=10.0,
+        slippage_bps=5.0,
+    ).run()
+    assert pair_res_a["equity_curve"][-1] == pytest.approx(
+        pair_res_b["equity_curve"][-1]
+    )
+    pair_fee_a = float(pair_res_a["equity_curve"][3]) * float(
+        pair_res_a["transaction_costs"][4]
+    )
+    pair_fee_b = float(pair_res_b["equity_curve"][3]) * float(
+        pair_res_b["transaction_costs"][4]
+    )
+    assert pair_fee_a == pytest.approx(pair_fee_b)
+
+    # Exact post-cost wipeout dust snaps cleanly to -100% bankruptcy for both
+    # single-asset and pairs trades without leaving positive dust equity.
+    dust_cost_rate = 1.0 - 1e-14
+    single_cost_wipe = simulate_single_asset_positions(
+        [1.0, 0.0, 1.0],
+        [0.0, -1.0, 1.0],
+        [None, 0.0, 0.1],
+        dust_cost_rate,
+        initial_effective_weight=1.0,
+    )
+    assert single_cost_wipe.strategy_returns[1] == -1.0
+    assert single_cost_wipe.effective_weight[1] == 0.0
+    assert single_cost_wipe.strategy_returns[2] == 0.0
+
+    pairs_cost_wipe = simulate_pairs_positions(
+        [0.5, 0.0, 0.5],
+        [-0.5, 0.0, -0.5],
+        [0.0, -0.5, 0.5],
+        [0.0, 0.5, -0.5],
+        [None, 0.0, 0.1],
+        [None, 0.0, 0.0],
+        dust_cost_rate,
+        initial_effective_weights=(0.5, -0.5),
+    )
+    assert pairs_cost_wipe.strategy_returns[1] == -1.0
+    assert pairs_cost_wipe.effective_leg_1_weight[1] == 0.0
+    assert pairs_cost_wipe.strategy_returns[2] == 0.0
+
+
+@pytest.mark.parametrize("freeze_post_bankruptcy", [True, False])
+@pytest.mark.parametrize(
+    ("bar2_signal", "bar2_w1", "bar2_w2", "expected_bar2_turnover"),
+    [
+        (0.0, 0.0, 0.0, 1.0),
+        (-1.0, -0.5, 0.5, 2.0),
+    ],
+)
+def test_pairs_bankruptcy_on_trade_bar_freeze_and_unfrozen_behaviour(
+    freeze_post_bankruptcy: bool,
+    bar2_signal: float,
+    bar2_w1: float,
+    bar2_w2: float,
+    expected_bar2_turnover: float,
+) -> None:
+    """Verify pairs exit/flip on a wipeout bar under frozen and unfrozen modes."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(4)]
+    # Bar 1 enters (+0.5, -0.5). Bar 2 triples Close_2 (100 -> 300, -100% gross
+    # wipeout) while simultaneously exiting or flipping. Bar 3 moves Close_1.
+    data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close_1": [100.0, 100.0, 100.0, 110.0],
+            "Close_2": [100.0, 100.0, 300.0, 300.0],
+        }
+    )
+    strategy = MockPairsWeightedStrategy(
+        {
+            "signals": [0.0, 1.0, bar2_signal, bar2_signal],
+            "leg_1_weights": [0.0, 0.5, bar2_w1, bar2_w1],
+            "leg_2_weights": [0.0, -0.5, bar2_w2, bar2_w2],
+        }
+    )
+    cost_rate = 15.0 / 10_000
+    results = Backtester(
+        data,
+        strategy,
+        transaction_cost_bps=10.0,
+        slippage_bps=5.0,
+    ).run(freeze_post_bankruptcy=freeze_post_bankruptcy)
+
+    # Bar 2 (wipeout + trade): exact -100% gross/net return, zero post-wipeout
+    # cost, zero effective weights, and recorded pre-bankrupt turnover.
+    assert results["gross_strategy_returns"][2] == pytest.approx(-1.0)
+    assert results["strategy_returns"][2] == pytest.approx(-1.0)
+    assert results["effective_leg_1_weight"][2] == pytest.approx(0.0)
+    assert results["effective_leg_2_weight"][2] == pytest.approx(0.0)
+    assert results["pair_turnover"][2] == pytest.approx(expected_bar2_turnover)
+    assert results["transaction_costs"][2] == pytest.approx(0.0)
+
+    # Bar 3: frozen at zero when freeze_post_bankruptcy=True, or reseeded at
+    # target weights when freeze_post_bankruptcy=False.
+    if freeze_post_bankruptcy:
+        assert results["gross_strategy_returns"][3] == pytest.approx(0.0)
+        assert results["strategy_returns"][3] == pytest.approx(0.0)
+        assert results["effective_leg_1_weight"][3] == pytest.approx(0.0)
+        assert results["effective_leg_2_weight"][3] == pytest.approx(0.0)
+        assert results["pair_turnover"][3] == pytest.approx(0.0)
+        assert results["transaction_costs"][3] == pytest.approx(0.0)
+    else:
+        expected_bar3_gross = bar2_w1 * 0.10
+        assert results["gross_strategy_returns"][3] == pytest.approx(
+            expected_bar3_gross
+        )
+        assert results["strategy_returns"][3] == pytest.approx(expected_bar3_gross)
+        assert results["pair_turnover"][3] == pytest.approx(0.0)
+        assert results["transaction_costs"][3] == pytest.approx(0.0)
+        if bar2_w1 == 0.0:
+            assert results["effective_leg_1_weight"][3] == pytest.approx(0.0)
+            assert results["effective_leg_2_weight"][3] == pytest.approx(0.0)
+        else:
+            assert results["effective_leg_1_weight"][3] == pytest.approx(
+                bar2_w1 * 1.10 / (1.0 + expected_bar3_gross)
+            )
+            assert results["effective_leg_2_weight"][3] == pytest.approx(
+                bar2_w2 / (1.0 + expected_bar3_gross)
+            )
+    assert results["transaction_costs"][1] == pytest.approx(cost_rate)

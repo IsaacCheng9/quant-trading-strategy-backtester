@@ -505,6 +505,45 @@ class _SeededStatefulStrategy(BaseStrategy):
         )
 
 
+def _resolve_validation_start_index(
+    context_frame: pl.DataFrame, validation_data: pl.DataFrame
+) -> int:
+    """Resolve the first contiguous context row index at or after validation start.
+
+    Args:
+        context_frame: Full context DataFrame containing a ``Date`` column.
+        validation_data: Validation rows whose start date anchors replay.
+
+    Returns:
+        Zero-based row index into ``context_frame``.
+
+    Raises:
+        ValueError: If no row in ``context_frame`` falls on or after the
+            earliest validation date.
+    """
+    if context_frame.height >= validation_data.height and context_frame.tail(
+        validation_data.height
+    )["Date"].equals(validation_data["Date"]):
+        return context_frame.height - validation_data.height
+
+    validation_start = validation_data.select(pl.col("Date").min()).item()
+    if validation_start is None:
+        raise ValueError("Validation dates produced no backtest results")
+
+    matching_indices = (
+        context_frame.with_row_index("_row_idx")
+        .filter(
+            pl.col("Date")
+            >= pl.lit(validation_start, dtype=context_frame["Date"].dtype)
+        )
+        .select("_row_idx")
+    )
+    if matching_indices.is_empty():
+        raise ValueError("Validation dates produced no backtest results")
+
+    return int(matching_indices["_row_idx"][0])
+
+
 def _run_seeded_stateful_backtest(
     context_data: pl.DataFrame,
     validation_data: pl.DataFrame,
@@ -543,27 +582,7 @@ def _run_seeded_stateful_backtest(
         strategy = MeanReversionStrategy(strategy_params)
         initial_state = prior_position.signal
 
-    if context_data.height >= validation_data.height and context_data.tail(
-        validation_data.height
-    )["Date"].equals(validation_data["Date"]):
-        state_start_index = context_data.height - validation_data.height
-    else:
-        validation_start = validation_data.select(pl.col("Date").min()).item()
-        if validation_start is None:
-            raise ValueError("Validation dates produced no backtest results")
-
-        matching_indices = (
-            context_data.with_row_index("_row_idx")
-            .filter(
-                pl.col("Date")
-                >= pl.lit(validation_start, dtype=context_data["Date"].dtype)
-            )
-            .select("_row_idx")
-        )
-        if matching_indices.is_empty():
-            raise ValueError("Validation dates produced no backtest results")
-
-        state_start_index = int(matching_indices["_row_idx"][0])
+    state_start_index = _resolve_validation_start_index(context_data, validation_data)
     seeded_strategy = _SeededStatefulStrategy(
         strategy,
         initial_state=initial_state,
@@ -650,27 +669,45 @@ def evaluate_validation_period(
             slippage_bps=slippage_bps,
             freeze_post_bankruptcy=False,
         )
-    if context_results.height >= validation_data.height and context_results.tail(
-        validation_data.height
-    )["Date"].equals(validation_data["Date"]):
-        validation_results = context_results.tail(validation_data.height)
-    else:
-        validation_dates = validation_data.select(pl.col("Date").unique())
-        validation_results = context_results.join(
-            validation_dates, on="Date", how="inner", maintain_order="left"
+    is_suffix = context_results.height >= validation_data.height and (
+        context_results.tail(validation_data.height)["Date"].equals(
+            validation_data["Date"]
         )
-    if validation_results.is_empty():
-        raise ValueError("Validation dates produced no backtest results")
-
+    )
     if prior_position is not None:
-        validation_results = _reconcile_fold_transition(
-            validation_results,
+        reconcile_start = (
+            context_results.height - validation_data.height
+            if is_suffix
+            else _resolve_validation_start_index(context_results, validation_data)
+        )
+        # Replay fixed-share accounting over the contiguous interval from the
+        # seeded boundary before selecting validation rows so intervening
+        # trades are never dropped before position carry is simulated.
+        reconciled_results = _reconcile_fold_transition(
+            context_results.slice(reconcile_start),
             prior_position,
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
         )
+        if is_suffix:
+            validation_results = reconciled_results
+        else:
+            validation_dates = validation_data.select(pl.col("Date").unique())
+            validation_results = reconciled_results.join(
+                validation_dates, on="Date", how="inner", maintain_order="left"
+            )
     else:
+        if is_suffix:
+            validation_results = context_results.tail(validation_data.height)
+        else:
+            validation_dates = validation_data.select(pl.col("Date").unique())
+            validation_results = context_results.join(
+                validation_dates, on="Date", how="inner", maintain_order="left"
+            )
         validation_results = _normalise_transition_column_dtypes(validation_results)
+
+    if validation_results.is_empty():
+        raise ValueError("Validation dates produced no backtest results")
 
     validation_results = _reset_cumulative_result_columns(
         validation_results,

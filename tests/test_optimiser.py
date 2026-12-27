@@ -2489,7 +2489,7 @@ def test_evaluate_validation_period_reconciles_single_asset_fold_transition() ->
     # (0.0) instead of carrying Fold 2's phantom training-window SHORT (-1.0).
     expected_asset_ret = (117.0 - 115.0) / 115.0
     expected_gross_ret = 1.0 * expected_asset_ret
-    expected_cost = 1.0 * cost_rate
+    expected_cost = max(1.0 + expected_gross_ret, 0.0) * 1.0 * cost_rate
     expected_net_ret = expected_gross_ret - expected_cost
 
     assert fold_2_results["signal"][0] == pytest.approx(0.0)
@@ -2553,7 +2553,9 @@ def test_evaluate_validation_period_reconciles_single_asset_fold_transition() ->
     assert flip_results["position_change"][0] == pytest.approx(-2.0)
     assert flip_results["trade_turnover"][0] == pytest.approx(2.0)
     assert flip_results["gross_strategy_returns"][0] == pytest.approx(gap_asset_ret)
-    assert flip_results["transaction_costs"][0] == pytest.approx(2.0 * cost_rate)
+    assert flip_results["transaction_costs"][0] == pytest.approx(
+        max(1.0 + gap_asset_ret, 0.0) * 2.0 * cost_rate
+    )
 
 
 def test_evaluate_validation_period_reconciles_pairs_fold_transition() -> None:
@@ -2659,7 +2661,7 @@ def test_evaluate_validation_period_reconciles_pairs_fold_transition() -> None:
     drifted_w1 = 0.6 * (1.0 + a1_ret) / (1.0 + flip_gross)
     drifted_w2 = -0.4 * (1.0 + a2_ret) / (1.0 + flip_gross)
     flip_turnover = abs(fresh_w1 - drifted_w1) + abs(fresh_w2 - drifted_w2)
-    flip_cost = flip_turnover * cost_rate
+    flip_cost = max(1.0 + flip_gross, 0.0) * flip_turnover * cost_rate
 
     assert flip_results["signal"][0] == pytest.approx(-1.0)
     assert flip_results["leg_1_weight"][0] == pytest.approx(fresh_w1)
@@ -2863,7 +2865,7 @@ def test_walk_forward_optimise_threads_prior_position_across_folds(
     assert received_prior_positions == [None, PortfolioPosition(signal=1.0)]
 
     expected_asset_ret = (117.0 - 115.0) / 115.0
-    expected_cost = 1.0 * cost_rate
+    expected_cost = max(1.0 + expected_asset_ret, 0.0) * 1.0 * cost_rate
     fold_2_oos = fold_results[1]["oos_results"]
     assert fold_2_oos["gross_strategy_returns"][0] == pytest.approx(expected_asset_ret)
     assert fold_2_oos["position_change"][0] == pytest.approx(-1.0)
@@ -4718,7 +4720,10 @@ def test_fold_transition_preserves_drifted_single_asset_short_across_folds() -> 
     assert exit_fold_2["gross_strategy_returns"][0] == pytest.approx(gross_6)
     assert exit_fold_2["trade_turnover"][0] == pytest.approx(abs(expected_w_pre_6))
     assert exit_fold_2["transaction_costs"][0] == pytest.approx(
-        abs(expected_w_pre_6) * cost_rate
+        max(1.0 + gross_6, 0.0) * abs(expected_w_pre_6) * cost_rate
+    )
+    assert exit_fold_2["strategy_returns"][0] == pytest.approx(
+        gross_6 - max(1.0 + gross_6, 0.0) * abs(expected_w_pre_6) * cost_rate
     )
 
 
@@ -4788,3 +4793,121 @@ def test_fold_transition_preserves_drifted_pairs_weights_across_folds() -> None:
         float(data["Close_1"][18]) / float(data["Close_1"][14]) - 1.0
     ) + w2_entry * (float(data["Close_2"][18]) / float(data["Close_2"][14]) - 1.0)
     assert observed_trade_return == pytest.approx(expected_trade_return)
+
+
+def test_evaluate_validation_period_non_contiguous_preserves_trades() -> None:
+    """Verify non-contiguous validation replay preserves intervening flips."""
+    # Single-asset Mean Reversion: bar 2 enters short (-1), omitted bar 3 flips
+    # long (+1), bars 4 and 5 hold long (+1).
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(6)]
+    single_data = pl.DataFrame(
+        {"Date": dates, "Close": [90.0, 90.0, 100.0, 80.0, 70.0, 60.0]}
+    )
+    selected_indices = [2, 4, 5]
+    validation_subset = single_data.filter(
+        pl.int_range(pl.len()).is_in(selected_indices)
+    )
+    params = {"window": 3, "std_dev": 0.5}
+
+    contiguous_res, _ = evaluate_validation_period(
+        single_data,
+        single_data[2:],
+        "Mean Reversion",
+        params,
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        prior_position=PortfolioPosition(signal=0.0),
+    )
+    subset_res, _ = evaluate_validation_period(
+        single_data,
+        validation_subset,
+        "Mean Reversion",
+        params,
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        prior_position=PortfolioPosition(signal=0.0),
+    )
+
+    # Row 1 (Close=70) must hold the long opened on omitted bar 3 (Close=80),
+    # yielding effective_weight=+1.0 and gross return (70 - 80) / 80 = -12.5%.
+    assert subset_res["signal"].to_list() == pytest.approx([-1.0, 1.0, 1.0])
+    assert subset_res["effective_weight"].to_list() == pytest.approx([-1.0, 1.0, 1.0])
+    assert subset_res["gross_strategy_returns"][1] == pytest.approx(-0.125)
+    expected_from_contiguous = contiguous_res.filter(
+        pl.col("Date").is_in(validation_subset["Date"].to_list())
+    )
+    for col in (
+        "signal",
+        "effective_weight",
+        "gross_strategy_returns",
+        "strategy_returns",
+        "trade_turnover",
+        "transaction_costs",
+    ):
+        assert subset_res[col].to_list() == pytest.approx(
+            expected_from_contiguous[col].to_list()
+        )
+
+    # Pairs Trading non-contiguous validation: omit an intervening trade bar
+    # between seeded boundary and later validation rows.
+    pairs_data = _make_pairs_transition_data(24)
+    pairs_params = {"window": 5, "entry_z_score": 1.0, "exit_z_score": 0.2}
+    pairs_prior = PortfolioPosition(
+        signal=0.0,
+        leg_1_weight=0.0,
+        leg_2_weight=0.0,
+        effective_leg_1_weight=0.0,
+        effective_leg_2_weight=0.0,
+    )
+    full_pairs_res, _ = evaluate_validation_period(
+        pairs_data,
+        pairs_data[12:20],
+        "Pairs Trading",
+        pairs_params,
+        ["A", "B"],
+        transaction_cost_bps=10.0,
+        slippage_bps=5.0,
+        prior_position=pairs_prior,
+    )
+    # Identify a trade bar strictly inside bars 13..18 and omit it from the
+    # validation subset so replay must cross the omitted trade bar.
+    trade_offsets = [
+        idx
+        for idx, chg in enumerate(full_pairs_res["position_change"].to_list())
+        if idx > 0 and idx < full_pairs_res.height - 1 and chg != 0.0
+    ]
+    assert trade_offsets, "Expected at least one intervening pairs trade bar"
+    omitted_offset = trade_offsets[0]
+    kept_offsets = [
+        idx for idx in range(full_pairs_res.height) if idx != omitted_offset
+    ]
+    pairs_val_subset = pairs_data[12:20].filter(
+        pl.int_range(pl.len()).is_in(kept_offsets)
+    )
+    subset_pairs_res, _ = evaluate_validation_period(
+        pairs_data,
+        pairs_val_subset,
+        "Pairs Trading",
+        pairs_params,
+        ["A", "B"],
+        transaction_cost_bps=10.0,
+        slippage_bps=5.0,
+        prior_position=pairs_prior,
+    )
+    expected_pairs = full_pairs_res.filter(
+        pl.col("Date").is_in(pairs_val_subset["Date"].to_list())
+    )
+    for col in (
+        "signal",
+        "effective_leg_1_weight",
+        "effective_leg_2_weight",
+        "gross_strategy_returns",
+        "strategy_returns",
+        "trade_turnover",
+        "transaction_costs",
+    ):
+        assert subset_pairs_res[col].to_list() == pytest.approx(
+            expected_pairs[col].to_list()
+        )

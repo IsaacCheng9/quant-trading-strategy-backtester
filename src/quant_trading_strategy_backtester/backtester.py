@@ -139,24 +139,40 @@ def simulate_single_asset_positions(
             gross_ret = 0.0
             pre_leg_value = 0.0
             pre_equity = equity
+            bankruptcy_tol = _BANKRUPTCY_EPS * equity
         else:
             ret = _optional_finite_float(asset_returns[idx])
             if ret is None:
                 gross_ret = 0.0
                 pre_leg_value = leg_value
                 pre_equity = equity
+                bankruptcy_tol = _BANKRUPTCY_EPS * max(abs(leg_value), equity)
             else:
                 candidate_gross = prev_weight * ret
-                if math.isfinite(candidate_gross):
-                    gross_ret = candidate_gross
-                    if 0.0 < 1.0 + gross_ret <= _BANKRUPTCY_EPS:
+                candidate_leg_value = leg_value * (1.0 + ret)
+                candidate_equity = equity + leg_value * ret
+                if (
+                    math.isfinite(candidate_gross)
+                    and math.isfinite(candidate_leg_value)
+                    and math.isfinite(candidate_equity)
+                ):
+                    pre_leg_value = candidate_leg_value
+                    pre_equity = candidate_equity
+                    bankruptcy_tol = _BANKRUPTCY_EPS * max(
+                        abs(pre_leg_value), abs(leg_value), equity
+                    )
+                    if 0.0 < pre_equity <= bankruptcy_tol:
+                        pre_equity = 0.0
                         gross_ret = -1.0
-                    pre_leg_value = leg_value * (1.0 + ret)
-                    pre_equity = equity * (1.0 + gross_ret)
+                    elif pre_equity <= 0.0:
+                        gross_ret = min(candidate_gross, -1.0)
+                    else:
+                        gross_ret = candidate_gross
                 else:
                     gross_ret = 0.0
                     pre_leg_value = leg_value
                     pre_equity = equity
+                    bankruptcy_tol = _BANKRUPTCY_EPS * max(abs(leg_value), equity)
 
         pre_bankrupt = pre_equity <= 0.0 or not math.isfinite(pre_equity)
         if not pre_bankrupt:
@@ -197,9 +213,13 @@ def simulate_single_asset_positions(
             pos_change_val = _safe_finite_float(raw_pos_change)
             if pos_change_val != 0.0:
                 turnover = abs(target_weight - pre_weight)
-                tx_cost = turnover * cost_rate
+                tx_cost = max(1.0 + gross_ret, 0.0) * turnover * cost_rate
                 net_ret = gross_ret - tx_cost
                 post_equity = equity * (1.0 + net_ret)
+                if not pre_bankrupt and 0.0 < post_equity <= bankruptcy_tol:
+                    post_equity = 0.0
+                    net_ret = -1.0
+                    tx_cost = gross_ret - net_ret
                 is_bankrupt_now = (
                     pre_bankrupt or post_equity <= 0.0 or not math.isfinite(post_equity)
                 )
@@ -347,6 +367,7 @@ def simulate_pairs_positions(
             pre_v1 = 0.0
             pre_v2 = 0.0
             pre_equity = equity
+            bankruptcy_tol = _BANKRUPTCY_EPS * equity
         else:
             r1 = _optional_finite_float(asset_1_returns[idx]) if prev_w1 != 0.0 else 0.0
             r2 = _optional_finite_float(asset_2_returns[idx]) if prev_w2 != 0.0 else 0.0
@@ -355,22 +376,49 @@ def simulate_pairs_positions(
                 pre_v1 = leg_1_value
                 pre_v2 = leg_2_value
                 pre_equity = equity
+                bankruptcy_tol = _BANKRUPTCY_EPS * max(
+                    abs(leg_1_value) + abs(leg_2_value), equity
+                )
             else:
                 contrib_1 = prev_w1 * r1 if prev_w1 != 0.0 else 0.0
                 contrib_2 = prev_w2 * r2 if prev_w2 != 0.0 else 0.0
                 candidate_gross = contrib_1 + contrib_2
-                if math.isfinite(candidate_gross):
-                    gross_ret = candidate_gross
-                    if 0.0 < 1.0 + gross_ret <= _BANKRUPTCY_EPS:
+                candidate_v1 = leg_1_value * (1.0 + r1) if prev_w1 != 0.0 else 0.0
+                candidate_v2 = leg_2_value * (1.0 + r2) if prev_w2 != 0.0 else 0.0
+                candidate_equity = (
+                    equity
+                    + (leg_1_value * r1 if prev_w1 != 0.0 else 0.0)
+                    + (leg_2_value * r2 if prev_w2 != 0.0 else 0.0)
+                )
+                if (
+                    math.isfinite(candidate_gross)
+                    and math.isfinite(candidate_v1)
+                    and math.isfinite(candidate_v2)
+                    and math.isfinite(candidate_equity)
+                ):
+                    pre_v1 = candidate_v1
+                    pre_v2 = candidate_v2
+                    pre_equity = candidate_equity
+                    bankruptcy_tol = _BANKRUPTCY_EPS * max(
+                        abs(pre_v1) + abs(pre_v2),
+                        abs(leg_1_value) + abs(leg_2_value),
+                        equity,
+                    )
+                    if 0.0 < pre_equity <= bankruptcy_tol:
+                        pre_equity = 0.0
                         gross_ret = -1.0
-                    pre_v1 = leg_1_value * (1.0 + r1) if prev_w1 != 0.0 else 0.0
-                    pre_v2 = leg_2_value * (1.0 + r2) if prev_w2 != 0.0 else 0.0
-                    pre_equity = equity * (1.0 + gross_ret)
+                    elif pre_equity <= 0.0:
+                        gross_ret = min(candidate_gross, -1.0)
+                    else:
+                        gross_ret = candidate_gross
                 else:
                     gross_ret = 0.0
                     pre_v1 = leg_1_value
                     pre_v2 = leg_2_value
                     pre_equity = equity
+                    bankruptcy_tol = _BANKRUPTCY_EPS * max(
+                        abs(leg_1_value) + abs(leg_2_value), equity
+                    )
 
         pre_bankrupt = pre_equity <= 0.0 or not math.isfinite(pre_equity)
         if not pre_bankrupt:
@@ -417,9 +465,13 @@ def simulate_pairs_positions(
             chg_2 = _safe_finite_float(raw_chg_2)
             if chg_1 != 0.0 or chg_2 != 0.0:
                 turnover = abs(target_w1 - pre_w1) + abs(target_w2 - pre_w2)
-                tx_cost = turnover * cost_rate
+                tx_cost = max(1.0 + gross_ret, 0.0) * turnover * cost_rate
                 net_ret = gross_ret - tx_cost
                 post_equity = equity * (1.0 + net_ret)
+                if not pre_bankrupt and 0.0 < post_equity <= bankruptcy_tol:
+                    post_equity = 0.0
+                    net_ret = -1.0
+                    tx_cost = gross_ret - net_ret
                 is_bankrupt_now = (
                     pre_bankrupt or post_equity <= 0.0 or not math.isfinite(post_equity)
                 )
@@ -960,9 +1012,9 @@ class Backtester:
         Returns:
             A DataFrame containing calculated returns and related metrics.
         """
-        asset_returns = (self.data["Close"] - self.data["Close"].shift(1)) / self.data[
-            "Close"
-        ].shift(1)
+        close = self.data["Close"].cast(pl.Float64)
+        prev_close = close.shift(1)
+        asset_returns = (close - prev_close) / prev_close
         cost_rate = (self.transaction_cost_bps + self.slippage_bps) / 10_000
 
         accounting = simulate_single_asset_positions(
@@ -1048,12 +1100,12 @@ class Backtester:
                 f"{sorted(missing_columns)}"
             )
 
-        asset_1_returns = (
-            self.data["Close_1"] - self.data["Close_1"].shift(1)
-        ) / self.data["Close_1"].shift(1)
-        asset_2_returns = (
-            self.data["Close_2"] - self.data["Close_2"].shift(1)
-        ) / self.data["Close_2"].shift(1)
+        close_1 = self.data["Close_1"].cast(pl.Float64)
+        prev_close_1 = close_1.shift(1)
+        asset_1_returns = (close_1 - prev_close_1) / prev_close_1
+        close_2 = self.data["Close_2"].cast(pl.Float64)
+        prev_close_2 = close_2.shift(1)
+        asset_2_returns = (close_2 - prev_close_2) / prev_close_2
         cost_rate = (self.transaction_cost_bps + self.slippage_bps) / 10_000
 
         accounting = simulate_pairs_positions(
