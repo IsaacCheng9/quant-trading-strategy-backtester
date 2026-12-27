@@ -28,6 +28,7 @@ from quant_trading_strategy_backtester.optimiser import (
     PortfolioPosition,
     _batch_pair_calendar_frame,
     _extract_closing_position,
+    _gather_non_contiguous_validation_results,
     _has_prior_context,
     _optimisation_rank_key,
     _resolve_validation_row_indices,
@@ -5448,3 +5449,233 @@ def test_evaluate_validation_period_non_contiguous_excludes_training_bankruptcy(
     )
     assert fallback_results.height == 3
     assert fallback_metrics["Total Return"] == pytest.approx(240.0 / 230.0 - 1.0)
+
+
+def test_evaluate_validation_period_preserves_dst_fold_timestamps() -> None:
+    """Verify DST fold repetitions remain distinct during validation matching."""
+    utc_start = datetime.datetime(2024, 10, 26, 23, 30, tzinfo=datetime.UTC)
+    london_timestamps = pl.Series(
+        "Date",
+        [utc_start + datetime.timedelta(hours=hour) for hour in range(5)],
+        dtype=pl.Datetime("us", "UTC"),
+    ).dt.convert_time_zone("Europe/London")
+    context_data = pl.DataFrame(
+        {
+            "Date": london_timestamps,
+            "Close": [90.0, 100.0, 100.0, 110.0, 121.0],
+        }
+    )
+    validation_data = context_data[[1, 4]]
+
+    assert _resolve_validation_row_indices(context_data, validation_data) == [1, 4]
+
+    val_results, val_metrics = evaluate_validation_period(
+        context_data,
+        validation_data,
+        "Buy and Hold",
+        {},
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+
+    assert val_results.height == 2
+    assert val_results["Date"].equals(validation_data["Date"])
+    # Index 1 (01:30 BST) earns 100/90 - 1 (+1/9) and index 4 earns
+    # 121/110 - 1 (+1/10), compounding to 2/9 (about 22.22%), not 10% from
+    # 01:30 GMT.
+    assert val_metrics["Total Return"] == pytest.approx(2.0 / 9.0)
+
+
+def test_resolve_validation_row_indices_preserves_temporal_precision_and_units() -> (
+    None
+):
+    """Verify nanosecond precision, compatible units, and timezone awareness."""
+    base_ns = 1_700_000_000_000_000_000
+    ns_context = pl.DataFrame(
+        {
+            "Date": pl.Series(
+                [base_ns, base_ns + 1, base_ns + 2, base_ns + 1_000, base_ns + 2_000],
+                dtype=pl.Int64,
+            ).cast(pl.Datetime("ns")),
+            "Close": [90.0, 100.0, 100.0, 110.0, 121.0],
+        }
+    )
+    # Distinct nanosecond timestamps differing only by 1 ns never collapse.
+    assert _resolve_validation_row_indices(ns_context, ns_context[[1, 4]]) == [1, 4]
+    val_results, val_metrics = evaluate_validation_period(
+        ns_context,
+        ns_context[[1, 4]],
+        "Buy and Hold",
+        {},
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    assert val_results["Date"].equals(ns_context[[1, 4]]["Date"])
+    assert val_metrics["Total Return"] == pytest.approx(2.0 / 9.0)
+
+    # Compatible time units (us vs ns, ms vs ms) match on both suffix and
+    # non-contiguous paths, and null temporal values stay None.
+    us_context = pl.DataFrame(
+        {
+            "Date": pl.Series(
+                [None, 1_700_000_000_000_000, 1_700_000_001_000_000],
+                dtype=pl.Int64,
+            ).cast(pl.Datetime("us")),
+            "Close": [90.0, 100.0, 110.0],
+        }
+    )
+    ns_suffix = us_context.tail(2).with_columns(pl.col("Date").dt.cast_time_unit("ns"))
+    assert _resolve_validation_row_indices(us_context, ns_suffix) == [1, 2]
+    ns_null_pick = us_context[[0, 2]].with_columns(
+        pl.col("Date").dt.cast_time_unit("ns")
+    )
+    assert _resolve_validation_row_indices(us_context, ns_null_pick) == [0, 2]
+
+    ms_context = us_context.with_columns(pl.col("Date").dt.cast_time_unit("ms"))
+    assert _resolve_validation_row_indices(ms_context, ms_context[[0, 2]]) == [0, 2]
+
+    # Timezone-aware timestamps match across UTC-equivalent time zones, while
+    # naive and timezone-aware timestamps with the same epoch do not match.
+    utc_frame = pl.DataFrame(
+        {
+            "Date": pl.Series(
+                [
+                    datetime.datetime(2024, 10, 27, 0, 30, tzinfo=datetime.UTC),
+                    datetime.datetime(2024, 10, 27, 1, 30, tzinfo=datetime.UTC),
+                ],
+                dtype=pl.Datetime("us", "UTC"),
+            ),
+            "Close": [100.0, 110.0],
+        }
+    )
+    london_frame = utc_frame.with_columns(
+        pl.col("Date").dt.convert_time_zone("Europe/London")
+    )
+    assert _resolve_validation_row_indices(london_frame, utc_frame.tail(1)) == [1]
+
+    naive_same_epoch = utc_frame.head(1).with_columns(
+        pl.col("Date").dt.replace_time_zone(None)
+    )
+    with pytest.raises(
+        ValueError, match="Validation dates produced no backtest results"
+    ):
+        _resolve_validation_row_indices(utc_frame, naive_same_epoch)
+    with pytest.raises(
+        ValueError, match="Validation dates produced no backtest results"
+    ):
+        _resolve_validation_row_indices(naive_same_epoch, utc_frame)
+
+    # Time (nanosecond precision) and Duration (cross-unit) compare physically.
+    time_and_duration = pl.DataFrame(
+        {
+            "Time": pl.Series([1, 2, 1_000], dtype=pl.Int64).cast(pl.Time),
+            "Elapsed": pl.Series([1_000, 2_000, 3_000], dtype=pl.Int64).cast(
+                pl.Duration("us")
+            ),
+            "Close": [100.0, 100.0, 110.0],
+        }
+    )
+    ns_duration_val = time_and_duration[[0, 2]].with_columns(
+        pl.col("Elapsed").cast(pl.Duration("ns"))
+    )
+    assert _resolve_validation_row_indices(time_and_duration, ns_duration_val) == [
+        0,
+        2,
+    ]
+
+
+@pytest.mark.parametrize("use_prior_position", [False, True])
+def test_evaluate_validation_period_non_contiguous_omitted_cost_bankruptcy(
+    use_prior_position: bool,
+) -> None:
+    """Verify omitted cost-induced bankruptcy preserves return attribution."""
+    dates = [datetime.date(2020, 1, day) for day in range(1, 9)]
+    closes = [90.0, 90.0, 100.0, 150.0, 199.95, 199.95, 199.94, 180.0]
+    data = pl.DataFrame({"Date": dates, "Close": closes})
+    params = {"window": 3, "std_dev": 0.5}
+
+    prior_position: PortfolioPosition | None = None
+    if use_prior_position:
+        train_results, _ = run_backtest(
+            data[:5],
+            "Mean Reversion",
+            params,
+            "TEST",
+            transaction_cost_bps=10.0,
+            slippage_bps=0.0,
+        )
+        prior_position = _extract_closing_position(train_results)
+
+    contiguous_results, _ = evaluate_validation_period(
+        data,
+        data[5:8],
+        "Mean Reversion",
+        params,
+        "TEST",
+        transaction_cost_bps=10.0,
+        slippage_bps=0.0,
+        prior_position=prior_position,
+    )
+    omitted_bar_gross = float(contiguous_results["gross_strategy_returns"][1])
+    omitted_bar_costs = float(contiguous_results["transaction_costs"][1])
+    omitted_bar_turnover = float(contiguous_results["trade_turnover"][1])
+
+    val_results, val_metrics = evaluate_validation_period(
+        data,
+        data[[5, 7]],
+        "Mean Reversion",
+        params,
+        "TEST",
+        transaction_cost_bps=10.0,
+        slippage_bps=0.0,
+        prior_position=prior_position,
+    )
+
+    assert val_results.height == 2
+    assert val_metrics["Total Return"] == pytest.approx(-1.0)
+    assert val_results["equity_curve"][-1] == pytest.approx(0.0)
+    assert val_metrics["Gross Total Return"] == pytest.approx(omitted_bar_gross)
+    assert val_metrics["Total Costs"] == pytest.approx(omitted_bar_costs)
+    assert val_metrics["Total Costs"] > 0.0
+    assert val_metrics["Total Turnover"] == pytest.approx(omitted_bar_turnover)
+    assert val_metrics["Total Turnover"] > 0.0
+    assert val_metrics["Trade Events"] >= 1.0
+    assert val_metrics["Cost Drag"] == pytest.approx(
+        val_metrics["Gross Total Return"] - val_metrics["Total Return"]
+    )
+    assert val_metrics["Sharpe Ratio"] < 0.0
+    assert val_metrics["Sortino Ratio"] < 0.0
+
+    # Gross minus costs equals net strategy returns on every gathered row.
+    for gross_ret, tx_cost, net_ret in zip(
+        val_results["gross_strategy_returns"].to_list(),
+        val_results["transaction_costs"].to_list(),
+        val_results["strategy_returns"].to_list(),
+        strict=True,
+    ):
+        assert gross_ret - tx_cost == pytest.approx(net_ret)
+
+    # Keep exposure and position columns frozen at zero after bankruptcy.
+    for col in ("signal", "effective_weight", "net_exposure", "gross_exposure"):
+        assert val_results[col][1] == pytest.approx(0.0)
+
+    # Direct helper checks: gathering only rows before a wipeout leaves them
+    # intact, and optional pair_turnover is carried when present.
+    before_wipeout = _gather_non_contiguous_validation_results(
+        contiguous_results,
+        [0],
+        initial_capital=100_000.0,
+    )
+    assert before_wipeout["equity_curve"].to_list() == pytest.approx([100_000.0])
+
+    with_pair_turnover = contiguous_results.with_columns(
+        pl.Series("pair_turnover", [0.0, 2.5, 0.0], dtype=pl.Float64)
+    )
+    gathered_pair = _gather_non_contiguous_validation_results(
+        with_pair_turnover,
+        [0, 2],
+        initial_capital=100_000.0,
+    )
+    assert gathered_pair["pair_turnover"].to_list() == pytest.approx([0.0, 2.5])

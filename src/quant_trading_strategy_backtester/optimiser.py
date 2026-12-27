@@ -9,7 +9,7 @@ import math
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import polars as pl
 
@@ -516,6 +516,81 @@ def _normalise_row_key(row: tuple[Any, ...]) -> tuple[Any, ...]:
     )
 
 
+def _finest_time_unit(
+    left_unit: str | None, right_unit: str | None
+) -> Literal["ms", "us", "ns"]:
+    """Return the finest Polars time unit shared by two temporal dtypes."""
+    if left_unit == "ns" or right_unit == "ns":
+        return "ns"
+    if left_unit == "us" or right_unit == "us":
+        return "us"
+    return "ms"
+
+
+def _prepare_matching_frames(
+    context_frame: pl.DataFrame,
+    validation_data: pl.DataFrame,
+    shared_cols: list[str],
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Project shared columns with physical integers for temporal types.
+
+    Converting Polars temporal columns to physical integers avoids Python
+    ``datetime`` truncation of nanoseconds and DST fold collisions in
+    ``iter_rows()``, while aligning compatible time units across both the
+    suffix fast path and fallback subsequence matching.
+
+    Args:
+        context_frame: Context DataFrame to project.
+        validation_data: Validation DataFrame to project.
+        shared_cols: Shared column names present in both DataFrames.
+
+    Returns:
+        Tuple of ``(prepared_context, prepared_validation)`` projected to
+        ``shared_cols``.
+    """
+    ctx_exprs: list[pl.Expr] = []
+    val_exprs: list[pl.Expr] = []
+
+    for col in shared_cols:
+        ctx_dtype = context_frame.schema[col]
+        val_dtype = validation_data.schema[col]
+
+        if isinstance(ctx_dtype, pl.Datetime) and isinstance(val_dtype, pl.Datetime):
+            common_unit = _finest_time_unit(ctx_dtype.time_unit, val_dtype.time_unit)
+            ctx_phys = pl.col(col).dt.cast_time_unit(common_unit).to_physical()
+            val_phys = pl.col(col).dt.cast_time_unit(common_unit).to_physical()
+            if (ctx_dtype.time_zone is None) == (val_dtype.time_zone is None):
+                ctx_exprs.append(ctx_phys.alias(col))
+                val_exprs.append(val_phys.alias(col))
+            else:
+                ctx_tag = "naive:" if ctx_dtype.time_zone is None else "aware:"
+                val_tag = "naive:" if val_dtype.time_zone is None else "aware:"
+                ctx_exprs.append(
+                    (pl.lit(ctx_tag) + ctx_phys.cast(pl.String)).alias(col)
+                )
+                val_exprs.append(
+                    (pl.lit(val_tag) + val_phys.cast(pl.String)).alias(col)
+                )
+        elif (ctx_dtype == pl.Date and val_dtype == pl.Date) or (
+            ctx_dtype == pl.Time and val_dtype == pl.Time
+        ):
+            ctx_exprs.append(pl.col(col).to_physical().alias(col))
+            val_exprs.append(pl.col(col).to_physical().alias(col))
+        elif isinstance(ctx_dtype, pl.Duration) and isinstance(val_dtype, pl.Duration):
+            common_unit = _finest_time_unit(ctx_dtype.time_unit, val_dtype.time_unit)
+            ctx_exprs.append(
+                pl.col(col).cast(pl.Duration(common_unit)).to_physical().alias(col)
+            )
+            val_exprs.append(
+                pl.col(col).cast(pl.Duration(common_unit)).to_physical().alias(col)
+            )
+        else:
+            ctx_exprs.append(pl.col(col))
+            val_exprs.append(pl.col(col))
+
+    return context_frame.select(ctx_exprs), validation_data.select(val_exprs)
+
+
 def _resolve_validation_row_indices(
     context_frame: pl.DataFrame, validation_data: pl.DataFrame
 ) -> list[int]:
@@ -546,22 +621,20 @@ def _resolve_validation_row_indices(
     if not shared_cols or context_frame.is_empty() or validation_data.is_empty():
         raise ValueError("Validation dates produced no backtest results")
 
-    if context_frame.height >= validation_data.height:
-        context_tail = context_frame.tail(validation_data.height).select(shared_cols)
-        val_projected = validation_data.select(shared_cols)
-        if context_tail.schema == val_projected.schema and context_tail.equals(
-            val_projected
-        ):
-            start_idx = context_frame.height - validation_data.height
-            return list(range(start_idx, context_frame.height))
+    prepared_context, prepared_validation = _prepare_matching_frames(
+        context_frame, validation_data, shared_cols
+    )
 
-    context_keys = [
-        _normalise_row_key(row) for row in context_frame.select(shared_cols).iter_rows()
-    ]
-    val_keys = [
-        _normalise_row_key(row)
-        for row in validation_data.select(shared_cols).iter_rows()
-    ]
+    if prepared_context.height >= prepared_validation.height:
+        context_tail = prepared_context.tail(prepared_validation.height)
+        if context_tail.schema == prepared_validation.schema and context_tail.equals(
+            prepared_validation
+        ):
+            start_idx = prepared_context.height - prepared_validation.height
+            return list(range(start_idx, prepared_context.height))
+
+    context_keys = [_normalise_row_key(row) for row in prepared_context.iter_rows()]
+    val_keys = [_normalise_row_key(row) for row in prepared_validation.iter_rows()]
 
     val_idx = len(val_keys) - 1
     matched_reversed: list[int] = []
@@ -672,35 +745,49 @@ def _gather_non_contiguous_validation_results(
 
     Returns:
         Gathered validation results with recomputed cumulative columns and
-        preserved bankruptcy absorption if an omitted bar hit zero equity.
+        preserved bankruptcy attribution if an omitted bar hit zero equity.
     """
     gathered = contiguous_frozen[relative_indices]
-    updates: list[pl.Series] = []
+    contiguous_cum = contiguous_frozen["cumulative_returns"].cast(pl.Float64).to_list()
+    first_dead_rel_idx = next(
+        (
+            idx
+            for idx, value in enumerate(contiguous_cum)
+            if value is not None and math.isfinite(value) and value <= 0.0
+        ),
+        None,
+    )
 
-    for cum_col, ret_col in (
-        ("cumulative_returns", "strategy_returns"),
-        ("gross_cumulative_returns", "gross_strategy_returns"),
-    ):
-        cum_values = gathered[cum_col].cast(pl.Float64).to_list()
+    if first_dead_rel_idx is not None and first_dead_rel_idx not in relative_indices:
         first_dead_pos = next(
             (
                 pos
-                for pos, value in enumerate(cum_values)
-                if value is not None and math.isfinite(value) and value <= 0.0
+                for pos, rel_idx in enumerate(relative_indices)
+                if rel_idx > first_dead_rel_idx
             ),
             None,
         )
-        if first_dead_pos is None:
-            continue
-
-        ret_values = gathered[ret_col].cast(pl.Float64).to_list()
-        ret_at_dead = ret_values[first_dead_pos]
-        if ret_at_dead is None or not math.isfinite(ret_at_dead) or ret_at_dead > -1.0:
-            ret_values[first_dead_pos] = -1.0
-            updates.append(pl.Series(ret_col, ret_values, dtype=pl.Float64))
-
-    if updates:
-        gathered = gathered.with_columns(updates)
+        if first_dead_pos is not None:
+            # Carry the omitted wipeout bar's return, cost, and turnover
+            # attribution onto the first gathered post-bankruptcy row while
+            # keeping its frozen zero exposures and positions intact.
+            attribution_cols = (
+                "gross_strategy_returns",
+                "transaction_costs",
+                "strategy_returns",
+                "trade_turnover",
+                "pair_turnover",
+            )
+            updates: list[pl.Series] = []
+            for col in attribution_cols:
+                if col not in gathered.columns:
+                    continue
+                values = gathered[col].cast(pl.Float64).to_list()
+                values[first_dead_pos] = contiguous_frozen[col].cast(pl.Float64)[
+                    first_dead_rel_idx
+                ]
+                updates.append(pl.Series(col, values, dtype=pl.Float64))
+            gathered = gathered.with_columns(updates)
 
     return _reset_cumulative_result_columns(gathered, initial_capital)
 
