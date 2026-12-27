@@ -93,3 +93,31 @@ def test_moving_average_crossover_strategy_with_mock_polars_data():
     non_zero_changes = signals.filter(pl.col("position_change") != 0)
     assert len(non_zero_changes) > 0, "No position changes"
     assert signals["position_change"].abs().sum() > 0, "No position changes"
+
+
+@pytest.mark.parametrize(
+    "bad_price",
+    [0.0, -5.0, float("nan"), float("inf"), float("-inf"), None],
+)
+def test_moving_average_crossover_flattens_on_non_positive_or_non_finite_close(
+    bad_price: float | None,
+) -> None:
+    """Verify non-positive, null, or non-finite Close forces signal to 0.0."""
+    start_date = date(2023, 1, 1)
+    # Uptrend establishes signal == 1.0 at index 3, then index 4 hits bad_price.
+    prices: list[float | None] = [100.0, 110.0, 120.0, 130.0, bad_price]
+    dates = [start_date + timedelta(days=i) for i in range(len(prices))]
+    data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": pl.Series(prices, dtype=pl.Float64),
+        }
+    )
+
+    strategy = MovingAverageCrossoverStrategy({"short_window": 2, "long_window": 3})
+    signals = strategy.generate_signals(data)
+
+    assert signals["signal"][2] == 1.0
+    assert signals["signal"][3] == 1.0
+    assert signals["signal"][4] == 0.0
+    assert signals["position_change"][4] == -1.0

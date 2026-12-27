@@ -61,6 +61,16 @@ class MovingAverageCrossoverStrategy(BaseStrategy):
                 ]
             )
 
+        valid_signal = (
+            pl.col("Close").is_not_null()
+            & pl.col("Close").is_finite()
+            & (pl.col("Close") > 0)
+            & pl.col("short_mavg").is_not_null()
+            & pl.col("short_mavg").is_finite()
+            & pl.col("long_mavg").is_not_null()
+            & pl.col("long_mavg").is_finite()
+        )
+
         signals: pl.DataFrame = (
             data.select([pl.col("Date"), pl.col("Close")])
             .lazy()
@@ -78,14 +88,14 @@ class MovingAverageCrossoverStrategy(BaseStrategy):
                         min_samples=self.long_window,
                     )
                     .alias("long_mavg"),
-                    pl.lit(0.0).alias("signal"),
                 ]
             )
             .with_columns(
                 [
                     # If the short-term moving average is above the long-term
-                    # moving average, generate a buy signal.
-                    pl.when(pl.col("short_mavg") > pl.col("long_mavg"))
+                    # moving average on a valid positive close, generate a buy
+                    # signal; otherwise stay or exit flat.
+                    pl.when(valid_signal & (pl.col("short_mavg") > pl.col("long_mavg")))
                     .then(1.0)
                     .otherwise(0.0)
                     .alias("signal")

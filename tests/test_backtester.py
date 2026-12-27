@@ -1387,3 +1387,84 @@ def test_build_strategy_record_and_save_results_support_initial_period_and_extra
         assert wf_records[0].sharpe_ratio == pytest.approx(
             validation_metrics["Sharpe Ratio"]
         )
+
+
+@pytest.mark.parametrize(
+    ("initial_capital", "transaction_cost_bps", "slippage_bps", "error_match"),
+    [
+        (0.0, 5.0, 3.0, "initial_capital"),
+        (-1000.0, 5.0, 3.0, "initial_capital"),
+        (float("nan"), 5.0, 3.0, "initial_capital"),
+        (float("inf"), 5.0, 3.0, "initial_capital"),
+        (100_000.0, -0.1, 3.0, "transaction_cost_bps"),
+        (100_000.0, float("nan"), 3.0, "transaction_cost_bps"),
+        (100_000.0, float("inf"), 3.0, "transaction_cost_bps"),
+        (100_000.0, 5.0, -1.0, "slippage_bps"),
+        (100_000.0, 5.0, float("nan"), "slippage_bps"),
+        (100_000.0, 5.0, float("-inf"), "slippage_bps"),
+    ],
+)
+def test_backtester_init_rejects_invalid_capital_and_cost_assumptions(
+    initial_capital: float,
+    transaction_cost_bps: float,
+    slippage_bps: float,
+    error_match: str,
+) -> None:
+    """Verify Backtester.__init__ rejects non-positive capital or bad costs."""
+    data = pl.DataFrame(
+        {
+            "Date": [datetime.date(2020, 1, 1), datetime.date(2020, 1, 2)],
+            "Close": [100.0, 101.0],
+        }
+    )
+    with pytest.raises(ValueError, match=error_match):
+        Backtester(
+            data,
+            BuyAndHoldStrategy({}),
+            initial_capital=initial_capital,
+            transaction_cost_bps=transaction_cost_bps,
+            slippage_bps=slippage_bps,
+        )
+
+
+def test_backtester_run_rejects_unsorted_and_reverse_chronological_dates() -> None:
+    """Verify Backtester.run() requires monotonically non-decreasing dates."""
+    reverse_data = pl.DataFrame(
+        {
+            "Date": [
+                datetime.date(2020, 1, 3),
+                datetime.date(2020, 1, 2),
+                datetime.date(2020, 1, 1),
+            ],
+            "Close": [103.0, 102.0, 101.0],
+        }
+    )
+    with pytest.raises(ValueError, match="ascending chronological order"):
+        Backtester(reverse_data, BuyAndHoldStrategy({})).run()
+
+    unsorted_data = pl.DataFrame(
+        {
+            "Date": [
+                datetime.date(2020, 1, 1),
+                datetime.date(2020, 1, 3),
+                datetime.date(2020, 1, 2),
+            ],
+            "Close": [100.0, 103.0, 102.0],
+        }
+    )
+    with pytest.raises(ValueError, match="ascending chronological order"):
+        Backtester(unsorted_data, BuyAndHoldStrategy({})).run()
+
+    # Monotonically non-decreasing dates (including equal timestamps) succeed.
+    non_decreasing_data = pl.DataFrame(
+        {
+            "Date": [
+                datetime.date(2020, 1, 1),
+                datetime.date(2020, 1, 1),
+                datetime.date(2020, 1, 2),
+            ],
+            "Close": [100.0, 100.0, 102.0],
+        }
+    )
+    results = Backtester(non_decreasing_data, BuyAndHoldStrategy({})).run()
+    assert results.height == 3

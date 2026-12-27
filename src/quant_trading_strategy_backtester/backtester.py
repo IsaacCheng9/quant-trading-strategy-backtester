@@ -308,6 +308,13 @@ class Backtester:
         slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
         tickers: str | list[str] | None = None,
     ) -> None:
+        if not math.isfinite(initial_capital) or initial_capital <= 0:
+            raise ValueError("initial_capital must be finite and greater than 0")
+        if not math.isfinite(transaction_cost_bps) or transaction_cost_bps < 0:
+            raise ValueError("transaction_cost_bps must be finite and non-negative")
+        if not math.isfinite(slippage_bps) or slippage_bps < 0:
+            raise ValueError("slippage_bps must be finite and non-negative")
+
         self.data = data
         self.strategy = strategy
         self.initial_capital = initial_capital
@@ -326,7 +333,15 @@ class Backtester:
 
         Returns:
             A DataFrame containing the backtest results.
+
+        Raises:
+            ValueError: If the Date column is not sorted chronologically.
         """
+        if "Date" in self.data.columns and not self.data["Date"].is_sorted():
+            raise ValueError(
+                "'Date' column must be sorted in ascending chronological order"
+            )
+
         signals = self.strategy.generate_signals(self.data)
         self.results = self._calculate_returns(signals)
         return self.results
