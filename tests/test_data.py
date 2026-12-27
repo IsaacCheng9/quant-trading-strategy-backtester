@@ -15,9 +15,12 @@ from quant_trading_strategy_backtester import data as data_module
 from quant_trading_strategy_backtester.data import (
     MAX_MARKET_CAP_WORKERS,
     REQUEST_TIMEOUT_SECONDS,
+    clear_data_caches,
+    clear_sp500_cik_cache,
     extract_pair_close_data,
     extract_ticker_close_data,
     get_full_company_name,
+    get_last_sp500_constituents,
     get_sp500_company_ciks,
     get_ticker_market_cap,
     get_top_sp500_companies,
@@ -1246,3 +1249,150 @@ def test_batch_loader_matches_sequential_when_duplicate_date_has_trailing_null(
     )
     assert batch_winner == seq_winner == "A"
     assert batch_metrics == pytest.approx(seq_metrics, nan_ok=True)
+
+
+def test_get_last_sp500_constituents_and_clear_sp500_cik_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify constituent tracking populates on fetch and clears cleanly."""
+    html = """
+    <table>
+      <thead>
+        <tr><th>Symbol</th><th>Security</th><th>CIK</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>BRK.B</td><td>Berkshire Hathaway</td><td>0001067983</td></tr>
+        <tr><td>AAPL</td><td>Apple</td><td>0000320193</td></tr>
+        <tr><td>MSFT</td><td>Microsoft</td><td></td></tr>
+      </tbody>
+    </table>
+    """
+
+    class FakeResponse:
+        text = html
+
+        def raise_for_status(self) -> None:
+            return None
+
+    caps = {"BRK-B": 900.0, "AAPL": 3000.0, "MSFT": 2800.0}
+
+    class FastCapTicker:
+        def __init__(self, symbol: str) -> None:
+            self.fast_info = {"marketCap": caps.get(symbol)}
+            self.info: dict[str, Any] = {}
+
+    monkeypatch.setattr("requests.get", lambda *_a, **_k: FakeResponse())
+    monkeypatch.setattr("yfinance.Ticker", FastCapTicker)
+
+    assert get_last_sp500_constituents() == set()
+    companies = get_top_sp500_companies(2)
+    assert len(companies) == 2
+
+    # Constituent set contains all normalised Wikipedia symbols, independent
+    # of num_companies slicing and CIK availability.
+    constituents = get_last_sp500_constituents()
+    assert constituents == {"BRK-B", "AAPL", "MSFT"}
+    # Returned set must be a defensive copy.
+    constituents.add("FAKE")
+    assert get_last_sp500_constituents() == {"BRK-B", "AAPL", "MSFT"}
+
+    clear_sp500_cik_cache()
+    assert get_last_sp500_constituents() == set()
+    assert data_module._SP500_CIK_CACHE == {}
+
+    # Re-populate and verify clear_data_caches clears constituents too.
+    get_top_sp500_companies(0)
+    assert get_last_sp500_constituents() == {"BRK-B", "AAPL", "MSFT"}
+    clear_data_caches()
+    assert get_last_sp500_constituents() == set()
+    assert data_module._SP500_CIK_CACHE == {}
+
+
+def test_get_sp500_company_ciks_force_refresh_and_failure_modes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify force_refresh bypasses cache and never serves stale CIKs."""
+    html_v1 = """
+    <table>
+      <thead><tr><th>Symbol</th><th>CIK</th></tr></thead>
+      <tbody>
+        <tr><td>GOOG</td><td>0001652044</td></tr>
+        <tr><td>AAPL</td><td>0000320193</td></tr>
+      </tbody>
+    </table>
+    """
+    html_v2 = """
+    <table>
+      <thead><tr><th>Symbol</th><th>CIK</th></tr></thead>
+      <tbody>
+        <tr><td>GOOG</td><td>0001652044</td></tr>
+        <tr><td>GOOGL</td><td>0001652044</td></tr>
+      </tbody>
+    </table>
+    """
+    html_no_cik_col = """
+    <table>
+      <thead><tr><th>Symbol</th><th>Security</th></tr></thead>
+      <tbody>
+        <tr><td>GOOG</td><td>Alphabet</td></tr>
+      </tbody>
+    </table>
+    """
+    responses: list[str | Exception] = [
+        RuntimeError("initial transient outage"),
+        html_no_cik_col,
+        html_v1,
+        html_v2,
+        html_no_cik_col,
+        html_v2,
+        RuntimeError("network down"),
+    ]
+    call_count = 0
+
+    class FakeResponse:
+        def __init__(self, text: str) -> None:
+            self.text = text
+
+        def raise_for_status(self) -> None:
+            return None
+
+    def mock_get(*_args: Any, **_kwargs: Any) -> FakeResponse:
+        nonlocal call_count
+        item = responses[call_count]
+        call_count += 1
+        if isinstance(item, Exception):
+            raise item
+        return FakeResponse(item)
+
+    monkeypatch.setattr("requests.get", mock_get)
+
+    # Default force_refresh=False handles transient fetch failures and missing
+    # CIK columns cleanly without populating the cache.
+    assert get_sp500_company_ciks() == {}
+    assert get_sp500_company_ciks() == {}
+    assert call_count == 2
+
+    # Initial fetch populates cache; default call reuses it without fetching.
+    assert get_sp500_company_ciks() == {"GOOG": "0001652044", "AAPL": "0000320193"}
+    assert get_sp500_company_ciks() == {"GOOG": "0001652044", "AAPL": "0000320193"}
+    assert call_count == 3
+
+    # force_refresh=True bypasses cache and replaces stale entries.
+    refreshed = get_sp500_company_ciks(force_refresh=True)
+    assert call_count == 4
+    assert refreshed == {"GOOG": "0001652044", "GOOGL": "0001652044"}
+    assert get_sp500_company_ciks() == refreshed
+    assert call_count == 4
+
+    # Missing CIK column under force_refresh=True clears stale cache -> {}.
+    assert get_sp500_company_ciks(force_refresh=True) == {}
+    assert call_count == 5
+    assert data_module._SP500_CIK_CACHE == {}
+
+    # Re-populate, then verify failed fetch under force_refresh=True returns {}
+    # and does not serve stale cached CIKs.
+    assert get_sp500_company_ciks() == {"GOOG": "0001652044", "GOOGL": "0001652044"}
+    assert call_count == 6
+    assert get_sp500_company_ciks(force_refresh=True) == {}
+    assert call_count == 7
+    assert data_module._SP500_CIK_CACHE == {}

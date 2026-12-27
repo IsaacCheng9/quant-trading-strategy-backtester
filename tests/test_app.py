@@ -2,6 +2,7 @@
 
 import datetime
 import random
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -1020,7 +1021,7 @@ def test_prepare_single_ticker_strategy_buy_and_hold_ignores_optimise_flag(
 def test_cached_is_same_company_uses_ciks_after_data_cache_clear(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify Streamlit-cached CIKs avoid Yahoo fallback after cache clear."""
+    """Verify Streamlit-cached CIKs avoid Yahoo fallback after data cache clear."""
     fetch_calls = 0
     cik_map = {
         "GOOG": "0001652044",
@@ -1029,8 +1030,9 @@ def test_cached_is_same_company_uses_ciks_after_data_cache_clear(
         "MSFT": "0000789019",
     }
 
-    def mock_get_ciks() -> dict[str, str]:
+    def mock_get_ciks(*, force_refresh: bool = False) -> dict[str, str]:
         nonlocal fetch_calls
+        assert force_refresh is True
         fetch_calls += 1
         return dict(cik_map)
 
@@ -1051,20 +1053,24 @@ def test_cached_is_same_company_uses_ciks_after_data_cache_clear(
 
     # Clearing data.py caches must not trigger Yahoo fallback or a refetch.
     data.clear_data_caches()
-    app._cached_is_same_company.clear()
     assert app._cached_is_same_company("GOOG", "GOOGL") is True
     assert app._cached_is_same_company("AAPL", "MSFT") is False
     assert fetch_calls == 1
+
+    # Clearing the same-company wrapper clears CIK cache and forces refresh.
+    app._cached_is_same_company.clear()
+    assert app._cached_is_same_company("GOOG", "GOOGL") is True
+    assert fetch_calls == 2
 
 
 def test_cached_cik_loader_does_not_stick_on_transient_empty_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify transient empty CIK lookups are cleared and retried later."""
+    """Verify transient empty CIK lookups are not cached and recover later."""
     responses = iter([{}, {"GOOG": "0001652044", "GOOGL": "0001652044"}])
     monkeypatch.setattr(
         "quant_trading_strategy_backtester.app.get_sp500_company_ciks",
-        lambda: next(responses),
+        lambda *, force_refresh=False: next(responses),
     )
 
     assert app._get_sp500_company_ciks_cached() == {}
@@ -2219,19 +2225,19 @@ def test_apptest_from_file_reuses_cached_optimisation_bundle_on_sidebar_toggle(
         benchmark_calcs += 1
         return real_benchmark_calc(*args, **kwargs)
 
-    real_save = storage.InMemoryStrategyStore.save
+    real_upsert = storage.InMemoryStrategyStore.upsert
     save_calls = 0
 
-    def spy_save(self: storage.InMemoryStrategyStore, record: StrategyRecord) -> bool:
+    def spy_upsert(self: storage.InMemoryStrategyStore, record: StrategyRecord) -> bool:
         nonlocal save_calls
         save_calls += 1
-        return real_save(self, record)
+        return real_upsert(self, record)
 
     monkeypatch.setattr(data, "load_yfinance_data_one_ticker", spy_load_one)
     monkeypatch.setattr(
         benchmark, "calculate_benchmark_relative_metrics", spy_benchmark_calc
     )
-    monkeypatch.setattr(storage.InMemoryStrategyStore, "save", spy_save)
+    monkeypatch.setattr(storage.InMemoryStrategyStore, "upsert", spy_upsert)
     monkeypatch.setattr(
         data,
         "get_full_company_name",
@@ -3225,15 +3231,15 @@ def test_main_persists_refreshed_trading_day_to_sqlite_despite_same_requested_en
         ]
     )
 
-    real_save = sqlite_store.save
+    real_upsert = sqlite_store.upsert
     save_calls = 0
 
-    def spy_save(record: StrategyRecord) -> bool:
+    def spy_upsert(record: StrategyRecord) -> bool:
         nonlocal save_calls
         save_calls += 1
-        return real_save(record)
+        return real_upsert(record)
 
-    monkeypatch.setattr(sqlite_store, "save", spy_save)
+    monkeypatch.setattr(sqlite_store, "upsert", spy_upsert)
 
     fake_session_state: dict[str, Any] = {}
     monkeypatch.setattr(app.st, "session_state", fake_session_state)
@@ -3919,3 +3925,1207 @@ def test_main_rejected_download_evicts_only_rejected_cache_entry(
     app.main()
     assert download_counts[bad_ticker] == 2
     assert download_counts[good_ticker] == 1
+
+
+@pytest.mark.parametrize("store_kind", ["sqlite", "memory"])
+def test_main_resubmitting_revised_closes_over_same_dates_upserts_metrics(
+    monkeypatch: pytest.MonkeyPatch,
+    sqlite_store: SQLiteStrategyStore,
+    store_kind: str,
+) -> None:
+    """Verify revised AAPL closes over identical dates update stored metrics."""
+    dates = [datetime.date(2024, 1, 2), datetime.date(2024, 1, 3)]
+    first_frame = pl.DataFrame({"Date": dates, "Close": [100.0, 110.0]})
+    revised_frame = pl.DataFrame({"Date": dates, "Close": [100.0, 130.0]})
+    active_frame = {"df": first_frame}
+
+    store: SQLiteStrategyStore | InMemoryStrategyStore = (
+        sqlite_store if store_kind == "sqlite" else InMemoryStrategyStore()
+    )
+    real_upsert = store.upsert
+    persist_calls = 0
+
+    def spy_upsert(record: StrategyRecord) -> bool:
+        nonlocal persist_calls
+        persist_calls += 1
+        return real_upsert(record)
+
+    monkeypatch.setattr(store, "upsert", spy_upsert)
+
+    config = BacktestConfig(
+        ticker="AAPL",
+        start_date=dates[0],
+        end_date=dates[-1],
+        strategy_type="Buy and Hold",
+        auto_select_tickers=False,
+        optimise=False,
+        walk_forward=False,
+        strategy_params={},
+    )
+    unsubmitted_config = BacktestConfig(
+        ticker="MSFT",
+        start_date=dates[0],
+        end_date=dates[-1],
+        strategy_type="Buy and Hold",
+        auto_select_tickers=False,
+        optimise=False,
+        walk_forward=False,
+        strategy_params={},
+    )
+    sidebar_calls = iter(
+        [
+            (config, True),
+            (unsubmitted_config, False),
+            (config, True),
+        ]
+    )
+
+    monkeypatch.setattr(app.st, "session_state", {})
+    monkeypatch.setattr(app, "get_sidebar_inputs", lambda: next(sidebar_calls))
+    monkeypatch.setattr(
+        app, "load_yfinance_data_one_ticker", lambda *_a: active_frame["df"]
+    )
+    monkeypatch.setattr(app, "get_full_company_name", lambda _t: "Apple Inc.")
+    monkeypatch.setattr(
+        app, "_compute_benchmark_comparison", lambda *_a, **_k: (None, None)
+    )
+    monkeypatch.setattr(app, "display_performance_metrics", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "plot_equity_curve", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "plot_strategy_returns", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "display_returns_by_month", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "display_trade_ledger", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "display_historical_results", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "_get_strategy_store", lambda: store)
+
+    # First fresh submission saves the 100 -> 110 run.
+    app.main()
+    assert persist_calls == 1
+    first_persisted = store.list_recent()
+    assert len(first_persisted) == 1
+    assert first_persisted[0].total_return == pytest.approx(0.09912)
+
+    # Unsubmitted replay performs zero redundant writes.
+    app.main()
+    assert persist_calls == 1
+
+    # Second fresh submission with revised 100 -> 130 closes updates metrics.
+    active_frame["df"] = revised_frame
+    app._cached_load_yfinance_data_one_ticker.clear()
+    app.main()
+
+    assert persist_calls == 2
+    updated = store.list_recent()
+    assert len(updated) == 1
+    assert updated[0].total_return == pytest.approx(0.29896)
+
+
+def test_persist_strategy_record_falls_back_to_save_for_minimal_store() -> None:
+    """Verify minimal StrategyStore doubles without upsert still work via save."""
+    saved: list[StrategyRecord] = []
+
+    class _MinimalStore:
+        def save(self, record: StrategyRecord) -> bool:
+            saved.append(record)
+            return True
+
+        def list_recent(self, limit: int | None = None) -> list[StrategyRecord]:
+            return list(saved) if limit is None else list(saved[:limit])
+
+    record = StrategyRecord(
+        name="BuyAndHoldStrategy",
+        parameters={},
+        total_return=0.10,
+        sharpe_ratio=1.0,
+        max_drawdown=-0.02,
+        tickers="AAPL",
+        start_date=datetime.date(2024, 1, 2),
+        end_date=datetime.date(2024, 1, 3),
+    )
+    assert app._persist_strategy_record(_MinimalStore(), record) is True
+    assert saved == [record]
+
+
+def _get_streamlit_mem_cache(cached_func: Any) -> Any:
+    """Return the underlying TTLCache for a Streamlit @st.cache_data function."""
+    function_cache = cast(
+        Any,
+        cached_func._info.get_function_cache(cached_func._function_key),
+    )
+    return function_cache.storage._mem_cache
+
+
+def test_cache_ttls_and_non_empty_recovery_for_market_and_benchmark_loaders(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify TTLs and that empty/invalid market, SPY, and name loads retry."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(4)]
+    valid_one = pl.DataFrame({"Date": dates, "Close": [100.0, 101.0, 102.0, 103.0]})
+    valid_two = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close_1": [100.0, 101.0, 102.0, 103.0],
+            "Close_2": [200.0, 202.0, 204.0, 206.0],
+        }
+    )
+    valid_many_with_gap = pl.DataFrame(
+        {
+            "Date": dates,
+            "AAPL": [100.0, None, 102.0, 103.0],
+            "MSFT": [200.0, 201.0, 202.0, 203.0],
+        }
+    )
+    missing_col_many = pl.DataFrame(
+        {"Date": dates, "AAPL": [100.0, 101.0, 102.0, 103.0]}
+    )
+
+    # 1. Single-ticker empty & invalid frames are not cached and recover.
+    one_responses = iter([pl.DataFrame(), valid_one])
+    one_calls = 0
+
+    def fake_one(_ticker: str, _s: datetime.date, _e: datetime.date) -> pl.DataFrame:
+        nonlocal one_calls
+        one_calls += 1
+        return next(one_responses)
+
+    monkeypatch.setattr(app, "load_yfinance_data_one_ticker", fake_one)
+    assert app._cached_load_yfinance_data_one_ticker(
+        "AAPL", dates[0], dates[-1]
+    ).is_empty()
+    assert app._cached_load_yfinance_data_one_ticker(
+        "AAPL", dates[0], dates[-1]
+    ).equals(valid_one)
+    assert app._cached_load_yfinance_data_one_ticker(
+        "AAPL", dates[0], dates[-1]
+    ).equals(valid_one)
+    assert one_calls == 2
+
+    # 2. Two-ticker empty frames are not cached and recover.
+    two_responses = iter([pl.DataFrame(), valid_two])
+    two_calls = 0
+
+    def fake_two(
+        _t1: str, _t2: str, _s: datetime.date, _e: datetime.date
+    ) -> pl.DataFrame:
+        nonlocal two_calls
+        two_calls += 1
+        return next(two_responses)
+
+    monkeypatch.setattr(app, "load_yfinance_data_two_tickers", fake_two)
+    assert app._cached_load_yfinance_data_two_tickers(
+        "AAPL", "MSFT", dates[0], dates[-1]
+    ).is_empty()
+    assert app._cached_load_yfinance_data_two_tickers(
+        "AAPL", "MSFT", dates[0], dates[-1]
+    ).equals(valid_two)
+    assert app._cached_load_yfinance_data_two_tickers(
+        "AAPL", "MSFT", dates[0], dates[-1]
+    ).equals(valid_two)
+    assert two_calls == 2
+
+    # 3. Benchmark SPY transient empty download does not stick in cache.
+    spy_responses = iter([pl.DataFrame(), valid_one])
+    spy_calls = 0
+
+    def fake_spy(_ticker: str, _s: datetime.date, _e: datetime.date) -> pl.DataFrame:
+        nonlocal spy_calls
+        spy_calls += 1
+        return next(spy_responses)
+
+    monkeypatch.setattr(app, "load_yfinance_data_one_ticker", fake_spy)
+    results = pl.DataFrame({"Date": dates, "strategy_returns": [0.0, 0.01, 0.01, 0.01]})
+    first_metrics, first_warning = app._compute_benchmark_comparison(results, valid_one)
+    assert first_metrics is None
+    assert first_warning is not None
+    assert "no benchmark data" in first_warning
+    second_metrics, second_warning = app._compute_benchmark_comparison(
+        results, valid_one
+    )
+    assert second_warning is None
+    assert second_metrics is not None
+    assert second_metrics["Benchmark Observations"] == 3
+    assert spy_calls == 2
+
+    # 4. Multi-ticker empty or incomplete batch is not cached, while valid
+    # batch with a legitimate null gap is cached.
+    many_responses = iter([pl.DataFrame(), missing_col_many, valid_many_with_gap])
+    many_calls = 0
+
+    def fake_many(_tickers: Any, _s: datetime.date, _e: datetime.date) -> pl.DataFrame:
+        nonlocal many_calls
+        many_calls += 1
+        return next(many_responses)
+
+    monkeypatch.setattr(app, "load_yfinance_data_many_tickers", fake_many)
+    assert app._cached_load_yfinance_data_many_tickers(
+        ("AAPL", "MSFT"), dates[0], dates[-1]
+    ).is_empty()
+    partial = app._cached_load_yfinance_data_many_tickers(
+        ("AAPL", "MSFT"), dates[0], dates[-1]
+    )
+    assert partial.columns == ["Date", "AAPL"]
+    full_first = app._cached_load_yfinance_data_many_tickers(
+        ("AAPL", "MSFT"), dates[0], dates[-1]
+    )
+    full_second = app._cached_load_yfinance_data_many_tickers(
+        ("AAPL", "MSFT"), dates[0], dates[-1]
+    )
+    assert full_first.equals(valid_many_with_gap)
+    assert full_second.equals(valid_many_with_gap)
+    assert many_calls == 3
+
+    # 5. Company name None, blank, and ticker fallback are not cached.
+    name_responses: list[str | None] = [None, "   ", "NVDA", "NVIDIA Corporation"]
+    name_calls = 0
+
+    def fake_name(_ticker: str) -> str | None:
+        nonlocal name_calls
+        val = name_responses[name_calls]
+        name_calls += 1
+        return val
+
+    monkeypatch.setattr(app, "get_full_company_name", fake_name)
+    assert app._cached_get_full_company_name("   ") is None
+    assert app._cached_get_full_company_name("NVDA") is None
+    assert app._cached_get_full_company_name("NVDA") == "   "
+    assert app._cached_get_full_company_name("NVDA") == "NVDA"
+    assert app._cached_get_full_company_name("NVDA") == "NVIDIA Corporation"
+    assert app._cached_get_full_company_name("NVDA") == "NVIDIA Corporation"
+    assert name_calls == 4
+
+    # 6. Verify configured TTL values on the underlying Streamlit caches.
+    assert (
+        _get_streamlit_mem_cache(app._load_yfinance_data_one_ticker_cached_impl).ttl
+        == app.MARKET_DATA_CACHE_TTL_SECONDS
+        == 3600
+    )
+    assert (
+        _get_streamlit_mem_cache(app._load_yfinance_data_two_tickers_cached_impl).ttl
+        == app.MARKET_DATA_CACHE_TTL_SECONDS
+        == 3600
+    )
+    assert (
+        _get_streamlit_mem_cache(app._load_yfinance_data_many_tickers_cached_impl).ttl
+        == app.MARKET_DATA_CACHE_TTL_SECONDS
+        == 3600
+    )
+    assert (
+        _get_streamlit_mem_cache(app._get_full_company_name_cached_impl).ttl
+        == app.STATIC_METADATA_CACHE_TTL_SECONDS
+        == 86400
+    )
+
+
+def test_many_ticker_batch_corrupt_training_drops_ticker_and_recovers_on_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify corrupt training close drops AAPL, picks MSFT, then recovers."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(10)]
+    # Training slice is dates[0..6] (7 rows). AAPL has 0.0 at index 3 on run 1.
+    corrupt_train_batch = pl.DataFrame(
+        {
+            "Date": dates,
+            "AAPL": [
+                100.0,
+                110.0,
+                120.0,
+                0.0,
+                140.0,
+                150.0,
+                160.0,
+                170.0,
+                180.0,
+                190.0,
+            ],
+            "MSFT": [
+                100.0,
+                101.0,
+                102.0,
+                103.0,
+                104.0,
+                105.0,
+                106.0,
+                107.0,
+                108.0,
+                109.0,
+            ],
+        }
+    )
+    clean_batch = pl.DataFrame(
+        {
+            "Date": dates,
+            "AAPL": [
+                100.0,
+                110.0,
+                120.0,
+                130.0,
+                140.0,
+                150.0,
+                160.0,
+                170.0,
+                180.0,
+                190.0,
+            ],
+            "MSFT": [
+                100.0,
+                101.0,
+                102.0,
+                103.0,
+                104.0,
+                105.0,
+                106.0,
+                107.0,
+                108.0,
+                109.0,
+            ],
+        }
+    )
+    batches = iter([corrupt_train_batch, clean_batch])
+    batch_calls = 0
+
+    def fake_load_many(
+        _tickers: Any, _s: datetime.date, _e: datetime.date
+    ) -> pl.DataFrame:
+        nonlocal batch_calls
+        batch_calls += 1
+        return next(batches)
+
+    monkeypatch.setattr(app, "load_yfinance_data_many_tickers", fake_load_many)
+    top_companies = [("AAPL", 3.0), ("MSFT", 2.0)]
+
+    # Run 1 drops AAPL (corrupt in training) and selects MSFT without caching.
+    winner_1, _, _ = optimiser.optimise_buy_and_hold_ticker(
+        top_companies,
+        dates[0],
+        dates[-1],
+        load_many_tickers=app._cached_load_yfinance_data_many_tickers,
+    )
+    assert winner_1 == "MSFT"
+    assert batch_calls == 1
+
+    # Run 2 refetches the clean batch and selects AAPL.
+    winner_2, _, _ = optimiser.optimise_buy_and_hold_ticker(
+        top_companies,
+        dates[0],
+        dates[-1],
+        load_many_tickers=app._cached_load_yfinance_data_many_tickers,
+    )
+    assert winner_2 == "AAPL"
+    assert batch_calls == 2
+
+
+def test_many_ticker_batch_corrupt_validation_has_zero_lookahead_and_errors_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify corrupt validation close keeps AAPL as winner and errors cleanly."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(10)]
+    # AAPL beats MSFT on dates[0..6] (training) but has 0.0 on dates[9] (val).
+    corrupt_val_batch = pl.DataFrame(
+        {
+            "Date": dates,
+            "AAPL": [
+                100.0,
+                110.0,
+                120.0,
+                130.0,
+                140.0,
+                150.0,
+                160.0,
+                170.0,
+                180.0,
+                0.0,
+            ],
+            "MSFT": [
+                100.0,
+                101.0,
+                102.0,
+                103.0,
+                104.0,
+                105.0,
+                106.0,
+                107.0,
+                108.0,
+                109.0,
+            ],
+        }
+    )
+    clean_batch = corrupt_val_batch.with_columns(
+        pl.when(pl.col("AAPL") == 0.0)
+        .then(190.0)
+        .otherwise(pl.col("AAPL"))
+        .alias("AAPL")
+    )
+    phase = {"clean": False}
+    followup_tickers: list[str] = []
+
+    def fake_load_many(
+        _tickers: Any, _s: datetime.date, _e: datetime.date
+    ) -> pl.DataFrame:
+        return clean_batch if phase["clean"] else corrupt_val_batch
+
+    def fake_load_one(
+        ticker: str, _s: datetime.date, _e: datetime.date
+    ) -> pl.DataFrame:
+        followup_tickers.append(ticker)
+        source = clean_batch if phase["clean"] else corrupt_val_batch
+        return source.select(["Date", pl.col(ticker).alias("Close")])
+
+    config = BacktestConfig(
+        ticker=None,
+        start_date=dates[0],
+        end_date=dates[-1],
+        strategy_type="Buy and Hold",
+        auto_select_tickers=True,
+        optimise=False,
+        walk_forward=False,
+        strategy_params={},
+    )
+    fake_session_state: dict[str, Any] = {}
+    errors: list[str] = []
+    saved_store = InMemoryStrategyStore()
+
+    monkeypatch.setattr(app.st, "session_state", fake_session_state)
+    monkeypatch.setattr(app.st, "error", errors.append)
+    monkeypatch.setattr(app, "get_sidebar_inputs", lambda: (config, True))
+    monkeypatch.setattr(
+        app,
+        "_cached_get_top_sp500_companies",
+        lambda _n: [("AAPL", 3.0), ("MSFT", 2.0)],
+    )
+    monkeypatch.setattr(app, "load_yfinance_data_many_tickers", fake_load_many)
+    monkeypatch.setattr(app, "load_yfinance_data_one_ticker", fake_load_one)
+    monkeypatch.setattr(app, "get_full_company_name", lambda t: f"{t} Inc.")
+    monkeypatch.setattr(
+        app, "_compute_benchmark_comparison", lambda *_a, **_k: (None, None)
+    )
+    monkeypatch.setattr(app, "display_performance_metrics", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "plot_equity_curve", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "plot_strategy_returns", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "display_returns_by_month", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "display_trade_ledger", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "display_historical_results", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "_get_strategy_store", lambda: saved_store)
+
+    # Attempt 1: AAPL still wins training selection (zero look-ahead - never
+    # switches to MSFT), and final validation errors cleanly without saving.
+    app.main()
+    assert followup_tickers == ["AAPL"]
+    assert len(errors) == 1
+    assert "invalid dates or prices" in errors[0]
+    assert saved_store.list_recent() == []
+    assert "cached_backtest_bundle" not in fake_session_state
+
+    # Attempt 2: after Yahoo recovers, both batch and single loader refetch.
+    phase["clean"] = True
+    app.main()
+    assert followup_tickers == ["AAPL", "AAPL"]
+    assert len(errors) == 1
+    assert len(saved_store.list_recent()) == 1
+    assert saved_store.list_recent()[0].tickers == "AAPL"
+
+
+def test_entirely_corrupt_many_ticker_batch_skips_pair_capture_and_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify entirely corrupt batch returns empty, skips capture, and retries."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(10)]
+    all_corrupt_batch = pl.DataFrame(
+        {
+            "Date": dates,
+            "AAPL": [0.0] * 10,
+            "MSFT": [float("nan")] * 10,
+        }
+    )
+    clean_batch = pl.DataFrame(
+        {
+            "Date": dates,
+            "AAPL": [100.0 + i * 2.0 for i in range(10)],
+            "MSFT": [200.0 + i * 1.0 for i in range(10)],
+        }
+    )
+
+    # Direct check: invalid batch returns empty and never appends capture.
+    captured: list[pl.DataFrame] = []
+    token = app._ACTIVE_PAIR_BATCH_CAPTURE.set(captured)
+    try:
+        batches = iter([all_corrupt_batch, clean_batch])
+        monkeypatch.setattr(
+            app,
+            "load_yfinance_data_many_tickers",
+            lambda *_a: next(batches),
+        )
+        first = app._cached_load_yfinance_data_many_tickers(
+            ("AAPL", "MSFT"), dates[0], dates[-1]
+        )
+        assert first.is_empty()
+        assert captured == []
+
+        second = app._cached_load_yfinance_data_many_tickers(
+            ("AAPL", "MSFT"), dates[0], dates[-1]
+        )
+        assert second.equals(clean_batch)
+        assert len(captured) == 1
+    finally:
+        app._ACTIVE_PAIR_BATCH_CAPTURE.reset(token)
+
+    # Also test end-to-end in app.main(): corrupt batch errors cleanly then
+    # recovers on retry.
+    app._cached_load_yfinance_data_many_tickers.clear()
+    phase = {"clean": False}
+    monkeypatch.setattr(
+        app,
+        "load_yfinance_data_many_tickers",
+        lambda *_a: clean_batch if phase["clean"] else all_corrupt_batch,
+    )
+    monkeypatch.setattr(
+        app,
+        "load_yfinance_data_one_ticker",
+        lambda ticker, *_a: clean_batch.select(["Date", pl.col(ticker).alias("Close")]),
+    )
+    monkeypatch.setattr(
+        app,
+        "_cached_get_top_sp500_companies",
+        lambda _n: [("AAPL", 3.0), ("MSFT", 2.0)],
+    )
+    monkeypatch.setattr(app, "get_full_company_name", lambda t: f"{t} Inc.")
+    monkeypatch.setattr(
+        app, "_compute_benchmark_comparison", lambda *_a, **_k: (None, None)
+    )
+    monkeypatch.setattr(app, "display_performance_metrics", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "plot_equity_curve", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "plot_strategy_returns", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "display_returns_by_month", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "display_trade_ledger", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "display_historical_results", lambda *_a, **_k: None)
+
+    config = BacktestConfig(
+        ticker=None,
+        start_date=dates[0],
+        end_date=dates[-1],
+        strategy_type="Buy and Hold",
+        auto_select_tickers=True,
+        optimise=False,
+        walk_forward=False,
+        strategy_params={},
+    )
+    saved_store = InMemoryStrategyStore()
+    errors: list[str] = []
+    monkeypatch.setattr(app.st, "session_state", {})
+    monkeypatch.setattr(app.st, "error", errors.append)
+    monkeypatch.setattr(app, "get_sidebar_inputs", lambda: (config, True))
+    monkeypatch.setattr(app, "_get_strategy_store", lambda: saved_store)
+
+    app.main()
+    assert len(errors) == 1
+    assert "Buy and Hold optimisation failed" in errors[0]
+    assert saved_store.list_recent() == []
+
+    phase["clean"] = True
+    app.main()
+    assert len(errors) == 1
+    assert len(saved_store.list_recent()) == 1
+    assert saved_store.list_recent()[0].tickers == "AAPL"
+
+
+def test_sanitise_many_ticker_result_edge_cases() -> None:
+    """Verify _sanitise_many_ticker_result handles bad dates, short frames, ints."""
+    assert app._sanitise_many_ticker_result(pl.DataFrame(), ("AAPL",)).is_empty()
+    bad_dates = pl.DataFrame({"Date": ["not-a-date"], "AAPL": [100.0]})
+    assert app._sanitise_many_ticker_result(bad_dates, ("AAPL",)).is_empty()
+    one_row = pl.DataFrame({"Date": [datetime.date(2020, 1, 1)], "AAPL": [100]})
+    assert app._sanitise_many_ticker_result(one_row, ()).is_empty()
+    # split_idx == 0 uses all rows; integer close > 0 is accepted.
+    assert app._sanitise_many_ticker_result(one_row, ("AAPL",)).equals(one_row)
+    bad_types = pl.DataFrame(
+        {
+            "Date": [datetime.date(2020, 1, 1), datetime.date(2020, 1, 2)],
+            "STR": ["a", "b"],
+            "NONE": [None, None],
+            "ALL_NULL_FLOAT": pl.Series([None, None], dtype=pl.Float64),
+        }
+    )
+    assert app._sanitise_many_ticker_result(
+        bad_types, ("STR", "NONE", "ALL_NULL_FLOAT")
+    ).is_empty()
+
+
+def test_sp500_ranking_missing_cik_and_market_cap_is_not_cached_until_complete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ranking missing a constituent without CIK or cap is not cached."""
+    html = """
+    <table>
+      <thead><tr><th>Symbol</th><th>Security</th><th>CIK</th></tr></thead>
+      <tbody>
+        <tr><td>AAPL</td><td>Apple</td><td>0000320193</td></tr>
+        <tr><td>MSFT</td><td>Microsoft</td><td>0000789019</td></tr>
+        <tr><td>NVDA</td><td>NVIDIA</td><td>0001045810</td></tr>
+        <tr><td>ORPHAN</td><td>Orphan Corp</td><td></td></tr>
+      </tbody>
+    </table>
+    """
+    wiki_calls = 0
+    include_orphan_cap = {"ready": False}
+
+    class FakeResponse:
+        text = html
+
+        def raise_for_status(self) -> None:
+            return None
+
+    def fake_get(*_args: Any, **_kwargs: Any) -> FakeResponse:
+        nonlocal wiki_calls
+        wiki_calls += 1
+        return FakeResponse()
+
+    caps = {"AAPL": 3000.0, "MSFT": 2800.0, "NVDA": 2500.0}
+
+    class FakeTicker:
+        def __init__(self, symbol: str) -> None:
+            cap = (
+                1500.0
+                if symbol == "ORPHAN" and include_orphan_cap["ready"]
+                else caps.get(symbol)
+            )
+            self.fast_info = {"marketCap": cap}
+            self.info: dict[str, Any] = {}
+
+    monkeypatch.setattr("requests.get", fake_get)
+    monkeypatch.setattr("yfinance.Ticker", FakeTicker)
+
+    with pytest.raises(ValueError, match="num_companies must be non-negative"):
+        app._cached_get_top_sp500_companies(-1)
+
+    # Attempt 1: ORPHAN lacks BOTH its CIK and its market cap (3/4 = 75%
+    # coverage passes data.py's 50% threshold, yet ranking is incomplete).
+    first = app._cached_get_top_sp500_companies(2)
+    assert first == [("AAPL", 3000.0), ("MSFT", 2800.0)]
+    assert wiki_calls == 1
+
+    # Attempt 2: incomplete ranking must NOT have been cached, so Wikipedia is
+    # re-fetched once ORPHAN's market cap recovers.
+    include_orphan_cap["ready"] = True
+    second = app._cached_get_top_sp500_companies(0)
+    assert [ticker for ticker, _ in second] == ["AAPL", "MSFT", "NVDA", "ORPHAN"]
+    assert wiki_calls == 2
+
+    # Attempt 3: complete ranking is now cached (zero extra fetches).
+    third = app._cached_get_top_sp500_companies(2)
+    assert third == [("AAPL", 3000.0), ("MSFT", 2800.0)]
+    assert wiki_calls == 2
+
+
+def test_cik_clear_and_simulated_24h_ttl_expiry_refresh_candidate_pairs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify CIK clear and 24h TTL expiry refresh data.py CIKs automatically."""
+    html_initial = """
+    <table>
+      <thead><tr><th>Symbol</th><th>CIK</th></tr></thead>
+      <tbody>
+        <tr><td>GOOG</td><td>0001652044</td></tr>
+        <tr><td>GOOGL</td><td>0009999999</td></tr>
+        <tr><td>AAPL</td><td>0000320193</td></tr>
+      </tbody>
+    </table>
+    """
+    html_updated = """
+    <table>
+      <thead><tr><th>Symbol</th><th>CIK</th></tr></thead>
+      <tbody>
+        <tr><td>GOOG</td><td>0001652044</td></tr>
+        <tr><td>GOOGL</td><td>0001652044</td></tr>
+        <tr><td>AAPL</td><td>0000320193</td></tr>
+      </tbody>
+    </table>
+    """
+    active_html = {"text": html_initial}
+    wiki_calls = 0
+
+    class FakeResponse:
+        def __init__(self, text: str) -> None:
+            self.text = text
+
+        def raise_for_status(self) -> None:
+            return None
+
+    def fake_get(*_args: Any, **_kwargs: Any) -> FakeResponse:
+        nonlocal wiki_calls
+        wiki_calls += 1
+        return FakeResponse(active_html["text"])
+
+    monkeypatch.setattr("requests.get", fake_get)
+    monkeypatch.setattr(
+        "yfinance.Ticker",
+        lambda *_a, **_k: pytest.fail("CIK check must not call Yahoo Finance"),
+    )
+
+    top_companies = [("GOOG", 2000.0), ("GOOGL", 1900.0), ("AAPL", 3000.0)]
+
+    # Initially GOOG and GOOGL have distinct CIKs -> pair is kept.
+    pairs_initial = optimiser._candidate_pairs(
+        top_companies, same_company_check=app._cached_is_same_company
+    )
+    assert ("GOOG", "GOOGL") in pairs_initial
+    assert wiki_calls == 1
+
+    # Case 1: explicit Streamlit CIK cache clear refreshes data.py without
+    # calling data.clear_data_caches().
+    active_html["text"] = html_updated
+    app._cached_get_sp500_company_ciks.clear()
+    pairs_after_clear = optimiser._candidate_pairs(
+        top_companies, same_company_check=app._cached_is_same_company
+    )
+    assert ("GOOG", "GOOGL") not in pairs_after_clear
+    assert wiki_calls == 2
+
+    # Case 2: simulated 24h TTL expiry on the Streamlit CIK cache refreshes
+    # data.py via force_refresh=True without any manual cache clear calls.
+    active_html["text"] = html_initial
+    mem_cache = _get_streamlit_mem_cache(app._get_sp500_company_ciks_cached_impl)
+    assert mem_cache.ttl == app.STATIC_METADATA_CACHE_TTL_SECONDS == 86400
+    mem_cache.expire(mem_cache.timer() + app.STATIC_METADATA_CACHE_TTL_SECONDS + 1)
+
+    pairs_after_ttl = optimiser._candidate_pairs(
+        top_companies, same_company_check=app._cached_is_same_company
+    )
+    assert ("GOOG", "GOOGL") in pairs_after_ttl
+    assert wiki_calls == 3
+
+    # Expire again after Wikipedia fixes GOOG/GOOGL back to matching CIKs.
+    active_html["text"] = html_updated
+    mem_cache.expire(mem_cache.timer() + app.STATIC_METADATA_CACHE_TTL_SECONDS + 1)
+    pairs_after_second_ttl = optimiser._candidate_pairs(
+        top_companies, same_company_check=app._cached_is_same_company
+    )
+    assert ("GOOG", "GOOGL") not in pairs_after_second_ttl
+    assert wiki_calls == 4
+
+
+def test_slow_name_lookup_race_never_poisons_refreshed_cik_identity_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify slow name lookup never restores stale False after CIK refresh."""
+    ciks_state: dict[str, str] = {}
+    entered_lookup = threading.Event()
+    release_lookup = threading.Event()
+    thread_results: list[bool] = []
+
+    def fake_get_ciks(*, force_refresh: bool = False) -> dict[str, str]:
+        return dict(ciks_state)
+
+    def slow_full_name(ticker: str) -> str | None:
+        if ticker == "GOOG":
+            entered_lookup.set()
+            release_lookup.wait(timeout=5.0)
+            return "Alphabet Class C"
+        return "Alphabet Class A"
+
+    monkeypatch.setattr(app, "get_sp500_company_ciks", fake_get_ciks)
+    monkeypatch.setattr(app, "get_full_company_name", slow_full_name)
+
+    def worker() -> None:
+        thread_results.append(app._cached_is_same_company("GOOG", "GOOGL"))
+
+    worker_thread = threading.Thread(target=worker)
+    worker_thread.start()
+    assert entered_lookup.wait(timeout=5.0)
+
+    # While worker is blocked on the slow Yahoo name lookup, CIKs refresh.
+    ciks_state.update({"GOOG": "0001652044", "GOOGL": "0001652044"})
+    app._cached_get_sp500_company_ciks.clear()
+
+    # Release worker so its stale mismatched-name check finishes with False.
+    release_lookup.set()
+    worker_thread.join(timeout=5.0)
+    assert thread_results == [False]
+
+    # Subsequent checks read CIKs directly and must return True (not stale False).
+    assert app._cached_is_same_company("GOOG", "GOOGL") is True
+    assert app._cached_is_same_company("GOOG", "GOOG") is True
+    assert app._cached_is_same_company("", "GOOG") is False
+
+
+def test_missing_cik_failing_name_lookups_are_linear_per_run_and_retry_next_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify 20 tickers across 190 pairs trigger 1 CIK and 20 name calls per run."""
+    tickers = [f"T{i:02d}" for i in range(20)]
+    top_companies = [(ticker, float(1000 - i)) for i, ticker in enumerate(tickers)]
+    cik_calls = 0
+    ciks_ready = {"flag": False}
+    name_lookup_calls: list[str] = []
+    should_fail = {"flag": True}
+
+    def fake_get_sp500_company_ciks(*, force_refresh: bool = False) -> dict[str, str]:
+        nonlocal cik_calls
+        cik_calls += 1
+        if not ciks_ready["flag"]:
+            return {}
+        return {
+            ticker: "0000000001" if ticker in ("T00", "T01") else f"{i + 2:010d}"
+            for i, ticker in enumerate(tickers)
+        }
+
+    def fake_get_full_company_name(ticker: str) -> str | None:
+        name_lookup_calls.append(ticker)
+        if should_fail["flag"]:
+            return None
+        if ticker in ("T00", "T01"):
+            return "Shared Corp"
+        return f"{ticker} Holdings"
+
+    monkeypatch.setattr(app, "get_sp500_company_ciks", fake_get_sp500_company_ciks)
+    monkeypatch.setattr(app, "get_full_company_name", fake_get_full_company_name)
+
+    # Run 1 inside a selection scope: 190 candidate pairs trigger only 1 CIK
+    # fetch and 20 name lookups (nested scope reuses the active scope).
+    with app._failed_company_lookup_scope(), app._failed_company_lookup_scope():
+        pairs_run_1 = optimiser._candidate_pairs(
+            top_companies, same_company_check=app._cached_is_same_company
+        )
+    assert len(pairs_run_1) == 190
+    assert cik_calls == 1
+    assert len(name_lookup_calls) == 20
+    assert set(name_lookup_calls) == set(tickers)
+
+    # Run 2 starts a fresh scope and retries both CIK fetch (once) and all 20
+    # tickers cleanly without caching the prior empty CIK response.
+    should_fail["flag"] = False
+    with app._failed_company_lookup_scope():
+        pairs_run_2 = optimiser._candidate_pairs(
+            top_companies, same_company_check=app._cached_is_same_company
+        )
+    assert cik_calls == 2
+    assert len(name_lookup_calls) == 40
+    assert ("T00", "T01") not in pairs_run_2
+    assert len(pairs_run_2) == 189
+
+    # Explicit clear inside an active scope resets failed-CIK memoisation so
+    # subsequent lookups in the same scope refetch and recover.
+    with app._failed_company_lookup_scope():
+        assert app._cached_get_sp500_company_ciks() == {}
+        assert app._cached_get_sp500_company_ciks() == {}
+        assert cik_calls == 3
+
+        ciks_ready["flag"] = True
+        app._cached_get_sp500_company_ciks.clear()
+        pairs_run_3 = optimiser._candidate_pairs(
+            top_companies, same_company_check=app._cached_is_same_company
+        )
+    assert cik_calls == 4
+    assert len(name_lookup_calls) == 40
+    assert ("T00", "T01") not in pairs_run_3
+    assert len(pairs_run_3) == 189
+
+    # Outside a selection scope, blank or failing lookups return None / {} and
+    # retry cleanly without global caching.
+    ciks_ready["flag"] = False
+    app._cached_get_sp500_company_ciks.clear()
+    assert app._cached_get_sp500_company_ciks() == {}
+    assert app._cached_get_sp500_company_ciks() == {}
+    assert cik_calls == 6
+
+    should_fail["flag"] = True
+    assert app._lookup_company_name_for_identity("   ") is None
+    assert app._lookup_company_name_for_identity("UNRESOLVED") is None
+
+
+def test_prepare_pairs_auto_select_reuses_valid_batch_and_falls_back_on_corrupt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify valid pair batch avoids two-ticker refetch while corrupt refetches."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(20)]
+    valid_batch = pl.DataFrame(
+        {
+            "Date": dates,
+            "AAA": [100.0 + i * 0.5 for i in range(20)],
+            "BBB": [200.0 + i * 1.0 for i in range(20)],
+        }
+    )
+    corrupt_batch = valid_batch.with_columns(
+        pl.when(pl.int_range(pl.len()) == 19)
+        .then(0.0)
+        .otherwise(pl.col("AAA"))
+        .alias("AAA")
+    )
+    two_ticker_calls = 0
+
+    def fake_load_two(
+        t1: str, t2: str, _s: datetime.date, _e: datetime.date
+    ) -> pl.DataFrame:
+        nonlocal two_ticker_calls
+        two_ticker_calls += 1
+        return valid_batch.select(
+            ["Date", pl.col(t1).alias("Close_1"), pl.col(t2).alias("Close_2")]
+        )
+
+    def fake_opt_pairs(*_args: Any, **kwargs: Any):
+        load_many = kwargs["load_many_tickers"]
+        load_many(("AAA", "BBB"), dates[0], dates[-1])
+        return (
+            ("AAA", "BBB"),
+            {"window": 5, "entry_z_score": 1.5, "exit_z_score": 0.5},
+            {},
+        )
+
+    monkeypatch.setattr(
+        app,
+        "_cached_get_top_sp500_companies",
+        lambda _n: [("AAA", 2.0), ("BBB", 1.0)],
+    )
+    monkeypatch.setattr(app, "optimise_pairs_trading_tickers", fake_opt_pairs)
+    monkeypatch.setattr(app, "load_yfinance_data_two_tickers", fake_load_two)
+    monkeypatch.setattr(app, "_display_cointegration_result", lambda *_a, **_k: None)
+
+    # 1. Valid batch is captured and reused without calling load_two_tickers.
+    monkeypatch.setattr(app, "load_yfinance_data_many_tickers", lambda *_a: valid_batch)
+    data_valid, display_valid, _ = app.prepare_pairs_trading_strategy_with_optimisation(
+        dates[0],
+        dates[-1],
+        {"window": 5, "entry_z_score": 1.5, "exit_z_score": 0.5},
+        optimise=False,
+    )
+    assert display_valid == "AAA vs. BBB"
+    assert not data_valid.is_empty()
+    assert two_ticker_calls == 0
+
+    # 2. Corrupt batch is NOT captured, so pair prep downloads clean pair data.
+    app._cached_load_yfinance_data_many_tickers.clear()
+    monkeypatch.setattr(
+        app, "load_yfinance_data_many_tickers", lambda *_a: corrupt_batch
+    )
+    data_fallback, display_fallback, _ = (
+        app.prepare_pairs_trading_strategy_with_optimisation(
+            dates[0],
+            dates[-1],
+            {"window": 5, "entry_z_score": 1.5, "exit_z_score": 0.5},
+            optimise=False,
+        )
+    )
+    assert display_fallback == "AAA vs. BBB"
+    assert not data_fallback.is_empty()
+    assert two_ticker_calls == 1
+
+
+def test_failed_sp500_ranking_preserves_cik_cache_and_validates_num_companies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify failed ranking keeps 24h CIK cache and validates num_companies."""
+    html_initial = """
+    <table>
+      <thead><tr><th>Symbol</th><th>CIK</th></tr></thead>
+      <tbody>
+        <tr><td>AAPL</td><td>0000320193</td></tr>
+        <tr><td>MSFT</td><td>0000789019</td></tr>
+        <tr><td>NVDA</td><td>0001045810</td></tr>
+      </tbody>
+    </table>
+    """
+    html_updated = """
+    <table>
+      <thead><tr><th>Symbol</th><th>CIK</th></tr></thead>
+      <tbody>
+        <tr><td>AAPL</td><td>0000320193</td></tr>
+        <tr><td>MSFT</td><td>0000789019</td></tr>
+        <tr><td>GOOG</td><td>0001652044</td></tr>
+      </tbody>
+    </table>
+    """
+    state: dict[str, Any] = {
+        "html": html_initial,
+        "fail_wiki": False,
+        "caps": {"AAPL": 3000.0, "MSFT": 2800.0, "GOOG": 2500.0},
+    }
+    wiki_calls = 0
+
+    class FakeResponse:
+        def __init__(self, text: str) -> None:
+            self.text = text
+
+        def raise_for_status(self) -> None:
+            return None
+
+    def fake_get(*_args: Any, **_kwargs: Any) -> FakeResponse:
+        nonlocal wiki_calls
+        wiki_calls += 1
+        if state["fail_wiki"]:
+            raise RuntimeError("Wikipedia unavailable")
+        return FakeResponse(state["html"])
+
+    class FakeTicker:
+        def __init__(self, symbol: str) -> None:
+            self.fast_info = {"marketCap": state["caps"].get(symbol)}
+            self.info: dict[str, Any] = {}
+
+    monkeypatch.setattr("requests.get", fake_get)
+    monkeypatch.setattr("yfinance.Ticker", FakeTicker)
+
+    # 1. Populate the valid 24h CIK cache.
+    initial_ciks = app._cached_get_sp500_company_ciks()
+    assert initial_ciks == {
+        "AAPL": "0000320193",
+        "MSFT": "0000789019",
+        "NVDA": "0001045810",
+    }
+    assert wiki_calls == 1
+
+    # 2. A failed S&P 500 ranking fetch must NOT evict the valid 24h CIK cache.
+    state["fail_wiki"] = True
+    with pytest.raises(RuntimeError, match="Wikipedia unavailable"):
+        app._cached_get_top_sp500_companies(2)
+    assert wiki_calls == 2
+    assert app._cached_get_sp500_company_ciks() == initial_ciks
+    assert wiki_calls == 2
+
+    # 3. Once ranking succeeds, the Streamlit CIK cache is cleared so updated
+    # constituents are picked up on the next CIK read, and requesting more
+    # companies than available raises RuntimeError.
+    state["fail_wiki"] = False
+    state["html"] = html_updated
+    state["caps"] = {"AAPL": 3000.0, "MSFT": 2800.0}
+    with pytest.raises(RuntimeError, match="fewer than requested 3"):
+        app._cached_get_top_sp500_companies(3)
+    assert wiki_calls == 3
+
+    # Complete ranking caches all 3 companies, refreshes CIKs, and still
+    # rejects requests exceeding the cached universe size.
+    state["caps"] = {"AAPL": 3000.0, "MSFT": 2800.0, "GOOG": 2500.0}
+    top_two = app._cached_get_top_sp500_companies(2)
+    assert top_two == [("AAPL", 3000.0), ("MSFT", 2800.0)]
+    assert wiki_calls == 4
+
+    with pytest.raises(RuntimeError, match="fewer than requested 5"):
+        app._cached_get_top_sp500_companies(5)
+    assert wiki_calls == 4
+
+    refreshed_ciks = app._cached_get_sp500_company_ciks()
+    assert refreshed_ciks == {
+        "AAPL": "0000320193",
+        "MSFT": "0000789019",
+        "GOOG": "0001652044",
+    }
+    assert wiki_calls == 5
+
+
+def test_targeted_cache_clear_normalises_ticker_arguments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify targeted .clear(...) normalises ticker arguments before eviction."""
+    name_calls = 0
+
+    def fake_full_name(ticker: str) -> str:
+        nonlocal name_calls
+        name_calls += 1
+        return f"{ticker} Inc."
+
+    monkeypatch.setattr(app, "get_full_company_name", fake_full_name)
+
+    assert app._cached_get_full_company_name(" aapl ") == "AAPL Inc."
+    assert app._cached_get_full_company_name("AAPL") == "AAPL Inc."
+    assert name_calls == 1
+
+    # Positional targeted clear with unnormalised ticker evicts the entry.
+    app._cached_get_full_company_name.clear(" aapl ")
+    assert app._cached_get_full_company_name(" aapl ") == "AAPL Inc."
+    assert name_calls == 2
+
+    # Keyword targeted clear with unnormalised ticker evicts the entry.
+    app._cached_get_full_company_name.clear(ticker=" aapl ")
+    assert app._cached_get_full_company_name("AAPL") == "AAPL Inc."
+    assert name_calls == 3
+
+    # Zero-arg clear still evicts all entries.
+    app._cached_get_full_company_name.clear()
+    assert app._cached_get_full_company_name("AAPL") == "AAPL Inc."
+    assert name_calls == 4
+
+    # Same normalisation checks for _cached_load_yfinance_data_many_tickers.
+    dates = [datetime.date(2020, 1, 1), datetime.date(2020, 1, 2)]
+    batch = pl.DataFrame(
+        {"Date": dates, "AAPL": [100.0, 101.0], "MSFT": [200.0, 202.0]}
+    )
+    many_calls = 0
+
+    def fake_load_many(
+        _tickers: Any, _s: datetime.date, _e: datetime.date
+    ) -> pl.DataFrame:
+        nonlocal many_calls
+        many_calls += 1
+        return batch
+
+    monkeypatch.setattr(app, "load_yfinance_data_many_tickers", fake_load_many)
+
+    assert app._cached_load_yfinance_data_many_tickers(
+        [" aapl ", "MSFT", "AAPL"], dates[0], dates[-1]
+    ).equals(batch)
+    assert app._cached_load_yfinance_data_many_tickers(
+        ("AAPL", "MSFT"), dates[0], dates[-1]
+    ).equals(batch)
+    assert many_calls == 1
+
+    app._cached_load_yfinance_data_many_tickers.clear(
+        [" aapl ", "MSFT"], dates[0], dates[-1]
+    )
+    assert app._cached_load_yfinance_data_many_tickers(
+        ("AAPL", "MSFT"), dates[0], dates[-1]
+    ).equals(batch)
+    assert many_calls == 2
+
+    app._cached_load_yfinance_data_many_tickers.clear(
+        tickers=[" aapl ", "msft"], start_date=dates[0], end_date=dates[-1]
+    )
+    assert app._cached_load_yfinance_data_many_tickers(
+        ("AAPL", "MSFT"), dates[0], dates[-1]
+    ).equals(batch)
+    assert many_calls == 3
+
+    app._cached_load_yfinance_data_many_tickers.clear()
+    assert app._cached_load_yfinance_data_many_tickers(
+        ("AAPL", "MSFT"), dates[0], dates[-1]
+    ).equals(batch)
+    assert many_calls == 4
+
+
+def test_clear_full_company_name_cache_resets_scoped_failed_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify targeted and zero-arg clears reset scoped failed company names."""
+    should_fail = True
+    calls: list[str] = []
+
+    def fake_full_name(ticker: str) -> str | None:
+        calls.append(ticker)
+        return None if should_fail else f"{ticker} Inc."
+
+    monkeypatch.setattr(app, "get_full_company_name", fake_full_name)
+
+    with app._failed_company_lookup_scope() as scope:
+        assert app._lookup_company_name_for_identity("AAA") is None
+        assert app._lookup_company_name_for_identity("BBB") is None
+        assert app._lookup_company_name_for_identity("AAA") is None
+        assert calls == ["AAA", "BBB"]
+        assert scope.failed_names == {"AAA", "BBB"}
+
+        should_fail = False
+        app._cached_get_full_company_name.clear(" aaa ")
+        assert scope.failed_names == {"BBB"}
+        assert app._lookup_company_name_for_identity("AAA") == "AAA Inc."
+        assert app._lookup_company_name_for_identity("BBB") is None
+        assert calls == ["AAA", "BBB", "AAA"]
+
+        app._cached_get_full_company_name.clear(ticker=" bbb ")
+        assert scope.failed_names == set()
+        assert app._lookup_company_name_for_identity("BBB") == "BBB Inc."
+        assert calls == ["AAA", "BBB", "AAA", "BBB"]
+
+        should_fail = True
+        assert app._lookup_company_name_for_identity("CCC") is None
+        assert app._lookup_company_name_for_identity("DDD") is None
+        assert scope.failed_names == {"CCC", "DDD"}
+
+        should_fail = False
+        app._cached_get_full_company_name.clear()
+        assert scope.failed_names == set()
+        assert app._lookup_company_name_for_identity("CCC") == "CCC Inc."
+        assert app._lookup_company_name_for_identity("DDD") == "DDD Inc."
+        assert calls == ["AAA", "BBB", "AAA", "BBB", "CCC", "DDD", "CCC", "DDD"]

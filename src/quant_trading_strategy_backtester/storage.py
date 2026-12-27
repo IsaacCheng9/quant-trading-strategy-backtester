@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import Any, Protocol, cast
 
-from sqlalchemy import JSON
+from sqlalchemy import JSON, update
 from sqlalchemy.orm import Session as OrmSession
 from sqlalchemy.orm import sessionmaker
 
@@ -170,6 +170,54 @@ def _prepare_record_fields(
     )
 
 
+def _metrics_match(
+    existing_total_return: Any,
+    existing_sharpe_ratio: Any,
+    existing_max_drawdown: Any,
+    *,
+    total_return: float,
+    sharpe_ratio: float | None,
+    max_drawdown: float,
+) -> bool:
+    """Return True if stored performance metrics equal the incoming values."""
+    try:
+        stored_return = float(existing_total_return)
+        stored_drawdown = float(existing_max_drawdown)
+        stored_sharpe = _normalise_sharpe_ratio(existing_sharpe_ratio)
+    except (TypeError, ValueError):
+        return False
+
+    return (
+        math.isfinite(stored_return)
+        and math.isfinite(stored_drawdown)
+        and stored_return == total_return
+        and stored_drawdown == max_drawdown
+        and stored_sharpe == sharpe_ratio
+    )
+
+
+def _begin_sqlite_immediate(session: Any) -> None:
+    """Acquire a SQLite write lock up front so concurrent upserts serialise."""
+    get_connection = getattr(session, "connection", None)
+    if not callable(get_connection):
+        return
+
+    connection = get_connection()
+    dialect = getattr(connection, "dialect", None)
+    exec_driver_sql = getattr(connection, "exec_driver_sql", None)
+    dbapi_in_tx = bool(
+        getattr(getattr(connection, "connection", None), "in_transaction", False)
+    )
+    if (
+        getattr(dialect, "name", None) != "sqlite"
+        or dbapi_in_tx
+        or not callable(exec_driver_sql)
+    ):
+        return
+
+    exec_driver_sql("BEGIN IMMEDIATE")
+
+
 class StrategyStore(Protocol):
     """Protocol for persisting and listing strategy backtest records."""
 
@@ -284,6 +332,109 @@ class SQLiteStrategyStore:
         finally:
             session.close()
 
+    def upsert(self, record: StrategyRecord) -> bool:
+        """Insert a strategy record or overwrite an existing run's metrics.
+
+        Acquire a SQLite ``BEGIN IMMEDIATE`` write lock before reading so
+        concurrent upserts serialise cleanly, and issue a single explicit
+        UPDATE of all four metric/timestamp columns rather than relying on
+        partial ORM dirty-field flushes.
+
+        Args:
+            record: Strategy record to insert or update.
+
+        Returns:
+            True if a row was inserted or updated, False if an identical run
+            already exists with matching metrics.
+
+        Raises:
+            ValueError: If required metrics are non-finite or committing the
+                database transaction fails.
+        """
+        (
+            total_return,
+            max_drawdown,
+            normalised_params,
+            normalised_tickers,
+            normalised_sharpe,
+            created_at,
+        ) = _prepare_record_fields(record)
+
+        session = self._get_session_factory()()
+        try:
+            _begin_sqlite_immediate(session)
+            candidates = (
+                session.query(StrategyModel)
+                .filter_by(
+                    name=record.name,
+                    start_date=record.start_date,
+                    end_date=record.end_date,
+                )
+                .all()
+            )
+            for existing in candidates:
+                if (
+                    _normalise_parameters(existing.parameters) == normalised_params
+                    and _normalise_tickers(existing.tickers) == normalised_tickers
+                ):
+                    if _metrics_match(
+                        existing.total_return,
+                        existing.sharpe_ratio,
+                        existing.max_drawdown,
+                        total_return=total_return,
+                        sharpe_ratio=normalised_sharpe,
+                        max_drawdown=max_drawdown,
+                    ):
+                        session.rollback()
+                        logger.info(
+                            "Strategy %s with identical metrics already exists. "
+                            "Skipping upsert.",
+                            record.name,
+                        )
+                        return False
+
+                    session.execute(
+                        update(StrategyModel)
+                        .where(StrategyModel.id == existing.id)
+                        .values(
+                            total_return=total_return,
+                            sharpe_ratio=normalised_sharpe,
+                            max_drawdown=max_drawdown,
+                            date_created=created_at,
+                        )
+                    )
+                    session.commit()
+                    logger.info(
+                        "Strategy %s metrics updated successfully.", record.name
+                    )
+                    return True
+
+            # Use JSON.NULL when tickers is None so legacy NOT NULL columns
+            # still accept rows without losing None round-tripping.
+            stored_tickers: Any = (
+                JSON.NULL if normalised_tickers is None else normalised_tickers
+            )
+            new_strategy = StrategyModel(
+                date_created=created_at,
+                name=record.name,
+                parameters=normalised_params,
+                total_return=total_return,
+                sharpe_ratio=normalised_sharpe,
+                max_drawdown=max_drawdown,
+                tickers=stored_tickers,
+                start_date=record.start_date,
+                end_date=record.end_date,
+            )
+            session.add(new_strategy)
+            session.commit()
+            logger.info("Strategy %s saved successfully.", record.name)
+            return True
+        except Exception as exc:
+            session.rollback()
+            raise ValueError(f"Failed to save strategy results: {exc!s}") from exc
+        finally:
+            session.close()
+
     def list_recent(self, limit: int | None = None) -> list[StrategyRecord]:
         """Return stored strategy records ordered newest first.
 
@@ -371,6 +522,77 @@ class InMemoryStrategyStore:
                     record.name,
                 )
                 return False
+
+        self._records.append(
+            {
+                "date_created": created_at,
+                "name": record.name,
+                "parameters": normalised_params,
+                "total_return": total_return,
+                "sharpe_ratio": normalised_sharpe,
+                "max_drawdown": max_drawdown,
+                "tickers": normalised_tickers,
+                "start_date": record.start_date,
+                "end_date": record.end_date,
+            }
+        )
+        logger.info("Strategy %s saved to in-memory store.", record.name)
+        return True
+
+    def upsert(self, record: StrategyRecord) -> bool:
+        """Insert a strategy record or overwrite an existing run's metrics.
+
+        Args:
+            record: Strategy record to insert or update.
+
+        Returns:
+            True if a record was inserted or updated, False if an identical
+            run already exists with matching metrics.
+
+        Raises:
+            ValueError: If required metrics are non-finite.
+        """
+        (
+            total_return,
+            max_drawdown,
+            normalised_params,
+            normalised_tickers,
+            normalised_sharpe,
+            created_at,
+        ) = _prepare_record_fields(record)
+
+        for existing in self._records:
+            if (
+                existing.get("name") == record.name
+                and _normalise_parameters(existing.get("parameters"))
+                == normalised_params
+                and _normalise_tickers(existing.get("tickers")) == normalised_tickers
+                and existing.get("start_date") == record.start_date
+                and existing.get("end_date") == record.end_date
+            ):
+                if _metrics_match(
+                    existing.get("total_return"),
+                    existing.get("sharpe_ratio"),
+                    existing.get("max_drawdown"),
+                    total_return=total_return,
+                    sharpe_ratio=normalised_sharpe,
+                    max_drawdown=max_drawdown,
+                ):
+                    logger.info(
+                        "Strategy %s with identical metrics already exists in "
+                        "memory. Skipping upsert.",
+                        record.name,
+                    )
+                    return False
+
+                existing["total_return"] = total_return
+                existing["sharpe_ratio"] = normalised_sharpe
+                existing["max_drawdown"] = max_drawdown
+                existing["date_created"] = created_at
+                logger.info(
+                    "Strategy %s metrics updated in in-memory store.", record.name
+                )
+                return True
 
         self._records.append(
             {

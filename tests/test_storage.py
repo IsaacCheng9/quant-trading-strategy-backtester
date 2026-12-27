@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -508,3 +509,309 @@ def test_ordinary_save_still_skips_duplicate_when_metrics_differ(
         assert stored[0].total_return == pytest.approx(0.10)
         assert stored[0].sharpe_ratio == pytest.approx(1.0)
         assert stored[0].max_drawdown == pytest.approx(-0.05)
+
+
+def test_upsert_inserts_skips_identical_and_updates_revised_metrics(
+    sqlite_store: SQLiteStrategyStore,
+) -> None:
+    """Verify upsert inserts once, skips identical runs, and updates metrics."""
+    memory_store = InMemoryStrategyStore()
+    other_record = _make_record(
+        tickers="MSFT",
+        total_return=0.20,
+        sharpe_ratio=1.5,
+        max_drawdown=-0.03,
+        date_created=datetime(2024, 1, 1, 11, 0, 0, tzinfo=UTC),
+    )
+    initial = _make_record(
+        tickers="AAPL",
+        total_return=0.10,
+        sharpe_ratio=1.0,
+        max_drawdown=-0.05,
+        date_created=datetime(2024, 1, 1, 10, 0, 0, tzinfo=UTC),
+    )
+    identical = _make_record(
+        tickers="AAPL",
+        total_return=0.10,
+        sharpe_ratio=1.0,
+        max_drawdown=-0.05,
+        date_created=datetime(2024, 1, 1, 12, 0, 0, tzinfo=UTC),
+    )
+    revised = _make_record(
+        tickers="AAPL",
+        total_return=0.30,
+        sharpe_ratio=2.4,
+        max_drawdown=-0.01,
+        date_created=datetime(2024, 1, 1, 13, 0, 0, tzinfo=UTC),
+    )
+
+    for store in (sqlite_store, memory_store):
+        assert store.upsert(initial) is True
+        assert store.upsert(other_record) is True
+        assert store.upsert(identical) is False
+        assert [r.tickers for r in store.list_recent()] == ["MSFT", "AAPL"]
+
+        assert store.upsert(revised) is True
+        recent = store.list_recent()
+        assert len(recent) == 2
+        assert [r.tickers for r in recent] == ["AAPL", "MSFT"]
+        assert recent[0].total_return == pytest.approx(0.30)
+        assert recent[0].sharpe_ratio == pytest.approx(2.4)
+        assert recent[0].max_drawdown == pytest.approx(-0.01)
+        assert recent[0].date_created == datetime(2024, 1, 1, 13, 0, 0, tzinfo=UTC)
+
+
+def test_upsert_overwrites_corrupt_stored_sharpe_ratio(
+    sqlite_store: SQLiteStrategyStore,
+    session_factory,
+) -> None:
+    """Verify upsert cleanly overwrites corrupt non-numeric stored Sharpe."""
+    with session_factory() as session:
+        session.connection().exec_driver_sql(
+            """
+            INSERT INTO strategies (
+                date_created,
+                name,
+                parameters,
+                total_return,
+                sharpe_ratio,
+                max_drawdown,
+                tickers,
+                start_date,
+                end_date
+            ) VALUES (
+                '2024-01-01 10:00:00',
+                'BuyAndHoldStrategy',
+                '{}',
+                0.10,
+                'corrupt',
+                -0.05,
+                '"AAPL"',
+                '2020-01-01',
+                '2020-12-31'
+            )
+            """
+        )
+        session.commit()
+
+    memory_store = InMemoryStrategyStore(
+        [
+            {
+                "date_created": datetime(2024, 1, 1, 10, 0, 0, tzinfo=UTC),
+                "name": "BuyAndHoldStrategy",
+                "parameters": {},
+                "total_return": 0.10,
+                "sharpe_ratio": "corrupt",
+                "max_drawdown": -0.05,
+                "tickers": "AAPL",
+                "start_date": date(2020, 1, 1),
+                "end_date": date(2020, 12, 31),
+            }
+        ]
+    )
+
+    clean = _make_record(
+        tickers="AAPL",
+        total_return=0.10,
+        sharpe_ratio=1.25,
+        max_drawdown=-0.05,
+        date_created=datetime(2024, 1, 1, 12, 0, 0, tzinfo=UTC),
+    )
+
+    for store in (sqlite_store, memory_store):
+        assert store.upsert(clean) is True
+        recent = store.list_recent()
+        assert len(recent) == 1
+        assert recent[0].total_return == pytest.approx(0.10)
+        assert recent[0].sharpe_ratio == pytest.approx(1.25)
+        assert recent[0].max_drawdown == pytest.approx(-0.05)
+
+
+@pytest.mark.parametrize(
+    "field_name,bad_value",
+    [
+        ("total_return", float("nan")),
+        ("total_return", float("inf")),
+        ("max_drawdown", float("nan")),
+        ("max_drawdown", float("-inf")),
+    ],
+)
+def test_upsert_rejects_non_finite_required_metrics(
+    sqlite_store: SQLiteStrategyStore,
+    field_name: str,
+    bad_value: float,
+) -> None:
+    """Verify upsert rejects non-finite total_return or max_drawdown."""
+    record = (
+        _make_record(total_return=bad_value)
+        if field_name == "total_return"
+        else _make_record(max_drawdown=bad_value)
+    )
+    memory_store = InMemoryStrategyStore()
+
+    with pytest.raises(ValueError, match=f"{field_name} must be finite"):
+        sqlite_store.upsert(record)
+    with pytest.raises(ValueError, match=f"{field_name} must be finite"):
+        memory_store.upsert(record)
+
+
+def test_sqlite_upsert_rolls_back_and_handles_non_sqlite_session() -> None:
+    """Verify upsert rolls back on error and skips BEGIN IMMEDIATE off-SQLite."""
+    events: list[str] = []
+
+    class _FakeDialect:
+        name = "postgresql"
+
+    class _FakeConnection:
+        dialect = _FakeDialect()
+
+        def exec_driver_sql(self, _sql: str) -> None:
+            events.append("begin_immediate")
+
+    class _FakeQuery:
+        def filter_by(self, **kwargs: object) -> "_FakeQuery":
+            return self
+
+        def all(self) -> list[object]:
+            return []
+
+    class _FailingPostgresSession:
+        def connection(self) -> _FakeConnection:
+            return _FakeConnection()
+
+        def query(self, model: object) -> _FakeQuery:
+            return _FakeQuery()
+
+        def add(self, item: object) -> None:
+            events.append("add")
+
+        def commit(self) -> None:
+            events.append("commit")
+            raise RuntimeError("commit failure")
+
+        def rollback(self) -> None:
+            events.append("rollback")
+
+        def close(self) -> None:
+            events.append("close")
+
+    store = SQLiteStrategyStore(session_factory=_FailingPostgresSession)
+    with pytest.raises(ValueError, match="Failed to save strategy results"):
+        store.upsert(_make_record())
+
+    assert events == ["add", "commit", "rollback", "close"]
+
+    # Minimal session without .connection() and already-in-tx SQLite session
+    # both skip BEGIN IMMEDIATE cleanly.
+    minimal_events: list[str] = []
+
+    class _MinimalSession:
+        def query(self, model: object) -> _FakeQuery:
+            return _FakeQuery()
+
+        def add(self, item: object) -> None:
+            minimal_events.append("add")
+
+        def commit(self) -> None:
+            minimal_events.append("commit")
+
+        def rollback(self) -> None:
+            minimal_events.append("rollback")
+
+        def close(self) -> None:
+            minimal_events.append("close")
+
+    minimal_store = SQLiteStrategyStore(session_factory=_MinimalSession)
+    assert minimal_store.upsert(_make_record()) is True
+    assert minimal_events == ["add", "commit", "close"]
+
+    class _ActiveSqliteTxConnection:
+        dialect = type("_D", (), {"name": "sqlite"})()
+        connection = type("_C", (), {"in_transaction": True})()
+
+        def exec_driver_sql(self, _sql: str) -> None:
+            raise AssertionError("Should not emit BEGIN IMMEDIATE inside active tx")
+
+    class _ActiveTxSession(_MinimalSession):
+        def connection(self) -> _ActiveSqliteTxConnection:
+            return _ActiveSqliteTxConnection()
+
+    active_tx_store = SQLiteStrategyStore(session_factory=_ActiveTxSession)
+    assert active_tx_store.upsert(_make_record()) is True
+
+
+def test_sqlite_upsert_serialises_concurrent_threads_without_mixing_metrics(
+    tmp_path: Path,
+) -> None:
+    """Verify concurrent SQLite upserts never merge metrics across payloads."""
+    db_url = f"sqlite:///{tmp_path / 'concurrent_upsert.db'}"
+    store = SQLiteStrategyStore(database_url=db_url)
+    seed = _make_record(
+        tickers="AAPL",
+        total_return=0.05,
+        sharpe_ratio=0.5,
+        max_drawdown=-0.02,
+        date_created=datetime(2024, 1, 1, 9, 0, 0, tzinfo=UTC),
+    )
+    assert store.upsert(seed) is True
+
+    for round_idx in range(10):
+        payload_a = _make_record(
+            tickers="AAPL",
+            total_return=0.10 + round_idx * 0.01,
+            sharpe_ratio=1.1 + round_idx * 0.1,
+            max_drawdown=-0.04 - round_idx * 0.001,
+            date_created=datetime(2024, 1, 2, 10, round_idx, 0, tzinfo=UTC),
+        )
+        payload_b = _make_record(
+            tickers="AAPL",
+            total_return=0.40 + round_idx * 0.01,
+            sharpe_ratio=3.2 + round_idx * 0.1,
+            max_drawdown=-0.12 - round_idx * 0.001,
+            date_created=datetime(2024, 1, 2, 11, round_idx, 0, tzinfo=UTC),
+        )
+
+        barrier = threading.Barrier(2)
+        errors: list[Exception] = []
+
+        def _run_upsert(
+            rec: StrategyRecord,
+            sync: threading.Barrier = barrier,
+            errs: list[Exception] = errors,
+        ) -> None:
+            try:
+                sync.wait(timeout=5.0)
+                store.upsert(rec)
+            except Exception as exc:  # noqa: BLE001
+                errs.append(exc)
+
+        thread_a = threading.Thread(target=_run_upsert, args=(payload_a,))
+        thread_b = threading.Thread(target=_run_upsert, args=(payload_b,))
+        thread_a.start()
+        thread_b.start()
+        thread_a.join(timeout=10.0)
+        thread_b.join(timeout=10.0)
+
+        assert errors == []
+        recent = store.list_recent()
+        assert len(recent) == 1
+        persisted = recent[0]
+        persisted_tuple = (
+            persisted.total_return,
+            persisted.sharpe_ratio,
+            persisted.max_drawdown,
+            persisted.date_created,
+        )
+        expected_a = (
+            payload_a.total_return,
+            payload_a.sharpe_ratio,
+            payload_a.max_drawdown,
+            payload_a.date_created,
+        )
+        expected_b = (
+            payload_b.total_return,
+            payload_b.sharpe_ratio,
+            payload_b.max_drawdown,
+            payload_b.date_created,
+        )
+        assert persisted_tuple in (expected_a, expected_b)
