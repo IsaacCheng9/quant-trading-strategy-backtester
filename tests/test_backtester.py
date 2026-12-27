@@ -2710,3 +2710,145 @@ def test_vectorised_long_only_fast_path_matches_simulator_exactly() -> None:
     assert nan_exposure_metrics is not None
     assert nan_exposure_metrics["Mean Abs Net Exposure"] == 0.0
     assert nan_exposure_metrics["Max Abs Net Exposure"] == 0.0
+
+
+def test_null_warmup_signals_open_positions_for_single_asset_and_pairs() -> None:
+    """Verify null warm-up signals initialise positions on first valid row."""
+
+    class WarmupSingleAssetStrategy(BaseStrategy):
+        """Emit null warm-up signal on bar 0 via rolling_mean(2) and diff()."""
+
+        def __init__(self, params: dict[str, Any]) -> None:
+            super().__init__(params)
+
+        def generate_signals(self, data: pl.DataFrame) -> pl.DataFrame:
+            signal = (
+                (pl.col("Close") > pl.col("Close").rolling_mean(2))
+                .cast(pl.Float64)
+                .alias("signal")
+            )
+            frame = data.select([pl.col("Date"), pl.col("Close")]).with_columns(signal)
+            pos_change = (
+                pl.col("signal").diff().fill_null(0.0)
+                if self.params.get("fill_diff", False)
+                else pl.col("signal").diff()
+            )
+            return frame.with_columns(pos_change.alias("position_change"))
+
+    class WarmupPairsStrategy(BaseStrategy):
+        """Emit null warm-up pairs weights on bar 0 via rolling_mean(2)."""
+
+        def __init__(self, params: dict[str, Any]) -> None:
+            super().__init__(params)
+
+        def generate_signals(self, data: pl.DataFrame) -> pl.DataFrame:
+            signal = (
+                (pl.col("Close_1") > pl.col("Close_1").rolling_mean(2))
+                .cast(pl.Float64)
+                .alias("signal")
+            )
+            frame = data.select(
+                [pl.col("Date"), pl.col("Close_1"), pl.col("Close_2")]
+            ).with_columns(signal)
+            return frame.with_columns(
+                [
+                    (pl.col("signal") * 0.5).alias("leg_1_weight"),
+                    (pl.col("signal") * -0.5).alias("leg_2_weight"),
+                ]
+            ).with_columns(
+                [
+                    pl.col("signal").diff().alias("position_change"),
+                    pl.col("leg_1_weight").diff().alias("leg_1_weight_change"),
+                    pl.col("leg_2_weight").diff().alias("leg_2_weight_change"),
+                ]
+            )
+
+    dates = [datetime.date(2020, 1, day) for day in range(1, 5)]
+    single_data = pl.DataFrame({"Date": dates, "Close": [90.0, 100.0, 110.0, 121.0]})
+
+    # Null warm-up signal must bypass the vectorised fast path and open on bar 1.
+    single_strategy = WarmupSingleAssetStrategy({})
+    single_signals = single_strategy.generate_signals(single_data)
+    close = single_data["Close"].cast(pl.Float64)
+    asset_returns = (close - close.shift(1)) / close.shift(1)
+    assert _can_use_vectorised_long_only(single_signals, asset_returns, 0.0) is False
+
+    single_bt = Backtester(
+        single_data,
+        single_strategy,
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    single_results = single_bt.run()
+    single_metrics = single_bt.get_performance_metrics()
+    assert single_metrics is not None
+    assert single_results["signal"].to_list() == [None, 1.0, 1.0, 1.0]
+    assert single_results["position_change"].to_list() == [None, None, 0.0, 0.0]
+    assert single_results["trade_turnover"].to_list()[:2] == [None, None]
+    assert single_results["transaction_costs"].to_list()[:2] == [None, None]
+    assert single_results["strategy_returns"].to_list()[:2] == [None, None]
+    assert single_results["strategy_returns"].to_list()[2:] == pytest.approx(
+        [0.10, 0.10]
+    )
+    assert single_results["effective_weight"].to_list() == pytest.approx(
+        [0.0, 1.0, 1.0, 1.0]
+    )
+    assert single_metrics["Total Return"] == pytest.approx(0.21)
+
+    # Filled-zero position_change with null warm-up signal also opens on bar 1.
+    filled_bt = Backtester(
+        single_data,
+        WarmupSingleAssetStrategy({"fill_diff": True}),
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    filled_results = filled_bt.run()
+    filled_metrics = filled_bt.get_performance_metrics()
+    assert filled_metrics is not None
+    assert filled_results["effective_weight"].to_list() == pytest.approx(
+        [0.0, 1.0, 1.0, 1.0]
+    )
+    assert filled_metrics["Total Return"] == pytest.approx(0.21)
+
+    # Equivalent pairs warm-up strategy opens (0.5, -0.5) on bar 1 -> +10.5%.
+    pairs_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close_1": [90.0, 100.0, 110.0, 121.0],
+            "Close_2": [100.0, 100.0, 100.0, 100.0],
+        }
+    )
+    pairs_bt = Backtester(
+        pairs_data,
+        WarmupPairsStrategy({}),
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    pairs_results = pairs_bt.run()
+    pairs_metrics = pairs_bt.get_performance_metrics()
+    assert pairs_metrics is not None
+    assert pairs_results["trade_turnover"].to_list()[:2] == [None, None]
+    assert pairs_results["transaction_costs"].to_list()[:2] == [None, None]
+    assert pairs_results["strategy_returns"].to_list()[:2] == [None, None]
+    assert pairs_results["effective_leg_1_weight"].to_list()[:2] == pytest.approx(
+        [0.0, 0.5]
+    )
+    assert pairs_results["effective_leg_2_weight"].to_list()[:2] == pytest.approx(
+        [0.0, -0.5]
+    )
+    assert pairs_metrics["Total Return"] == pytest.approx(0.105)
+
+    # Single null leg weight during warm-up stays uninitialised until both legs
+    # are non-null, then opens cleanly on the first valid bar.
+    partial_null_pairs = simulate_pairs_positions(
+        leg_1_weights=[0.5, 0.5, 0.5],
+        leg_2_weights=[None, -0.5, -0.5],
+        leg_1_weight_changes=[None, None, 0.0],
+        leg_2_weight_changes=[None, None, 0.0],
+        asset_1_returns=[None, 0.10, 0.10],
+        asset_2_returns=[None, 0.0, 0.0],
+        cost_rate=0.0,
+    )
+    assert partial_null_pairs.effective_leg_1_weight[:2] == pytest.approx([0.0, 0.5])
+    assert partial_null_pairs.effective_leg_2_weight[:2] == pytest.approx([0.0, -0.5])
+    assert partial_null_pairs.strategy_returns[2] == pytest.approx(0.05)

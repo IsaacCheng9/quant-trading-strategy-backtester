@@ -506,14 +506,31 @@ class _SeededStatefulStrategy(BaseStrategy):
 
 
 _NAN_ROW_KEY = object()
+_STRUCT_ROW_KEY = object()
+_SEQ_ROW_KEY = object()
+
+
+def _normalise_key_value(value: Any) -> Any:
+    """Return a canonical, hashable representation of a Polars cell value."""
+    if isinstance(value, float):
+        if math.isnan(value):
+            return _NAN_ROW_KEY
+        return 0.0 if value == 0.0 else value
+    if isinstance(value, dict):
+        return (
+            _STRUCT_ROW_KEY,
+            tuple(
+                (key, _normalise_key_value(item)) for key, item in sorted(value.items())
+            ),
+        )
+    if isinstance(value, (list, tuple)):
+        return (_SEQ_ROW_KEY, tuple(_normalise_key_value(item) for item in value))
+    return value
 
 
 def _normalise_row_key(row: tuple[Any, ...]) -> tuple[Any, ...]:
-    """Return a hashable row key that treats NaN values as equal."""
-    return tuple(
-        _NAN_ROW_KEY if isinstance(value, float) and math.isnan(value) else value
-        for value in row
-    )
+    """Return a hashable row key handling NaN, -0.0, and nested values."""
+    return tuple(_normalise_key_value(value) for value in row)
 
 
 def _finest_time_unit(
@@ -527,6 +544,102 @@ def _finest_time_unit(
     return "ms"
 
 
+def _normalise_dtype_expr(
+    expr: pl.Expr,
+    ctx_dtype: pl.DataType | pl.datatypes.DataTypeClass,
+    val_dtype: pl.DataType | pl.datatypes.DataTypeClass,
+) -> tuple[pl.Expr, pl.Expr, bool]:
+    """Build matching Polars expressions for temporal and nested dtypes.
+
+    Convert temporal leaves (``Datetime``, ``Date``, ``Time``, ``Duration``)
+    to physical integers (or timezone-awareness-tagged strings when naive and
+    aware ``Datetime`` columns are compared) recursively through ``Struct``,
+    ``List``, and ``Array`` containers so ``iter_rows()`` preserves full
+    nanosecond and DST fold precision.
+
+    Args:
+        expr: Base Polars expression (column or nested field/element).
+        ctx_dtype: Data type in ``context_frame``.
+        val_dtype: Data type in ``validation_data``.
+
+    Returns:
+        Tuple of ``(ctx_expr, val_expr, changed)`` where ``changed`` indicates
+        whether either expression transformed a temporal leaf.
+    """
+    if isinstance(ctx_dtype, pl.Datetime) and isinstance(val_dtype, pl.Datetime):
+        common_unit = _finest_time_unit(ctx_dtype.time_unit, val_dtype.time_unit)
+        ctx_phys = expr.dt.cast_time_unit(common_unit).to_physical()
+        val_phys = expr.dt.cast_time_unit(common_unit).to_physical()
+        if (ctx_dtype.time_zone is None) == (val_dtype.time_zone is None):
+            return ctx_phys, val_phys, True
+        ctx_tag = "naive:" if ctx_dtype.time_zone is None else "aware:"
+        val_tag = "naive:" if val_dtype.time_zone is None else "aware:"
+        return (
+            pl.lit(ctx_tag) + ctx_phys.cast(pl.String),
+            pl.lit(val_tag) + val_phys.cast(pl.String),
+            True,
+        )
+    if (ctx_dtype == pl.Date and val_dtype == pl.Date) or (
+        ctx_dtype == pl.Time and val_dtype == pl.Time
+    ):
+        phys = expr.to_physical()
+        return phys, phys, True
+    if isinstance(ctx_dtype, pl.Duration) and isinstance(val_dtype, pl.Duration):
+        common_unit = _finest_time_unit(ctx_dtype.time_unit, val_dtype.time_unit)
+        phys = expr.cast(pl.Duration(common_unit)).to_physical()
+        return phys, phys, True
+    if isinstance(ctx_dtype, pl.Struct) and isinstance(val_dtype, pl.Struct):
+        ctx_fields = {field.name: field.dtype for field in ctx_dtype.fields}
+        val_fields = {field.name: field.dtype for field in val_dtype.fields}
+        if ctx_fields and ctx_fields.keys() == val_fields.keys():
+            ctx_struct_fields: list[pl.Expr] = []
+            val_struct_fields: list[pl.Expr] = []
+            any_changed = False
+            for field_name, ctx_field_dtype in ctx_fields.items():
+                field_ctx, field_val, field_changed = _normalise_dtype_expr(
+                    expr.struct.field(field_name),
+                    ctx_field_dtype,
+                    val_fields[field_name],
+                )
+                ctx_struct_fields.append(field_ctx.alias(field_name))
+                val_struct_fields.append(field_val.alias(field_name))
+                any_changed = any_changed or field_changed
+            if any_changed:
+                ctx_struct = (
+                    pl.when(expr.is_null())
+                    .then(pl.lit(None))
+                    .otherwise(pl.struct(ctx_struct_fields))
+                )
+                val_struct = (
+                    pl.when(expr.is_null())
+                    .then(pl.lit(None))
+                    .otherwise(pl.struct(val_struct_fields))
+                )
+                return ctx_struct, val_struct, True
+    if isinstance(ctx_dtype, (pl.List, pl.Array)) and isinstance(
+        val_dtype, (pl.List, pl.Array)
+    ):
+        inner_ctx, inner_val, inner_changed = _normalise_dtype_expr(
+            pl.element(),
+            cast(pl.DataType, ctx_dtype.inner),
+            cast(pl.DataType, val_dtype.inner),
+        )
+        if inner_changed:
+            ctx_eval = (
+                expr.list.eval(inner_ctx)
+                if isinstance(ctx_dtype, pl.List)
+                else expr.arr.eval(inner_ctx)
+            )
+            val_eval = (
+                expr.list.eval(inner_val)
+                if isinstance(val_dtype, pl.List)
+                else expr.arr.eval(inner_val)
+            )
+            return ctx_eval, val_eval, True
+
+    return expr, expr, False
+
+
 def _prepare_matching_frames(
     context_frame: pl.DataFrame,
     validation_data: pl.DataFrame,
@@ -534,8 +647,9 @@ def _prepare_matching_frames(
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Project shared columns with physical integers for temporal types.
 
-    Converting Polars temporal columns to physical integers avoids Python
-    ``datetime`` truncation of nanoseconds and DST fold collisions in
+    Converting Polars temporal columns (including those nested inside
+    ``Struct``, ``List``, and ``Array`` columns) to physical integers avoids
+    Python ``datetime`` truncation of nanoseconds and DST fold collisions in
     ``iter_rows()``, while aligning compatible time units across both the
     suffix fast path and fallback subsequence matching.
 
@@ -552,41 +666,13 @@ def _prepare_matching_frames(
     val_exprs: list[pl.Expr] = []
 
     for col in shared_cols:
-        ctx_dtype = context_frame.schema[col]
-        val_dtype = validation_data.schema[col]
-
-        if isinstance(ctx_dtype, pl.Datetime) and isinstance(val_dtype, pl.Datetime):
-            common_unit = _finest_time_unit(ctx_dtype.time_unit, val_dtype.time_unit)
-            ctx_phys = pl.col(col).dt.cast_time_unit(common_unit).to_physical()
-            val_phys = pl.col(col).dt.cast_time_unit(common_unit).to_physical()
-            if (ctx_dtype.time_zone is None) == (val_dtype.time_zone is None):
-                ctx_exprs.append(ctx_phys.alias(col))
-                val_exprs.append(val_phys.alias(col))
-            else:
-                ctx_tag = "naive:" if ctx_dtype.time_zone is None else "aware:"
-                val_tag = "naive:" if val_dtype.time_zone is None else "aware:"
-                ctx_exprs.append(
-                    (pl.lit(ctx_tag) + ctx_phys.cast(pl.String)).alias(col)
-                )
-                val_exprs.append(
-                    (pl.lit(val_tag) + val_phys.cast(pl.String)).alias(col)
-                )
-        elif (ctx_dtype == pl.Date and val_dtype == pl.Date) or (
-            ctx_dtype == pl.Time and val_dtype == pl.Time
-        ):
-            ctx_exprs.append(pl.col(col).to_physical().alias(col))
-            val_exprs.append(pl.col(col).to_physical().alias(col))
-        elif isinstance(ctx_dtype, pl.Duration) and isinstance(val_dtype, pl.Duration):
-            common_unit = _finest_time_unit(ctx_dtype.time_unit, val_dtype.time_unit)
-            ctx_exprs.append(
-                pl.col(col).cast(pl.Duration(common_unit)).to_physical().alias(col)
-            )
-            val_exprs.append(
-                pl.col(col).cast(pl.Duration(common_unit)).to_physical().alias(col)
-            )
-        else:
-            ctx_exprs.append(pl.col(col))
-            val_exprs.append(pl.col(col))
+        ctx_expr, val_expr, changed = _normalise_dtype_expr(
+            pl.col(col),
+            context_frame.schema[col],
+            validation_data.schema[col],
+        )
+        ctx_exprs.append(ctx_expr.alias(col) if changed else ctx_expr)
+        val_exprs.append(val_expr.alias(col) if changed else val_expr)
 
     return context_frame.select(ctx_exprs), validation_data.select(val_exprs)
 

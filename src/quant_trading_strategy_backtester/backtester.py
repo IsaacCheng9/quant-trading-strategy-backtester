@@ -116,6 +116,7 @@ def simulate_single_asset_positions(
     gross_exposures: list[float] = []
 
     is_seeded = initial_effective_weight is not None
+    has_initialised_position = is_seeded
     equity = 1.0
     leg_value = _safe_finite_float(initial_effective_weight) if is_seeded else 0.0
     bankrupt = False
@@ -131,7 +132,11 @@ def simulate_single_asset_positions(
             gross_exposures.append(0.0)
             continue
 
-        target_weight = _safe_finite_float(signals[idx])
+        raw_signal = _optional_finite_float(signals[idx])
+        is_initial_position = not has_initialised_position and raw_signal is not None
+        if is_initial_position:
+            has_initialised_position = True
+        target_weight = 0.0 if raw_signal is None else raw_signal
         raw_pos_change = position_changes[idx]
         prev_weight = leg_value / equity
 
@@ -225,7 +230,7 @@ def simulate_single_asset_positions(
             else:
                 equity = 1.0
                 leg_value = target_weight
-        elif is_trade or (idx == 0 and not is_seeded):
+        elif is_trade or is_initial_position:
             equity = 1.0
             leg_value = target_weight
             eff_w = target_weight
@@ -304,6 +309,7 @@ def simulate_pairs_positions(
     gross_exposures: list[float] = []
 
     is_seeded = initial_effective_weights is not None
+    has_initialised_position = is_seeded
     equity = 1.0
     if initial_effective_weights is not None:
         leg_1_value = _safe_finite_float(initial_effective_weights[0])
@@ -325,8 +331,17 @@ def simulate_pairs_positions(
             gross_exposures.append(0.0)
             continue
 
-        target_w1 = _safe_finite_float(leg_1_weights[idx])
-        target_w2 = _safe_finite_float(leg_2_weights[idx])
+        raw_w1 = _optional_finite_float(leg_1_weights[idx])
+        raw_w2 = _optional_finite_float(leg_2_weights[idx])
+        if not has_initialised_position and (raw_w1 is None or raw_w2 is None):
+            is_initial_position = False
+            target_w1 = 0.0
+            target_w2 = 0.0
+        else:
+            is_initial_position = not has_initialised_position
+            has_initialised_position = True
+            target_w1 = 0.0 if raw_w1 is None else raw_w1
+            target_w2 = 0.0 if raw_w2 is None else raw_w2
         raw_chg_1 = leg_1_weight_changes[idx]
         raw_chg_2 = leg_2_weight_changes[idx]
         prev_w1 = leg_1_value / equity
@@ -444,7 +459,7 @@ def simulate_pairs_positions(
                 equity = 1.0
                 leg_1_value = target_w1
                 leg_2_value = target_w2
-        elif is_trade or (idx == 0 and not is_seeded):
+        elif is_trade or is_initial_position:
             equity = 1.0
             leg_1_value = target_w1
             leg_2_value = target_w2
@@ -848,7 +863,11 @@ def _can_use_vectorised_long_only(
         True when vectorised long-only accounting matches
         ``simulate_single_asset_positions``.
     """
-    if signals.is_empty() or cost_rate >= 1.0 - 1e-6:
+    if (
+        signals.is_empty()
+        or cost_rate >= 1.0 - 1e-6
+        or signals["signal"].null_count() > 0
+    ):
         return False
 
     sig = pl.col("sig")

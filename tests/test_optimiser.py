@@ -5668,3 +5668,158 @@ def test_evaluate_validation_period_non_contiguous_omitted_cost_bankruptcy(
         initial_capital=100_000.0,
     )
     assert gathered_pair["pair_turnover"].to_list() == pytest.approx([0.0, 2.5])
+
+
+def test_validation_matching_handles_nested_struct_list_and_array_columns() -> None:
+    """Verify nested Struct, List, and Array columns hash and preserve time."""
+    dates = [datetime.date(2020, 1, day) for day in (1, 2, 2, 3, 4)]
+    closes = [90.0, 100.0, 100.0, 110.0, 121.0]
+    base_ns = 1_700_000_000_000_000_000
+
+    # Duplicate-date Struct with distinct nanosecond timestamps must keep exact
+    # indices [1, 4] (2/9 ~= 22.22% return), not collapse onto index 2 (10%).
+    ns_struct_context = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": closes,
+            "Meta": pl.Series(
+                [
+                    None,
+                    {"ts": base_ns + 1, "tag": "a"},
+                    {"ts": base_ns + 2, "tag": "a"},
+                    {"ts": None, "tag": None},
+                    {"ts": base_ns + 4_000, "tag": "b"},
+                ],
+                dtype=pl.Struct({"ts": pl.Int64, "tag": pl.String}),
+            ).cast(pl.Struct({"ts": pl.Datetime("ns"), "tag": pl.String})),
+        }
+    )
+    ns_struct_val = ns_struct_context[[1, 4]]
+    assert _resolve_validation_row_indices(ns_struct_context, ns_struct_val) == [1, 4]
+    val_results, val_metrics = evaluate_validation_period(
+        ns_struct_context,
+        ns_struct_val,
+        "Buy and Hold",
+        {},
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    assert val_results.height == 2
+    assert val_metrics["Total Return"] == pytest.approx(2.0 / 9.0)
+    # Null struct row (index 0) and struct-of-nulls row (index 3) stay distinct.
+    assert _resolve_validation_row_indices(
+        ns_struct_context, ns_struct_context[[0, 3]]
+    ) == [0, 3]
+
+    # Ordinary OHLC Struct with reversed validation rows hashes cleanly without
+    # TypeError and matches NaN / -0.0 values inside structs.
+    ohlc_context = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": closes,
+            "OHLC": [
+                {"Open": -0.0, "High": 95.0, "Low": 85.0, "Close": float("nan")},
+                {"Open": 95.0, "High": 105.0, "Low": 92.0, "Close": 100.0},
+                {"Open": 99.0, "High": 102.0, "Low": 98.0, "Close": 100.0},
+                {"Open": 101.0, "High": 112.0, "Low": 100.0, "Close": 110.0},
+                {"Open": 111.0, "High": 125.0, "Low": 109.0, "Close": 121.0},
+            ],
+        }
+    )
+    reversed_ohlc_val = ohlc_context[[4, 1]]
+    assert _resolve_validation_row_indices(ohlc_context, reversed_ohlc_val) == [1, 4]
+    ohlc_results, ohlc_metrics = evaluate_validation_period(
+        ohlc_context,
+        reversed_ohlc_val,
+        "Buy and Hold",
+        {},
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    assert ohlc_results.height == 2
+    assert ohlc_metrics["Total Return"] == pytest.approx(2.0 / 9.0)
+
+    nan_zero_val = pl.DataFrame(
+        {
+            "Date": [datetime.date(2020, 1, 1)],
+            "Close": [90.0],
+            "OHLC": [{"Open": 0.0, "High": 95.0, "Low": 85.0, "Close": float("nan")}],
+        }
+    )
+    assert _resolve_validation_row_indices(ohlc_context, nan_zero_val) == [0]
+
+    # Struct columns with mismatched field sets fail cleanly without crashing.
+    mismatched_struct_val = pl.DataFrame(
+        {
+            "Date": [datetime.date(2020, 1, 2)],
+            "Close": [100.0],
+            "OHLC": [{"Other": 100.0}],
+        }
+    )
+    with pytest.raises(
+        ValueError, match="Validation dates produced no backtest results"
+    ):
+        _resolve_validation_row_indices(ohlc_context, mismatched_struct_val)
+
+    # List column with partial-overlap and reversed validation rows matches.
+    list_context = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": closes,
+            "Tags": [
+                [1.0, 2.0],
+                [3.0, 4.0],
+                [5.0, 6.0],
+                [7.0, 8.0],
+                [9.0, 10.0],
+            ],
+        }
+    )
+    partial_reversed_list_val = pl.DataFrame(
+        {
+            "Date": [
+                datetime.date(2020, 1, 4),
+                datetime.date(2020, 1, 9),
+                datetime.date(2020, 1, 2),
+            ],
+            "Close": [121.0, 999.0, 100.0],
+            "Tags": [[9.0, 10.0], [99.0], [3.0, 4.0]],
+        }
+    )
+    assert _resolve_validation_row_indices(list_context, partial_reversed_list_val) == [
+        1,
+        4,
+    ]
+
+    # List and Array columns with nanosecond Datetime elements preserve 1 ns.
+    ns_list_context = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": closes,
+            "Ticks": pl.Series(
+                [
+                    [base_ns],
+                    [base_ns + 1],
+                    [base_ns + 2],
+                    [base_ns + 1_000],
+                    [base_ns + 2_000],
+                ],
+                dtype=pl.List(pl.Int64),
+            ).cast(pl.List(pl.Datetime("ns"))),
+            "PairTicks": pl.Series(
+                [
+                    [base_ns, base_ns],
+                    [base_ns, base_ns + 1],
+                    [base_ns, base_ns + 2],
+                    [base_ns, base_ns + 1_000],
+                    [base_ns, base_ns + 2_000],
+                ],
+                dtype=pl.Array(pl.Int64, 2),
+            ).cast(pl.Array(pl.Datetime("ns"), 2)),
+        }
+    )
+    assert _resolve_validation_row_indices(
+        ns_list_context, ns_list_context[[1, 4]]
+    ) == [1, 4]
