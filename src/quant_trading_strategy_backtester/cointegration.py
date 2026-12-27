@@ -30,15 +30,21 @@ def evaluate_cointegration(
     data: pl.DataFrame,
     p_value_threshold: float = COINTEGRATION_P_VALUE_THRESHOLD,
 ) -> CointegrationResult:
-    """
-    Run an Engle-Granger cointegration test on a candidate pair.
+    """Run a bidirectional Engle-Granger cointegration test on a pair.
+
+    Require a positive OLS cointegrating slope in both regression directions
+    (``Close_1 ~ Close_2`` and ``Close_2 ~ Close_1``) because pairs trading
+    only trades positive hedge ratios, and require both directions to achieve
+    a p-value strictly below ``p_value_threshold``. Report the conservative
+    ``max(p1, p2)`` and its corresponding test statistic and critical values.
 
     Args:
         data: Pair price data containing Close_1 and Close_2.
-        p_value_threshold: Maximum p-value accepted as cointegrated.
+        p_value_threshold: Exclusive upper bound for the conservative p-value.
 
     Returns:
-        A cointegration test result with p-value and critical values.
+        A cointegration test result with conservative p-value, critical
+        values, and an explanatory reason when rejected.
 
     Raises:
         ValueError: If required price columns are missing.
@@ -59,29 +65,92 @@ def evaluate_cointegration(
     ):
         return _failed_result("Price series is constant")
 
+    beta_12 = _ols_slope(close_1, close_2)
+    beta_21 = _ols_slope(close_2, close_1)
+    has_positive_slope = (
+        math.isfinite(beta_12)
+        and beta_12 > 0.0
+        and math.isfinite(beta_21)
+        and beta_21 > 0.0
+    )
+
     try:
-        test_statistic, p_value, critical_values = coint(
+        stat_12, p_12, crit_12 = coint(
             close_1,
             close_2,
             trend="c",
             autolag="aic",
         )
+        stat_21, p_21, crit_21 = coint(
+            close_2,
+            close_1,
+            trend="c",
+            autolag="aic",
+        )
     except ValueError as exc:
         # np.linalg.LinAlgError subclasses ValueError.
+        if not has_positive_slope:
+            return _failed_result(
+                "OLS cointegrating slope must be positive for pairs trading"
+            )
         return _failed_result(f"Cointegration test failed: {exc}")
 
-    p_value = float(p_value)
-    if not math.isfinite(p_value):
+    p_value_12 = float(p_12)
+    p_value_21 = float(p_21)
+    if not (math.isfinite(p_value_12) and math.isfinite(p_value_21)):
         return _failed_result("Cointegration test returned a non-finite p-value")
 
+    if p_value_21 > p_value_12:
+        p_value = p_value_21
+        test_statistic = float(stat_21)
+        critical_values = crit_21
+    else:
+        p_value = p_value_12
+        test_statistic = float(stat_12)
+        critical_values = crit_12
+
+    if not has_positive_slope:
+        return CointegrationResult(
+            is_cointegrated=False,
+            p_value=p_value,
+            test_statistic=test_statistic,
+            critical_value_1pct=float(critical_values[0]),
+            critical_value_5pct=float(critical_values[1]),
+            critical_value_10pct=float(critical_values[2]),
+            reason="OLS cointegrating slope must be positive for pairs trading",
+        )
+
+    is_cointegrated = p_value < p_value_threshold
+    reason = (
+        None
+        if is_cointegrated
+        else (
+            f"Bidirectional Engle-Granger p-value ({p_value:.4f}) is not below "
+            f"threshold ({p_value_threshold:.4f})"
+        )
+    )
+
     return CointegrationResult(
-        is_cointegrated=p_value <= p_value_threshold,
+        is_cointegrated=is_cointegrated,
         p_value=p_value,
-        test_statistic=float(test_statistic),
+        test_statistic=test_statistic,
         critical_value_1pct=float(critical_values[0]),
         critical_value_5pct=float(critical_values[1]),
         critical_value_10pct=float(critical_values[2]),
+        reason=reason,
     )
+
+
+def _ols_slope(dependent: np.ndarray, regressor: np.ndarray) -> float:
+    """Compute the OLS slope of dependent on regressor with an intercept."""
+    dep_centred = dependent - float(np.mean(dependent))
+    reg_centred = regressor - float(np.mean(regressor))
+    denominator = float(np.dot(reg_centred, reg_centred))
+    if not math.isfinite(denominator) or denominator <= 0.0:
+        return float("nan")
+
+    numerator = float(np.dot(dep_centred, reg_centred))
+    return numerator / denominator
 
 
 def _failed_result(reason: str) -> CointegrationResult:
