@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, cast
 
+import numpy as np
 import polars as pl
 
 from quant_trading_strategy_backtester.storage import (
@@ -107,13 +108,18 @@ def simulate_single_asset_positions(
         effective weight, and exposure series.
     """
     n_rows = len(signals)
-    gross_returns: list[float] = []
-    turnovers: list[float | None] = []
-    tx_costs: list[float | None] = []
-    net_returns: list[float | None] = []
-    effective_weights: list[float] = []
-    net_exposures: list[float] = []
-    gross_exposures: list[float] = []
+    gross_returns: list[float] = [0.0] * n_rows
+    turnovers: list[float | None] = [0.0] * n_rows
+    tx_costs: list[float | None] = [0.0] * n_rows
+    net_returns: list[float | None] = [0.0] * n_rows
+    effective_weights: list[float] = [0.0] * n_rows
+    net_exposures: list[float] = [0.0] * n_rows
+    gross_exposures: list[float] = [0.0] * n_rows
+
+    isfinite = math.isfinite
+    bankruptcy_eps = _BANKRUPTCY_EPS
+    renorm_max = _RENORMALISE_MAX_EQUITY
+    renorm_min = _RENORMALISE_MIN_EQUITY
 
     is_seeded = initial_effective_weight is not None
     has_initialised_position = is_seeded
@@ -123,16 +129,17 @@ def simulate_single_asset_positions(
 
     for idx in range(n_rows):
         if freeze_post_bankruptcy and bankrupt:
-            gross_returns.append(0.0)
-            turnovers.append(0.0)
-            tx_costs.append(0.0)
-            net_returns.append(0.0)
-            effective_weights.append(0.0)
-            net_exposures.append(0.0)
-            gross_exposures.append(0.0)
-            continue
+            break
 
-        raw_signal = _optional_finite_float(signals[idx])
+        s_val = signals[idx]
+        if s_val is None:
+            raw_signal: float | None = None
+        elif type(s_val) is float:
+            raw_signal = s_val if isfinite(s_val) else None
+        else:
+            f_val = float(s_val)
+            raw_signal = f_val if isfinite(f_val) else None
+
         is_initial_position = not has_initialised_position and raw_signal is not None
         if is_initial_position:
             has_initialised_position = True
@@ -144,26 +151,34 @@ def simulate_single_asset_positions(
             gross_ret = 0.0
             pre_leg_value = 0.0
             pre_equity = equity
-            bankruptcy_tol = _BANKRUPTCY_EPS * equity
+            bankruptcy_tol = bankruptcy_eps * equity
         else:
-            ret = _optional_finite_float(asset_returns[idx])
+            r_val = asset_returns[idx]
+            if r_val is None:
+                ret: float | None = None
+            elif type(r_val) is float:
+                ret = r_val if isfinite(r_val) else None
+            else:
+                rf_val = float(r_val)
+                ret = rf_val if isfinite(rf_val) else None
+
             if ret is None:
                 gross_ret = 0.0
                 pre_leg_value = leg_value
                 pre_equity = equity
-                bankruptcy_tol = _BANKRUPTCY_EPS * max(abs(leg_value), equity)
+                bankruptcy_tol = bankruptcy_eps * max(abs(leg_value), equity)
             else:
                 candidate_gross = prev_weight * ret
                 candidate_leg_value = leg_value * (1.0 + ret)
                 candidate_equity = equity + leg_value * ret
                 if (
-                    math.isfinite(candidate_gross)
-                    and math.isfinite(candidate_leg_value)
-                    and math.isfinite(candidate_equity)
+                    isfinite(candidate_gross)
+                    and isfinite(candidate_leg_value)
+                    and isfinite(candidate_equity)
                 ):
                     pre_leg_value = candidate_leg_value
                     pre_equity = candidate_equity
-                    bankruptcy_tol = _BANKRUPTCY_EPS * max(
+                    bankruptcy_tol = bankruptcy_eps * max(
                         abs(pre_leg_value), abs(leg_value), equity
                     )
                     if 0.0 < pre_equity <= bankruptcy_tol:
@@ -177,15 +192,13 @@ def simulate_single_asset_positions(
                     gross_ret = 0.0
                     pre_leg_value = leg_value
                     pre_equity = equity
-                    bankruptcy_tol = _BANKRUPTCY_EPS * max(abs(leg_value), equity)
+                    bankruptcy_tol = bankruptcy_eps * max(abs(leg_value), equity)
 
-        pre_bankrupt = pre_equity <= 0.0 or not math.isfinite(pre_equity)
+        pre_bankrupt = pre_equity <= 0.0 or not isfinite(pre_equity)
         if not pre_bankrupt:
             candidate_pre_weight = pre_leg_value / pre_equity
             pre_weight = (
-                candidate_pre_weight
-                if math.isfinite(candidate_pre_weight)
-                else prev_weight
+                candidate_pre_weight if isfinite(candidate_pre_weight) else prev_weight
             )
         else:
             pre_weight = prev_weight
@@ -197,7 +210,11 @@ def simulate_single_asset_positions(
             net_ret_val: float | None = None
             is_bankrupt_now = pre_bankrupt
         else:
-            pos_change_val = _safe_finite_float(raw_pos_change)
+            if type(raw_pos_change) is float:
+                pos_change_val = raw_pos_change if isfinite(raw_pos_change) else 0.0
+            else:
+                pf_val = float(raw_pos_change)
+                pos_change_val = pf_val if isfinite(pf_val) else 0.0
             if pos_change_val != 0.0:
                 is_trade = True
                 turnover = abs(target_weight - pre_weight)
@@ -209,7 +226,7 @@ def simulate_single_asset_positions(
                     net_ret = -1.0
                     tx_cost = gross_ret - net_ret
                 is_bankrupt_now = (
-                    pre_bankrupt or post_equity <= 0.0 or not math.isfinite(post_equity)
+                    pre_bankrupt or post_equity <= 0.0 or not isfinite(post_equity)
                 )
                 turnover_val = turnover
                 tx_cost_val = tx_cost
@@ -237,18 +254,18 @@ def simulate_single_asset_positions(
         else:
             equity = pre_equity
             leg_value = pre_leg_value
-            if equity > _RENORMALISE_MAX_EQUITY or equity < _RENORMALISE_MIN_EQUITY:
+            if equity > renorm_max or equity < renorm_min:
                 leg_value = pre_weight
                 equity = 1.0
             eff_w = pre_weight
 
-        gross_returns.append(gross_ret)
-        turnovers.append(turnover_val)
-        tx_costs.append(tx_cost_val)
-        net_returns.append(net_ret_val)
-        effective_weights.append(eff_w)
-        net_exposures.append(eff_w)
-        gross_exposures.append(abs(eff_w))
+        gross_returns[idx] = gross_ret
+        turnovers[idx] = turnover_val
+        tx_costs[idx] = tx_cost_val
+        net_returns[idx] = net_ret_val
+        effective_weights[idx] = eff_w
+        net_exposures[idx] = eff_w
+        gross_exposures[idx] = abs(eff_w)
 
     return SingleAssetAccountingResult(
         gross_strategy_returns=gross_returns,
@@ -299,14 +316,19 @@ def simulate_pairs_positions(
         effective leg weight, and exposure series.
     """
     n_rows = len(leg_1_weights)
-    gross_returns: list[float] = []
-    turnovers: list[float | None] = []
-    tx_costs: list[float | None] = []
-    net_returns: list[float | None] = []
-    effective_w1_list: list[float] = []
-    effective_w2_list: list[float] = []
-    net_exposures: list[float] = []
-    gross_exposures: list[float] = []
+    gross_returns: list[float] = [0.0] * n_rows
+    turnovers: list[float | None] = [0.0] * n_rows
+    tx_costs: list[float | None] = [0.0] * n_rows
+    net_returns: list[float | None] = [0.0] * n_rows
+    effective_w1_list: list[float] = [0.0] * n_rows
+    effective_w2_list: list[float] = [0.0] * n_rows
+    net_exposures: list[float] = [0.0] * n_rows
+    gross_exposures: list[float] = [0.0] * n_rows
+
+    isfinite = math.isfinite
+    bankruptcy_eps = _BANKRUPTCY_EPS
+    renorm_max = _RENORMALISE_MAX_EQUITY
+    renorm_min = _RENORMALISE_MIN_EQUITY
 
     is_seeded = initial_effective_weights is not None
     has_initialised_position = is_seeded
@@ -321,18 +343,26 @@ def simulate_pairs_positions(
 
     for idx in range(n_rows):
         if freeze_post_bankruptcy and bankrupt:
-            gross_returns.append(0.0)
-            turnovers.append(0.0)
-            tx_costs.append(0.0)
-            net_returns.append(0.0)
-            effective_w1_list.append(0.0)
-            effective_w2_list.append(0.0)
-            net_exposures.append(0.0)
-            gross_exposures.append(0.0)
-            continue
+            break
 
-        raw_w1 = _optional_finite_float(leg_1_weights[idx])
-        raw_w2 = _optional_finite_float(leg_2_weights[idx])
+        w1_val = leg_1_weights[idx]
+        if w1_val is None:
+            raw_w1: float | None = None
+        elif type(w1_val) is float:
+            raw_w1 = w1_val if isfinite(w1_val) else None
+        else:
+            fw1 = float(w1_val)
+            raw_w1 = fw1 if isfinite(fw1) else None
+
+        w2_val = leg_2_weights[idx]
+        if w2_val is None:
+            raw_w2: float | None = None
+        elif type(w2_val) is float:
+            raw_w2 = w2_val if isfinite(w2_val) else None
+        else:
+            fw2 = float(w2_val)
+            raw_w2 = fw2 if isfinite(fw2) else None
+
         if not has_initialised_position and (raw_w1 is None or raw_w2 is None):
             is_initial_position = False
             target_w1 = 0.0
@@ -352,16 +382,38 @@ def simulate_pairs_positions(
             pre_v1 = 0.0
             pre_v2 = 0.0
             pre_equity = equity
-            bankruptcy_tol = _BANKRUPTCY_EPS * equity
+            bankruptcy_tol = bankruptcy_eps * equity
         else:
-            r1 = _optional_finite_float(asset_1_returns[idx]) if prev_w1 != 0.0 else 0.0
-            r2 = _optional_finite_float(asset_2_returns[idx]) if prev_w2 != 0.0 else 0.0
+            if prev_w1 != 0.0:
+                r1_val = asset_1_returns[idx]
+                if r1_val is None:
+                    r1: float | None = None
+                elif type(r1_val) is float:
+                    r1 = r1_val if isfinite(r1_val) else None
+                else:
+                    fr1 = float(r1_val)
+                    r1 = fr1 if isfinite(fr1) else None
+            else:
+                r1 = 0.0
+
+            if prev_w2 != 0.0:
+                r2_val = asset_2_returns[idx]
+                if r2_val is None:
+                    r2: float | None = None
+                elif type(r2_val) is float:
+                    r2 = r2_val if isfinite(r2_val) else None
+                else:
+                    fr2 = float(r2_val)
+                    r2 = fr2 if isfinite(fr2) else None
+            else:
+                r2 = 0.0
+
             if r1 is None or r2 is None:
                 gross_ret = 0.0
                 pre_v1 = leg_1_value
                 pre_v2 = leg_2_value
                 pre_equity = equity
-                bankruptcy_tol = _BANKRUPTCY_EPS * max(
+                bankruptcy_tol = bankruptcy_eps * max(
                     abs(leg_1_value) + abs(leg_2_value), equity
                 )
             else:
@@ -376,15 +428,15 @@ def simulate_pairs_positions(
                     + (leg_2_value * r2 if prev_w2 != 0.0 else 0.0)
                 )
                 if (
-                    math.isfinite(candidate_gross)
-                    and math.isfinite(candidate_v1)
-                    and math.isfinite(candidate_v2)
-                    and math.isfinite(candidate_equity)
+                    isfinite(candidate_gross)
+                    and isfinite(candidate_v1)
+                    and isfinite(candidate_v2)
+                    and isfinite(candidate_equity)
                 ):
                     pre_v1 = candidate_v1
                     pre_v2 = candidate_v2
                     pre_equity = candidate_equity
-                    bankruptcy_tol = _BANKRUPTCY_EPS * max(
+                    bankruptcy_tol = bankruptcy_eps * max(
                         abs(pre_v1) + abs(pre_v2),
                         abs(leg_1_value) + abs(leg_2_value),
                         equity,
@@ -401,15 +453,15 @@ def simulate_pairs_positions(
                     pre_v1 = leg_1_value
                     pre_v2 = leg_2_value
                     pre_equity = equity
-                    bankruptcy_tol = _BANKRUPTCY_EPS * max(
+                    bankruptcy_tol = bankruptcy_eps * max(
                         abs(leg_1_value) + abs(leg_2_value), equity
                     )
 
-        pre_bankrupt = pre_equity <= 0.0 or not math.isfinite(pre_equity)
+        pre_bankrupt = pre_equity <= 0.0 or not isfinite(pre_equity)
         if not pre_bankrupt:
             cand_w1 = pre_v1 / pre_equity
             cand_w2 = pre_v2 / pre_equity
-            if math.isfinite(cand_w1) and math.isfinite(cand_w2):
+            if isfinite(cand_w1) and isfinite(cand_w2):
                 pre_w1, pre_w2 = cand_w1, cand_w2
             else:
                 pre_w1, pre_w2 = prev_w1, prev_w2
@@ -423,8 +475,17 @@ def simulate_pairs_positions(
             net_ret_val: float | None = None
             is_bankrupt_now = pre_bankrupt
         else:
-            chg_1 = _safe_finite_float(raw_chg_1)
-            chg_2 = _safe_finite_float(raw_chg_2)
+            if type(raw_chg_1) is float:
+                chg_1 = raw_chg_1 if isfinite(raw_chg_1) else 0.0
+            else:
+                fc1 = float(raw_chg_1)
+                chg_1 = fc1 if isfinite(fc1) else 0.0
+            if type(raw_chg_2) is float:
+                chg_2 = raw_chg_2 if isfinite(raw_chg_2) else 0.0
+            else:
+                fc2 = float(raw_chg_2)
+                chg_2 = fc2 if isfinite(fc2) else 0.0
+
             if chg_1 != 0.0 or chg_2 != 0.0:
                 is_trade = True
                 turnover = abs(target_w1 - pre_w1) + abs(target_w2 - pre_w2)
@@ -436,7 +497,7 @@ def simulate_pairs_positions(
                     net_ret = -1.0
                     tx_cost = gross_ret - net_ret
                 is_bankrupt_now = (
-                    pre_bankrupt or post_equity <= 0.0 or not math.isfinite(post_equity)
+                    pre_bankrupt or post_equity <= 0.0 or not isfinite(post_equity)
                 )
                 turnover_val = turnover
                 tx_cost_val = tx_cost
@@ -468,20 +529,20 @@ def simulate_pairs_positions(
             equity = pre_equity
             leg_1_value = pre_v1
             leg_2_value = pre_v2
-            if equity > _RENORMALISE_MAX_EQUITY or equity < _RENORMALISE_MIN_EQUITY:
+            if equity > renorm_max or equity < renorm_min:
                 leg_1_value = pre_w1
                 leg_2_value = pre_w2
                 equity = 1.0
             eff_w1, eff_w2 = pre_w1, pre_w2
 
-        gross_returns.append(gross_ret)
-        turnovers.append(turnover_val)
-        tx_costs.append(tx_cost_val)
-        net_returns.append(net_ret_val)
-        effective_w1_list.append(eff_w1)
-        effective_w2_list.append(eff_w2)
-        net_exposures.append(eff_w1 + eff_w2)
-        gross_exposures.append(abs(eff_w1) + abs(eff_w2))
+        gross_returns[idx] = gross_ret
+        turnovers[idx] = turnover_val
+        tx_costs[idx] = tx_cost_val
+        net_returns[idx] = net_ret_val
+        effective_w1_list[idx] = eff_w1
+        effective_w2_list[idx] = eff_w2
+        net_exposures[idx] = eff_w1 + eff_w2
+        gross_exposures[idx] = abs(eff_w1) + abs(eff_w2)
 
     return PairsAccountingResult(
         gross_strategy_returns=gross_returns,
@@ -493,6 +554,606 @@ def simulate_pairs_positions(
         net_exposure=net_exposures,
         gross_exposure=gross_exposures,
     )
+
+
+@dataclass(frozen=True)
+class PrecomputedSingleAssetReturns:
+    """Store strictly causal per-bar asset returns for cached grid search.
+
+    Attributes:
+        returns_list: Simple per-bar asset returns as a Python list.
+        returns_array: Simple per-bar returns as a float64 NumPy array with
+            nulls represented as NaN.
+        finite_mask: Boolean NumPy array marking finite asset return bars.
+    """
+
+    returns_list: list[float | None]
+    returns_array: np.ndarray
+    finite_mask: np.ndarray
+
+    def is_long_only_solvent(self, cost_rate: float, *, end: int | None = None) -> bool:
+        """Return whether binary {0, 1} signals qualify for NumPy fast path."""
+        if cost_rate >= 1.0 - 1e-6:
+            return False
+        ret = self.returns_array if end is None else self.returns_array[:end]
+        finite = self.finite_mask if end is None else self.finite_mask[:end]
+        if ret.size == 0 or not finite.any():
+            return True
+        finite_ret = ret[finite]
+        return bool(
+            ((1.0 + finite_ret) * (1.0 - cost_rate) > 1e-9).all()
+            and (finite_ret < 1e100).all()
+        )
+
+
+@dataclass(frozen=True)
+class PrecomputedPairsAssetReturns:
+    """Store strictly causal per-bar pair asset returns for cached grid search.
+
+    Attributes:
+        asset_1_returns: Simple per-bar returns for ``Close_1``.
+        asset_2_returns: Simple per-bar returns for ``Close_2``.
+    """
+
+    asset_1_returns: list[float | None]
+    asset_2_returns: list[float | None]
+
+
+def precompute_single_asset_returns(
+    data: pl.DataFrame,
+) -> PrecomputedSingleAssetReturns:
+    """Compute simple single-asset returns once for repeated grid evaluations.
+
+    Args:
+        data: Price DataFrame containing a ``Close`` column.
+
+    Returns:
+        A ``PrecomputedSingleAssetReturns`` bundle matching ``Backtester``.
+    """
+    close = data["Close"].cast(pl.Float64)
+    prev_close = close.shift(1)
+    asset_returns = (close - prev_close) / prev_close
+    returns_list: list[float | None] = asset_returns.to_list()
+    returns_array = (
+        asset_returns.fill_null(float("nan")).to_numpy().astype(np.float64, copy=False)
+    )
+    finite_mask = np.isfinite(returns_array)
+    return PrecomputedSingleAssetReturns(
+        returns_list=returns_list,
+        returns_array=returns_array,
+        finite_mask=finite_mask,
+    )
+
+
+def precompute_pairs_asset_returns(
+    data: pl.DataFrame,
+) -> PrecomputedPairsAssetReturns:
+    """Compute simple pair asset returns once for repeated grid evaluations.
+
+    Args:
+        data: Pair price DataFrame containing ``Close_1`` and ``Close_2``.
+
+    Returns:
+        A ``PrecomputedPairsAssetReturns`` bundle matching ``Backtester``.
+    """
+    close_1 = data["Close_1"].cast(pl.Float64)
+    prev_close_1 = close_1.shift(1)
+    asset_1_returns: list[float | None] = (
+        (close_1 - prev_close_1) / prev_close_1
+    ).to_list()
+    close_2 = data["Close_2"].cast(pl.Float64)
+    prev_close_2 = close_2.shift(1)
+    asset_2_returns: list[float | None] = (
+        (close_2 - prev_close_2) / prev_close_2
+    ).to_list()
+    return PrecomputedPairsAssetReturns(
+        asset_1_returns=asset_1_returns,
+        asset_2_returns=asset_2_returns,
+    )
+
+
+def score_optimisation_returns(
+    strategy_returns: np.ndarray,
+    *,
+    cumulative_returns: np.ndarray | None = None,
+    risk_free_return_rate_annual: float = 0.0,
+    include_initial_period: bool = False,
+) -> dict[str, float]:
+    """Score strategy returns for candidate ranking (Total Return and Sharpe).
+
+    Matches ``Backtester.get_performance_metrics`` on ``Total Return`` and
+    ``Sharpe Ratio``, including post-bankruptcy zeroing, wipeout-bar -100%
+    clipping, and invalidation of non-negative Sharpe ratios on bankrupt runs.
+
+    Args:
+        strategy_returns: Float64 array of per-bar net strategy returns (with
+            any Polars nulls encoded as NaN).
+        cumulative_returns: Optional precomputed cumulative growth array. When
+            omitted, computed from ``strategy_returns``.
+        risk_free_return_rate_annual: Annualised risk-free rate.
+        include_initial_period: Whether row 0 is included in Sharpe risk
+            statistics.
+
+    Returns:
+        A dictionary containing ``Total Return`` and ``Sharpe Ratio``.
+    """
+    n_rows = strategy_returns.size
+    if n_rows == 0:
+        return {"Total Return": float("nan"), "Sharpe Ratio": float("nan")}
+
+    if cumulative_returns is None:
+        null_mask = np.isnan(strategy_returns)
+        growth = np.maximum(1.0 + strategy_returns, 0.0)
+        if not null_mask.any():
+            cum_arr = np.cumprod(growth)
+            total_return = float(cum_arr[-1]) - 1.0
+            dead_now = cum_arr <= 0.0
+        else:
+            cum_arr = np.cumprod(np.where(null_mask, 1.0, growth))
+            dead_now = (cum_arr <= 0.0) & ~null_mask
+            if bool(dead_now.any()):
+                total_return = -1.0
+            elif bool(null_mask[-1]):
+                total_return = float("nan")
+            else:
+                total_return = float(cum_arr[-1]) - 1.0
+    else:
+        cum_arr = cumulative_returns
+        total_return = float(cum_arr[-1]) - 1.0
+        dead_now = cum_arr <= 0.0
+
+    eff = np.maximum(strategy_returns, -1.0)
+    if dead_now.any():
+        first_dead = int(np.argmax(dead_now))
+        if first_dead + 1 < n_rows:
+            eff = eff.copy()
+            eff[first_dead + 1 :] = 0.0
+
+    risk_returns = eff if include_initial_period else eff[1:]
+    rf_daily = (1.0 + risk_free_return_rate_annual) ** (
+        1.0 / TRADING_DAYS_PER_YEAR
+    ) - 1.0
+    excess = risk_returns - rf_daily if rf_daily != 0.0 else risk_returns
+    finite_mask = np.isfinite(excess)
+    finite_excess = excess if finite_mask.all() else excess[finite_mask]
+
+    if finite_excess.size < 2:
+        sharpe_ratio = float("nan")
+    else:
+        with np.errstate(over="ignore", invalid="ignore"):
+            returns_mean = float(np.mean(finite_excess))
+            returns_std = float(np.std(finite_excess, ddof=1))
+        if not math.isfinite(returns_std) or math.isclose(
+            returns_std, 0.0, abs_tol=1e-12
+        ):
+            sharpe_ratio = float("nan")
+        else:
+            sharpe_ratio = float(
+                (TRADING_DAYS_PER_YEAR**0.5) * returns_mean / returns_std
+            )
+
+    if (
+        math.isfinite(total_return)
+        and total_return <= -1.0
+        and math.isfinite(sharpe_ratio)
+        and sharpe_ratio >= 0.0
+    ):
+        sharpe_ratio = float("nan")
+
+    return {"Total Return": total_return, "Sharpe Ratio": sharpe_ratio}
+
+
+def _simulate_single_asset_net_returns(
+    signals: Sequence[float | None],
+    position_changes: Sequence[float | None],
+    asset_returns: Sequence[float | None],
+    cost_rate: float,
+    n_rows: int,
+) -> list[float]:
+    """Simulate fixed-share single-asset net returns for grid-search scoring."""
+    net_returns: list[float] = [0.0] * n_rows
+    isfinite = math.isfinite
+    bankruptcy_eps = _BANKRUPTCY_EPS
+    renorm_max = _RENORMALISE_MAX_EQUITY
+    renorm_min = _RENORMALISE_MIN_EQUITY
+
+    has_initialised_position = False
+    equity = 1.0
+    leg_value = 0.0
+    bankrupt = False
+
+    for idx in range(n_rows):
+        if bankrupt:
+            break
+
+        s_val = signals[idx]
+        raw_signal = s_val if s_val is not None and isfinite(s_val) else None
+        is_initial_position = not has_initialised_position and raw_signal is not None
+        if is_initial_position:
+            has_initialised_position = True
+        target_weight = 0.0 if raw_signal is None else raw_signal
+        pos_change_raw = position_changes[idx]
+        prev_weight = leg_value / equity
+
+        if prev_weight == 0.0:
+            gross_ret = 0.0
+            pre_leg_value = 0.0
+            pre_equity = equity
+            bankruptcy_tol = bankruptcy_eps * equity
+        else:
+            r_val = asset_returns[idx]
+            if r_val is None or not isfinite(r_val):
+                gross_ret = 0.0
+                pre_leg_value = leg_value
+                pre_equity = equity
+                bankruptcy_tol = bankruptcy_eps * max(abs(leg_value), equity)
+            else:
+                candidate_gross = prev_weight * r_val
+                candidate_leg_value = leg_value * (1.0 + r_val)
+                candidate_equity = equity + leg_value * r_val
+                if (
+                    isfinite(candidate_gross)
+                    and isfinite(candidate_leg_value)
+                    and isfinite(candidate_equity)
+                ):
+                    pre_leg_value = candidate_leg_value
+                    pre_equity = candidate_equity
+                    bankruptcy_tol = bankruptcy_eps * max(
+                        abs(pre_leg_value), abs(leg_value), equity
+                    )
+                    if 0.0 < pre_equity <= bankruptcy_tol:
+                        pre_equity = 0.0
+                        gross_ret = -1.0
+                    elif pre_equity <= 0.0:
+                        gross_ret = min(candidate_gross, -1.0)
+                    else:
+                        gross_ret = candidate_gross
+                else:
+                    gross_ret = 0.0
+                    pre_leg_value = leg_value
+                    pre_equity = equity
+                    bankruptcy_tol = bankruptcy_eps * max(abs(leg_value), equity)
+
+        pre_bankrupt = pre_equity <= 0.0 or not isfinite(pre_equity)
+        if not pre_bankrupt:
+            candidate_pre_weight = pre_leg_value / pre_equity
+            pre_weight = (
+                candidate_pre_weight if isfinite(candidate_pre_weight) else prev_weight
+            )
+        else:
+            pre_weight = prev_weight
+
+        if pos_change_raw is None:
+            is_trade = False
+            net_ret = float("nan")
+            is_bankrupt_now = pre_bankrupt
+        else:
+            pos_change_val = pos_change_raw if isfinite(pos_change_raw) else 0.0
+            if pos_change_val != 0.0:
+                is_trade = True
+                turnover = abs(target_weight - pre_weight)
+                tx_cost = max(1.0 + gross_ret, 0.0) * turnover * cost_rate
+                net_ret = gross_ret - tx_cost
+                post_equity = equity * (1.0 + net_ret)
+                if not pre_bankrupt and 0.0 < post_equity <= bankruptcy_tol:
+                    post_equity = 0.0
+                    net_ret = -1.0
+                is_bankrupt_now = (
+                    pre_bankrupt or post_equity <= 0.0 or not isfinite(post_equity)
+                )
+            else:
+                is_trade = False
+                net_ret = gross_ret
+                is_bankrupt_now = pre_bankrupt
+
+        if is_bankrupt_now:
+            bankrupt = True
+            equity = 0.0
+            leg_value = 0.0
+        elif is_trade or is_initial_position:
+            equity = 1.0
+            leg_value = target_weight
+        else:
+            equity = pre_equity
+            leg_value = pre_leg_value
+            if equity > renorm_max or equity < renorm_min:
+                leg_value = pre_weight
+                equity = 1.0
+
+        net_returns[idx] = net_ret
+
+    return net_returns
+
+
+def _simulate_pairs_net_returns(
+    leg_1_weights: Sequence[float | None],
+    leg_2_weights: Sequence[float | None],
+    leg_1_weight_changes: Sequence[float | None],
+    leg_2_weight_changes: Sequence[float | None],
+    asset_1_returns: Sequence[float | None],
+    asset_2_returns: Sequence[float | None],
+    cost_rate: float,
+    n_rows: int,
+) -> list[float]:
+    """Simulate fixed-share pairs net returns for grid-search scoring."""
+    net_returns: list[float] = [0.0] * n_rows
+    isfinite = math.isfinite
+    bankruptcy_eps = _BANKRUPTCY_EPS
+    renorm_max = _RENORMALISE_MAX_EQUITY
+    renorm_min = _RENORMALISE_MIN_EQUITY
+
+    has_initialised_position = False
+    equity = 1.0
+    leg_1_value = 0.0
+    leg_2_value = 0.0
+    bankrupt = False
+
+    for idx in range(n_rows):
+        if bankrupt:
+            break
+
+        w1_val = leg_1_weights[idx]
+        w2_val = leg_2_weights[idx]
+        raw_w1 = w1_val if w1_val is not None and isfinite(w1_val) else None
+        raw_w2 = w2_val if w2_val is not None and isfinite(w2_val) else None
+        if not has_initialised_position and (raw_w1 is None or raw_w2 is None):
+            is_initial_position = False
+            target_w1 = 0.0
+            target_w2 = 0.0
+        else:
+            is_initial_position = not has_initialised_position
+            has_initialised_position = True
+            target_w1 = 0.0 if raw_w1 is None else raw_w1
+            target_w2 = 0.0 if raw_w2 is None else raw_w2
+
+        prev_w1 = leg_1_value / equity
+        prev_w2 = leg_2_value / equity
+
+        if prev_w1 == 0.0 and prev_w2 == 0.0:
+            gross_ret = 0.0
+            pre_v1 = 0.0
+            pre_v2 = 0.0
+            pre_equity = equity
+            bankruptcy_tol = bankruptcy_eps * equity
+        else:
+            r1 = asset_1_returns[idx] if prev_w1 != 0.0 else 0.0
+            r2 = asset_2_returns[idx] if prev_w2 != 0.0 else 0.0
+            if r1 is None or r2 is None or not (isfinite(r1) and isfinite(r2)):
+                gross_ret = 0.0
+                pre_v1 = leg_1_value
+                pre_v2 = leg_2_value
+                pre_equity = equity
+                bankruptcy_tol = bankruptcy_eps * max(
+                    abs(leg_1_value) + abs(leg_2_value), equity
+                )
+            else:
+                contrib_1 = prev_w1 * r1 if prev_w1 != 0.0 else 0.0
+                contrib_2 = prev_w2 * r2 if prev_w2 != 0.0 else 0.0
+                candidate_gross = contrib_1 + contrib_2
+                candidate_v1 = leg_1_value * (1.0 + r1) if prev_w1 != 0.0 else 0.0
+                candidate_v2 = leg_2_value * (1.0 + r2) if prev_w2 != 0.0 else 0.0
+                candidate_equity = (
+                    equity
+                    + (leg_1_value * r1 if prev_w1 != 0.0 else 0.0)
+                    + (leg_2_value * r2 if prev_w2 != 0.0 else 0.0)
+                )
+                if (
+                    isfinite(candidate_gross)
+                    and isfinite(candidate_v1)
+                    and isfinite(candidate_v2)
+                    and isfinite(candidate_equity)
+                ):
+                    pre_v1 = candidate_v1
+                    pre_v2 = candidate_v2
+                    pre_equity = candidate_equity
+                    bankruptcy_tol = bankruptcy_eps * max(
+                        abs(pre_v1) + abs(pre_v2),
+                        abs(leg_1_value) + abs(leg_2_value),
+                        equity,
+                    )
+                    if 0.0 < pre_equity <= bankruptcy_tol:
+                        pre_equity = 0.0
+                        gross_ret = -1.0
+                    elif pre_equity <= 0.0:
+                        gross_ret = min(candidate_gross, -1.0)
+                    else:
+                        gross_ret = candidate_gross
+                else:
+                    gross_ret = 0.0
+                    pre_v1 = leg_1_value
+                    pre_v2 = leg_2_value
+                    pre_equity = equity
+                    bankruptcy_tol = bankruptcy_eps * max(
+                        abs(leg_1_value) + abs(leg_2_value), equity
+                    )
+
+        pre_bankrupt = pre_equity <= 0.0 or not isfinite(pre_equity)
+        if not pre_bankrupt:
+            cand_w1 = pre_v1 / pre_equity
+            cand_w2 = pre_v2 / pre_equity
+            if isfinite(cand_w1) and isfinite(cand_w2):
+                pre_w1, pre_w2 = cand_w1, cand_w2
+            else:
+                pre_w1, pre_w2 = prev_w1, prev_w2
+        else:
+            pre_w1, pre_w2 = prev_w1, prev_w2
+
+        raw_chg_1 = leg_1_weight_changes[idx]
+        raw_chg_2 = leg_2_weight_changes[idx]
+        if raw_chg_1 is None or raw_chg_2 is None:
+            is_trade = False
+            net_ret = float("nan")
+            is_bankrupt_now = pre_bankrupt
+        else:
+            chg_1 = raw_chg_1 if isfinite(raw_chg_1) else 0.0
+            chg_2 = raw_chg_2 if isfinite(raw_chg_2) else 0.0
+            if chg_1 != 0.0 or chg_2 != 0.0:
+                is_trade = True
+                turnover = abs(target_w1 - pre_w1) + abs(target_w2 - pre_w2)
+                tx_cost = max(1.0 + gross_ret, 0.0) * turnover * cost_rate
+                net_ret = gross_ret - tx_cost
+                post_equity = equity * (1.0 + net_ret)
+                if not pre_bankrupt and 0.0 < post_equity <= bankruptcy_tol:
+                    post_equity = 0.0
+                    net_ret = -1.0
+                is_bankrupt_now = (
+                    pre_bankrupt or post_equity <= 0.0 or not isfinite(post_equity)
+                )
+            else:
+                is_trade = False
+                net_ret = gross_ret
+                is_bankrupt_now = pre_bankrupt
+
+        if is_bankrupt_now:
+            bankrupt = True
+            equity = 0.0
+            leg_1_value = 0.0
+            leg_2_value = 0.0
+        elif is_trade or is_initial_position:
+            equity = 1.0
+            leg_1_value = target_w1
+            leg_2_value = target_w2
+        else:
+            equity = pre_equity
+            leg_1_value = pre_v1
+            leg_2_value = pre_v2
+            if equity > renorm_max or equity < renorm_min:
+                leg_1_value = pre_w1
+                leg_2_value = pre_w2
+                equity = 1.0
+
+        net_returns[idx] = net_ret
+
+    return net_returns
+
+
+def score_binary_long_only_signals(
+    signals: np.ndarray,
+    position_changes: np.ndarray,
+    precomputed: PrecomputedSingleAssetReturns,
+    cost_rate: float,
+    *,
+    end: int | None = None,
+    long_only_solvent: bool | None = None,
+) -> dict[str, float]:
+    """Score binary {0, 1} long-only signals without building a DataFrame.
+
+    Args:
+        signals: Float64 array of binary {0.0, 1.0} signals.
+        position_changes: Float64 array of signal step changes.
+        precomputed: Precomputed single-asset return bundle.
+        cost_rate: Combined transaction cost and slippage rate in decimal form.
+        end: Optional prefix length to evaluate.
+        long_only_solvent: Optional pre-checked result of
+            ``precomputed.is_long_only_solvent(cost_rate, end=end)``.
+
+    Returns:
+        A dictionary containing ``Total Return`` and ``Sharpe Ratio``.
+    """
+    n_rows = signals.size if end is None else min(end, signals.size)
+    if n_rows <= 0:
+        return {"Total Return": float("nan"), "Sharpe Ratio": float("nan")}
+
+    sig = signals[:n_rows]
+    pos_chg = position_changes[:n_rows]
+    is_solvent = (
+        precomputed.is_long_only_solvent(cost_rate, end=n_rows)
+        if long_only_solvent is None
+        else long_only_solvent
+    )
+    if is_solvent:
+        prev_sig = np.empty(n_rows, dtype=np.float64)
+        prev_sig[0] = 0.0
+        prev_sig[1:] = sig[:-1]
+        ret = precomputed.returns_array[:n_rows]
+        ret_valid = precomputed.finite_mask[:n_rows]
+        gross_ret = np.where((prev_sig != 0.0) & ret_valid, ret, 0.0)
+        turnover = np.where(pos_chg != 0.0, np.abs(sig - prev_sig), 0.0)
+        tx_costs = np.maximum(1.0 + gross_ret, 0.0) * turnover * cost_rate
+        net_ret = gross_ret - tx_costs
+        return score_optimisation_returns(net_ret)
+
+    net_list = _simulate_single_asset_net_returns(
+        sig.tolist(),
+        pos_chg.tolist(),
+        precomputed.returns_list,
+        cost_rate,
+        n_rows,
+    )
+    return score_optimisation_returns(np.asarray(net_list, dtype=np.float64))
+
+
+def score_single_asset_signals(
+    signals: Sequence[float | None],
+    position_changes: Sequence[float | None],
+    precomputed: PrecomputedSingleAssetReturns,
+    cost_rate: float,
+    *,
+    end: int | None = None,
+) -> dict[str, float]:
+    """Score general single-asset signals using fixed-share accounting.
+
+    Args:
+        signals: Target directional position signals for each bar.
+        position_changes: Target signal step changes.
+        precomputed: Precomputed single-asset return bundle.
+        cost_rate: Combined transaction cost and slippage rate in decimal form.
+        end: Optional prefix length to evaluate.
+
+    Returns:
+        A dictionary containing ``Total Return`` and ``Sharpe Ratio``.
+    """
+    n_rows = len(signals) if end is None else min(end, len(signals))
+    if n_rows <= 0:
+        return {"Total Return": float("nan"), "Sharpe Ratio": float("nan")}
+    net_list = _simulate_single_asset_net_returns(
+        signals,
+        position_changes,
+        precomputed.returns_list,
+        cost_rate,
+        n_rows,
+    )
+    return score_optimisation_returns(np.asarray(net_list, dtype=np.float64))
+
+
+def score_pairs_signals(
+    leg_1_weights: Sequence[float | None],
+    leg_2_weights: Sequence[float | None],
+    leg_1_weight_changes: Sequence[float | None],
+    leg_2_weight_changes: Sequence[float | None],
+    precomputed: PrecomputedPairsAssetReturns,
+    cost_rate: float,
+    *,
+    end: int | None = None,
+) -> dict[str, float]:
+    """Score pairs trading leg weights using fixed-share accounting.
+
+    Args:
+        leg_1_weights: Target leg 1 weights for each bar.
+        leg_2_weights: Target leg 2 weights for each bar.
+        leg_1_weight_changes: Leg 1 weight step changes.
+        leg_2_weight_changes: Leg 2 weight step changes.
+        precomputed: Precomputed pair asset returns bundle.
+        cost_rate: Combined transaction cost and slippage rate in decimal form.
+        end: Optional prefix length to evaluate.
+
+    Returns:
+        A dictionary containing ``Total Return`` and ``Sharpe Ratio``.
+    """
+    n_rows = len(leg_1_weights) if end is None else min(end, len(leg_1_weights))
+    if n_rows <= 0:
+        return {"Total Return": float("nan"), "Sharpe Ratio": float("nan")}
+    net_list = _simulate_pairs_net_returns(
+        leg_1_weights,
+        leg_2_weights,
+        leg_1_weight_changes,
+        leg_2_weight_changes,
+        precomputed.asset_1_returns,
+        precomputed.asset_2_returns,
+        cost_rate,
+        n_rows,
+    )
+    return score_optimisation_returns(np.asarray(net_list, dtype=np.float64))
 
 
 TRADE_LEDGER_SCHEMA = {
@@ -1103,8 +1764,8 @@ class Backtester:
             )
 
         accounting = simulate_single_asset_positions(
-            signals["signal"].to_list(),
-            signals["position_change"].to_list(),
+            signals["signal"].cast(pl.Float64).to_list(),
+            signals["position_change"].cast(pl.Float64).to_list(),
             asset_returns.to_list(),
             cost_rate,
             freeze_post_bankruptcy=freeze_post_bankruptcy,
@@ -1194,10 +1855,10 @@ class Backtester:
         cost_rate = (self.transaction_cost_bps + self.slippage_bps) / 10_000
 
         accounting = simulate_pairs_positions(
-            signals["leg_1_weight"].to_list(),
-            signals["leg_2_weight"].to_list(),
-            signals["leg_1_weight_change"].to_list(),
-            signals["leg_2_weight_change"].to_list(),
+            signals["leg_1_weight"].cast(pl.Float64).to_list(),
+            signals["leg_2_weight"].cast(pl.Float64).to_list(),
+            signals["leg_1_weight_change"].cast(pl.Float64).to_list(),
+            signals["leg_2_weight_change"].cast(pl.Float64).to_list(),
             asset_1_returns.to_list(),
             asset_2_returns.to_list(),
             cost_rate,
@@ -1399,6 +2060,51 @@ class Backtester:
                 )
 
         return metrics
+
+    def get_optimisation_metrics(
+        self,
+        risk_free_return_rate_annual: float = 0.0,
+        include_initial_period: bool = False,
+    ) -> dict[str, float] | None:
+        """Calculate lightweight ranking metrics (Total Return and Sharpe Ratio).
+
+        Skips drawdown duration, Sortino, Calmar, turnover, and exposure
+        aggregations so grid-search candidate scoring matches
+        ``get_performance_metrics`` on ``Total Return`` and ``Sharpe Ratio``
+        (including bankruptcy invalidation) with minimal overhead.
+
+        Args:
+            risk_free_return_rate_annual: Annualised risk-free return rate.
+            include_initial_period: Whether row 0 represents a full return
+                period rather than a cold-start row.
+
+        Returns:
+            A dictionary with ``Total Return`` and ``Sharpe Ratio``, or None
+            if the backtest has not been run yet or produced empty results.
+        """
+        if self.results is None or self.results.is_empty():
+            return None
+
+        cumulative_returns = (
+            self.results["cumulative_returns"]
+            .cast(pl.Float64)
+            .fill_null(float("nan"))
+            .to_numpy()
+            .astype(np.float64, copy=False)
+        )
+        strategy_returns = (
+            self.results["strategy_returns"]
+            .cast(pl.Float64)
+            .fill_null(float("nan"))
+            .to_numpy()
+            .astype(np.float64, copy=False)
+        )
+        return score_optimisation_returns(
+            strategy_returns,
+            cumulative_returns=cumulative_returns,
+            risk_free_return_rate_annual=risk_free_return_rate_annual,
+            include_initial_period=include_initial_period,
+        )
 
     def build_strategy_record(
         self,

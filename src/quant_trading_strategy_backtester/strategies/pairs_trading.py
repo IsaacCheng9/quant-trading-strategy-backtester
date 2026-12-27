@@ -1,6 +1,8 @@
 """Implement a pairs trading strategy for two correlated financial assets."""
 
 import math
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import polars as pl
@@ -13,6 +15,26 @@ from quant_trading_strategy_backtester.strategy_params import (
 # Relative variance tolerance for guarding floating-point cancellation on
 # collinear or constant-spread series.
 _SPREAD_VARIANCE_REL_TOL = 1e-13
+
+
+@dataclass(frozen=True)
+class PairsIndicatorCache:
+    """Store strictly causal rolling OLS pair statistics for grid search.
+
+    Attributes:
+        n_rows: Number of rows in the source pair DataFrame.
+        close_1: Float64 Close_1 values with nulls replaced by 0.0.
+        close_2: Float64 Close_2 values with nulls replaced by 0.0.
+        window_stats: Mapping from window size to ``(hedge_ratios, z_scores,
+            row_valid)`` lists where ``row_valid`` guarantees finite positive
+            prices, positive beta, positive spread std, finite z-score, and
+            positive finite gross notional.
+    """
+
+    n_rows: int
+    close_1: list[float]
+    close_2: list[float]
+    window_stats: dict[int, tuple[list[float], list[float], list[bool]]]
 
 
 class PairsTradingStrategy(BaseStrategy):
@@ -146,6 +168,80 @@ class PairsTradingStrategy(BaseStrategy):
         if "Close_1" not in data.columns or "Close_2" not in data.columns:
             raise ValueError("Data must contain 'Close_1' and 'Close_2' columns")
 
+        indicators: pl.DataFrame = self._with_window_indicators(
+            data.select(
+                [
+                    pl.col("Date"),
+                    pl.col("Close_1").cast(pl.Float64),
+                    pl.col("Close_2").cast(pl.Float64),
+                ]
+            ).lazy(),
+            self.window,
+        ).collect()
+
+        signal_values, leg_1_weights, leg_2_weights = self._generate_stateful_signals(
+            indicators,
+            initial_state=seed_state,
+            state_start_index=state_start_index,
+        )
+        seed_sig = seed_state[0] if seed_state is not None else None
+        seed_w1 = seed_state[1] if seed_state is not None else None
+        seed_w2 = seed_state[2] if seed_state is not None else None
+        position_changes = self._calculate_changes(
+            signal_values,
+            seed_value=seed_sig,
+            state_start_index=state_start_index,
+        )
+        leg_1_weight_changes = self._calculate_changes(
+            leg_1_weights,
+            seed_value=seed_w1,
+            state_start_index=state_start_index,
+        )
+        leg_2_weight_changes = self._calculate_changes(
+            leg_2_weights,
+            seed_value=seed_w2,
+            state_start_index=state_start_index,
+        )
+
+        return indicators.with_columns(
+            [
+                pl.Series("signal", signal_values, dtype=pl.Float64),
+                pl.Series("leg_1_weight", leg_1_weights, dtype=pl.Float64),
+                pl.Series("leg_2_weight", leg_2_weights, dtype=pl.Float64),
+                pl.Series(
+                    "leg_1_weight_change",
+                    leg_1_weight_changes,
+                    dtype=pl.Float64,
+                ),
+                pl.Series(
+                    "leg_2_weight_change",
+                    leg_2_weight_changes,
+                    dtype=pl.Float64,
+                ),
+                pl.Series("position_change", position_changes, dtype=pl.Float64),
+            ]
+        )
+
+    @staticmethod
+    def _with_window_indicators(
+        lf: pl.LazyFrame,
+        window: int,
+        *,
+        include_row_valid: bool = False,
+    ) -> pl.LazyFrame:
+        """Attach rolling OLS hedge ratio, spread stats, and z-score columns.
+
+        Args:
+            lf: LazyFrame containing ``Close_1`` and ``Close_2`` columns.
+            window: Rolling lookback window size.
+            include_row_valid: When True, also attach a ``_row_valid`` boolean
+                column checking positive finite prices, positive beta, positive
+                spread std, finite z-score, and positive finite gross notional.
+
+        Returns:
+            LazyFrame with indicator columns attached and temporary moment
+            columns dropped.
+        """
         prices_are_valid = (
             pl.col("Close_1").is_not_null()
             & pl.col("Close_1").is_finite()
@@ -171,35 +267,27 @@ class PairsTradingStrategy(BaseStrategy):
             & (pl.col("spread_std") > 0)
         )
 
-        indicators: pl.DataFrame = (
-            data.select(
-                [
-                    pl.col("Date"),
-                    pl.col("Close_1"),
-                    pl.col("Close_2"),
-                ]
-            )
-            .lazy()
-            # Estimate rolling moments (ddof=1) for OLS beta and spread stats.
-            .with_columns(
+        # Estimate rolling moments (ddof=1) for OLS beta and spread stats.
+        plan = (
+            lf.with_columns(
                 [
                     pl.col("Close_1")
-                    .rolling_mean(window_size=self.window, min_samples=self.window)
+                    .rolling_mean(window_size=window, min_samples=window)
                     .alias("close_1_mean"),
                     pl.col("Close_2")
-                    .rolling_mean(window_size=self.window, min_samples=self.window)
+                    .rolling_mean(window_size=window, min_samples=window)
                     .alias("close_2_mean"),
                     pl.col("Close_1")
-                    .rolling_var(window_size=self.window, min_samples=self.window)
+                    .rolling_var(window_size=window, min_samples=window)
                     .alias("close_1_variance"),
                     pl.col("Close_2")
-                    .rolling_var(window_size=self.window, min_samples=self.window)
+                    .rolling_var(window_size=window, min_samples=window)
                     .alias("close_2_variance"),
                     pl.rolling_cov(
                         "Close_1",
                         "Close_2",
-                        window_size=self.window,
-                        min_samples=self.window,
+                        window_size=window,
+                        min_samples=window,
                     ).alias("close_covariance"),
                 ]
             )
@@ -290,61 +378,201 @@ class PairsTradingStrategy(BaseStrategy):
                     .alias("z_score")
                 ]
             )
-            .drop(
+        )
+        if include_row_valid:
+            gross_notional = (
+                pl.col("Close_1").abs()
+                + (pl.col("hedge_ratio") * pl.col("Close_2")).abs()
+            )
+            plan = plan.with_columns(
                 [
-                    "close_1_mean",
-                    "close_2_mean",
-                    "close_1_variance",
-                    "close_2_variance",
-                    "close_covariance",
-                    "spread_variance",
+                    (
+                        valid_spread_band
+                        & pl.col("z_score").is_not_null()
+                        & pl.col("z_score").is_finite()
+                        & gross_notional.is_not_null()
+                        & gross_notional.is_finite()
+                        & (gross_notional > 0.0)
+                    ).alias("_row_valid")
                 ]
             )
-            .collect()
-        )
-
-        signal_values, leg_1_weights, leg_2_weights = self._generate_stateful_signals(
-            indicators,
-            initial_state=seed_state,
-            state_start_index=state_start_index,
-        )
-        seed_sig = seed_state[0] if seed_state is not None else None
-        seed_w1 = seed_state[1] if seed_state is not None else None
-        seed_w2 = seed_state[2] if seed_state is not None else None
-        position_changes = self._calculate_changes(
-            signal_values,
-            seed_value=seed_sig,
-            state_start_index=state_start_index,
-        )
-        leg_1_weight_changes = self._calculate_changes(
-            leg_1_weights,
-            seed_value=seed_w1,
-            state_start_index=state_start_index,
-        )
-        leg_2_weight_changes = self._calculate_changes(
-            leg_2_weights,
-            seed_value=seed_w2,
-            state_start_index=state_start_index,
-        )
-
-        return indicators.with_columns(
+        return plan.drop(
             [
-                pl.Series("signal", signal_values, dtype=pl.Float64),
-                pl.Series("leg_1_weight", leg_1_weights, dtype=pl.Float64),
-                pl.Series("leg_2_weight", leg_2_weights, dtype=pl.Float64),
-                pl.Series(
-                    "leg_1_weight_change",
-                    leg_1_weight_changes,
-                    dtype=pl.Float64,
-                ),
-                pl.Series(
-                    "leg_2_weight_change",
-                    leg_2_weight_changes,
-                    dtype=pl.Float64,
-                ),
-                pl.Series("position_change", position_changes, dtype=pl.Float64),
+                "close_1_mean",
+                "close_2_mean",
+                "close_1_variance",
+                "close_2_variance",
+                "close_covariance",
+                "spread_variance",
             ]
         )
+
+    @classmethod
+    def precompute_indicators(
+        cls,
+        data: pl.DataFrame,
+        windows: Sequence[int],
+    ) -> PairsIndicatorCache:
+        """Precompute strictly causal rolling OLS indicators per unique window.
+
+        Args:
+            data: Pair price DataFrame containing ``Close_1`` and ``Close_2``.
+            windows: Candidate rolling lookback windows to precompute.
+
+        Returns:
+            A ``PairsIndicatorCache`` storing Float64 pair closes and
+            per-window hedge ratios, z-scores, and row validity masks.
+
+        Raises:
+            ValueError: If ``Close_1`` or ``Close_2`` is missing on non-empty
+                data.
+        """
+        unique_windows = tuple(dict.fromkeys(windows))
+        if data.is_empty():
+            return PairsIndicatorCache(
+                n_rows=0,
+                close_1=[],
+                close_2=[],
+                window_stats={window: ([], [], []) for window in unique_windows},
+            )
+        if "Close_1" not in data.columns or "Close_2" not in data.columns:
+            raise ValueError("Data must contain 'Close_1' and 'Close_2' columns")
+
+        base_prices = data.select(
+            [
+                pl.col("Close_1").cast(pl.Float64).alias("Close_1"),
+                pl.col("Close_2").cast(pl.Float64).alias("Close_2"),
+            ]
+        )
+        close_1_list: list[float] = base_prices["Close_1"].fill_null(0.0).to_list()
+        close_2_list: list[float] = base_prices["Close_2"].fill_null(0.0).to_list()
+
+        window_stats: dict[int, tuple[list[float], list[float], list[bool]]] = {}
+        for window in unique_windows:
+            computed = (
+                cls._with_window_indicators(
+                    base_prices.lazy(),
+                    window,
+                    include_row_valid=True,
+                )
+                .select(["hedge_ratio", "z_score", "_row_valid"])
+                .collect()
+            )
+            hedge_ratios: list[float] = computed["hedge_ratio"].fill_null(0.0).to_list()
+            z_scores: list[float] = computed["z_score"].fill_null(0.0).to_list()
+            row_valid: list[bool] = computed["_row_valid"].to_list()
+            window_stats[window] = (hedge_ratios, z_scores, row_valid)
+
+        return PairsIndicatorCache(
+            n_rows=base_prices.height,
+            close_1=close_1_list,
+            close_2=close_2_list,
+            window_stats=window_stats,
+        )
+
+    def generate_signals_from_cache(
+        self,
+        cache: PairsIndicatorCache,
+        *,
+        end: int | None = None,
+    ) -> tuple[list[float], list[float], list[float], list[float], list[float]]:
+        """Generate stateful pair signals and entry-locked leg weights from cache.
+
+        Args:
+            cache: Precomputed pairs indicator cache.
+            end: Optional prefix length to evaluate (for causal expanding
+                walk-forward folds). Defaults to the full cached length.
+
+        Returns:
+            A tuple ``(signals, leg_1_weights, leg_2_weights,
+            leg_1_weight_changes, leg_2_weight_changes)`` matching
+            ``generate_signals(data[:end])``.
+        """
+        n_rows = cache.n_rows if end is None else min(end, cache.n_rows)
+        if n_rows <= 0:
+            return [], [], [], [], []
+
+        close_1_list = cache.close_1
+        close_2_list = cache.close_2
+        hedge_ratios, z_scores, row_valid = cache.window_stats[self.window]
+
+        entry_z = self.entry_z_score
+        neg_entry_z = -entry_z
+        exit_z = self.exit_z_score
+        neg_exit_z = -exit_z
+        max_net = self.max_net_exposure
+        copysign = math.copysign
+
+        signals: list[float] = [0.0] * n_rows
+        leg_1_weights: list[float] = [0.0] * n_rows
+        leg_2_weights: list[float] = [0.0] * n_rows
+        leg_1_changes: list[float] = [0.0] * n_rows
+        leg_2_changes: list[float] = [0.0] * n_rows
+
+        signal = 0.0
+        leg_1_weight = 0.0
+        leg_2_weight = 0.0
+        prev_w1 = 0.0
+        prev_w2 = 0.0
+
+        for idx in range(n_rows):
+            if not row_valid[idx]:
+                signal = 0.0
+                leg_1_weight = 0.0
+                leg_2_weight = 0.0
+            else:
+                z_score = z_scores[idx]
+                if signal > 0.0:
+                    if z_score > entry_z:
+                        new_signal = -1.0
+                    elif z_score >= neg_exit_z:
+                        new_signal = 0.0
+                    else:
+                        new_signal = 1.0
+                elif signal < 0.0:
+                    if z_score < neg_entry_z:
+                        new_signal = 1.0
+                    elif z_score <= exit_z:
+                        new_signal = 0.0
+                    else:
+                        new_signal = -1.0
+                elif z_score > entry_z:
+                    new_signal = -1.0
+                elif z_score < neg_entry_z:
+                    new_signal = 1.0
+                else:
+                    new_signal = 0.0
+
+                if new_signal == 0.0:
+                    leg_1_weight = 0.0
+                    leg_2_weight = 0.0
+                elif new_signal != signal:
+                    leg_1_notional = abs(close_1_list[idx])
+                    leg_2_notional = abs(hedge_ratios[idx] * close_2_list[idx])
+                    gross_notional = leg_1_notional + leg_2_notional
+                    leg_1_weight = new_signal * leg_1_notional / gross_notional
+                    leg_2_weight = -new_signal * leg_2_notional / gross_notional
+                    if max_net is not None:
+                        raw_net = leg_1_weight + leg_2_weight
+                        if abs(raw_net) > max_net:
+                            clamped_net = (
+                                0.0 if max_net == 0.0 else copysign(max_net, raw_net)
+                            )
+                            leg_1_weight = 0.5 * (new_signal + clamped_net)
+                            leg_2_weight = 0.5 * (-new_signal + clamped_net)
+                signal = new_signal
+
+            signals[idx] = signal
+            leg_1_weights[idx] = leg_1_weight
+            leg_2_weights[idx] = leg_2_weight
+            if leg_1_weight != prev_w1:
+                leg_1_changes[idx] = leg_1_weight - prev_w1
+                prev_w1 = leg_1_weight
+            if leg_2_weight != prev_w2:
+                leg_2_changes[idx] = leg_2_weight - prev_w2
+                prev_w2 = leg_2_weight
+
+        return signals, leg_1_weights, leg_2_weights, leg_1_changes, leg_2_changes
 
     def _generate_stateful_signals(
         self,
@@ -353,66 +581,86 @@ class PairsTradingStrategy(BaseStrategy):
         state_start_index: int = 0,
     ) -> tuple[list[float], list[float], list[float]]:
         """Generate stateful pair signals and entry-locked leg weights."""
+        n_rows = indicators.height
+        if n_rows == 0:
+            return [], [], []
+
+        cast_frame = indicators.select(
+            [
+                pl.col("Close_1").cast(pl.Float64, strict=False),
+                pl.col("Close_2").cast(pl.Float64, strict=False),
+                pl.col("hedge_ratio").cast(pl.Float64, strict=False),
+                pl.col("spread").cast(pl.Float64, strict=False),
+                pl.col("spread_mean").cast(pl.Float64, strict=False),
+                pl.col("spread_std").cast(pl.Float64, strict=False),
+                pl.col("z_score").cast(pl.Float64, strict=False),
+            ]
+        )
+        close_1_list: list[float | None] = cast_frame["Close_1"].to_list()
+        close_2_list: list[float | None] = cast_frame["Close_2"].to_list()
+        hedge_ratios: list[float | None] = cast_frame["hedge_ratio"].to_list()
+        spreads: list[float | None] = cast_frame["spread"].to_list()
+        spread_means: list[float | None] = cast_frame["spread_mean"].to_list()
+        spread_stds: list[float | None] = cast_frame["spread_std"].to_list()
+        z_scores: list[float | None] = cast_frame["z_score"].to_list()
+
+        isfinite = math.isfinite
         signal = 0.0
         leg_1_weight = 0.0
         leg_2_weight = 0.0
 
-        signals: list[float] = []
-        leg_1_weights: list[float] = []
-        leg_2_weights: list[float] = []
+        signals: list[float] = [0.0] * n_rows
+        leg_1_weights: list[float] = [0.0] * n_rows
+        leg_2_weights: list[float] = [0.0] * n_rows
 
-        for idx, (
-            close_1,
-            close_2,
-            hedge_ratio,
-            spread,
-            spread_mean,
-            spread_std,
-            z_score,
-        ) in enumerate(
-            indicators.select(
-                [
-                    "Close_1",
-                    "Close_2",
-                    "hedge_ratio",
-                    "spread",
-                    "spread_mean",
-                    "spread_std",
-                    "z_score",
-                ]
-            ).iter_rows()
-        ):
+        for idx in range(n_rows):
             if initial_state is not None and idx == state_start_index:
                 signal, leg_1_weight, leg_2_weight = initial_state
 
-            if not self._has_valid_row(
-                close_1,
-                close_2,
-                hedge_ratio,
-                spread,
-                spread_mean,
-                spread_std,
-                z_score,
+            close_1 = close_1_list[idx]
+            close_2 = close_2_list[idx]
+            hedge_ratio = hedge_ratios[idx]
+            spread = spreads[idx]
+            spread_mean = spread_means[idx]
+            spread_std = spread_stds[idx]
+            z_score = z_scores[idx]
+
+            if (
+                close_1 is None
+                or close_2 is None
+                or hedge_ratio is None
+                or spread is None
+                or spread_mean is None
+                or spread_std is None
+                or z_score is None
+                or not (
+                    isfinite(close_1)
+                    and close_1 > 0.0
+                    and isfinite(close_2)
+                    and close_2 > 0.0
+                    and isfinite(hedge_ratio)
+                    and hedge_ratio > 0.0
+                    and isfinite(spread)
+                    and isfinite(spread_mean)
+                    and isfinite(spread_std)
+                    and spread_std > 0.0
+                    and isfinite(z_score)
+                )
             ):
                 signal = 0.0
                 leg_1_weight = 0.0
                 leg_2_weight = 0.0
             else:
-                close_1_val = float(close_1)
-                close_2_val = float(close_2)
-                hedge_ratio_val = float(hedge_ratio)
-                z_score_val = float(z_score)
-
-                leg_1_notional = abs(close_1_val)
-                leg_2_notional = abs(hedge_ratio_val * close_2_val)
+                leg_1_notional = abs(close_1)
+                leg_2_notional = abs(hedge_ratio * close_2)
                 gross_notional = leg_1_notional + leg_2_notional
 
-                if not math.isfinite(gross_notional) or gross_notional <= 0.0:
+                if not isfinite(gross_notional) or gross_notional <= 0.0:
                     signal = 0.0
                     leg_1_weight = 0.0
                     leg_2_weight = 0.0
                 else:
-                    new_signal = self._next_signal(signal, z_score_val)
+                    new_signal = self._next_signal(signal, z_score)
                     if new_signal == 0.0:
                         leg_1_weight = 0.0
                         leg_2_weight = 0.0
@@ -422,9 +670,9 @@ class PairsTradingStrategy(BaseStrategy):
                         )
                     signal = new_signal
 
-            signals.append(signal)
-            leg_1_weights.append(leg_1_weight)
-            leg_2_weights.append(leg_2_weight)
+            signals[idx] = signal
+            leg_1_weights[idx] = leg_1_weight
+            leg_2_weights[idx] = leg_2_weight
 
         return signals, leg_1_weights, leg_2_weights
 
@@ -492,42 +740,6 @@ class PairsTradingStrategy(BaseStrategy):
         if z_score < -self.entry_z_score:
             return 1.0
         return 0.0
-
-    @staticmethod
-    def _has_valid_row(
-        close_1: Any,
-        close_2: Any,
-        hedge_ratio: Any,
-        spread: Any,
-        spread_mean: Any,
-        spread_std: Any,
-        z_score: Any,
-    ) -> bool:
-        """Return whether a row has valid prices, positive beta, and spread."""
-        return (
-            PairsTradingStrategy._is_finite_number(close_1)
-            and float(close_1) > 0.0
-            and PairsTradingStrategy._is_finite_number(close_2)
-            and float(close_2) > 0.0
-            and PairsTradingStrategy._is_finite_number(hedge_ratio)
-            and float(hedge_ratio) > 0.0
-            and PairsTradingStrategy._is_finite_number(spread)
-            and PairsTradingStrategy._is_finite_number(spread_mean)
-            and PairsTradingStrategy._is_finite_number(spread_std)
-            and float(spread_std) > 0.0
-            and PairsTradingStrategy._is_finite_number(z_score)
-        )
-
-    @staticmethod
-    def _is_finite_number(value: Any) -> bool:
-        """Return whether a value can be interpreted as a finite number."""
-        if value is None:
-            return False
-
-        try:
-            return math.isfinite(float(value))
-        except (TypeError, ValueError):
-            return False
 
     @staticmethod
     def _calculate_changes(

@@ -4,6 +4,7 @@ Contains tests for optimisation functions.
 
 import datetime
 import math
+import random
 import subprocess
 import sys
 from typing import Any
@@ -5823,3 +5824,584 @@ def test_validation_matching_handles_nested_struct_list_and_array_columns() -> N
     assert _resolve_validation_row_indices(
         ns_list_context, ns_list_context[[1, 4]]
     ) == [1, 4]
+
+
+def _make_parity_single_frame(n_rows: int = 180) -> pl.DataFrame:
+    """Create deterministic oscillating single-asset data for cache parity tests."""
+    dates = [
+        datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(n_rows)
+    ]
+    closes = [
+        100.0 + 12.0 * math.sin(i / 5.0) + 4.0 * math.cos(i / 11.0) + 0.15 * i
+        for i in range(n_rows)
+    ]
+    return pl.DataFrame({"Date": dates, "Close": closes})
+
+
+def _make_parity_pair_frame(n_rows: int = 180) -> pl.DataFrame:
+    """Create deterministic cointegrated pair data for cache parity tests."""
+    dates = [
+        datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(n_rows)
+    ]
+    close_2 = [80.0 + 0.35 * i + 3.0 * math.sin(i / 9.0) for i in range(n_rows)]
+    close_1 = [12.0 + 1.6 * close_2[i] + 9.0 * math.sin(i / 4.0) for i in range(n_rows)]
+    return pl.DataFrame({"Date": dates, "Close_1": close_1, "Close_2": close_2})
+
+
+def test_cached_grid_search_matches_uncached_across_all_strategies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify cached optimise_strategy_params matches uncached run_backtest."""
+    single_data = _make_parity_single_frame(180)
+    single_train, single_test = single_data[:126], single_data[126:]
+    pair_data = _make_parity_pair_frame(180)
+    pair_train, pair_test = pair_data[:126], pair_data[126:]
+
+    cases: list[
+        tuple[
+            str,
+            pl.DataFrame,
+            pl.DataFrame,
+            dict[str, range | list[int | float]],
+            str | list[str],
+        ]
+    ] = [
+        (
+            "Moving Average Crossover",
+            single_train,
+            single_test,
+            {"short_window": [3, 5, 8], "long_window": [12, 18, 25]},
+            "SYN",
+        ),
+        (
+            "Mean Reversion",
+            single_train,
+            single_test,
+            {"window": [6, 10, 15], "std_dev": [0.75, 1.25, 1.75]},
+            "SYN",
+        ),
+        (
+            "Pairs Trading",
+            pair_train,
+            pair_test,
+            {
+                "window": [10, 18],
+                "entry_z_score": [1.25, 1.75],
+                "exit_z_score": [0.25, 0.5],
+            },
+            ["P1", "P2"],
+        ),
+        (
+            "Pairs Trading",
+            pair_train,
+            pair_test,
+            {
+                "window": [10, 18],
+                "entry_z_score": [1.25, 1.75],
+                "exit_z_score": [0.25, 0.5],
+                "max_net_exposure": [0.0, 0.25, 1.0],
+            },
+            ["P1", "P2"],
+        ),
+    ]
+
+    real_run_backtest = run_backtest
+
+    def uncached_wrapper(*args: Any, **kwargs: Any) -> tuple[pl.DataFrame, dict]:
+        return real_run_backtest(*args, **kwargs)
+
+    for strategy_type, train_df, test_df, param_ranges, tickers in cases:
+        cached_is_params, cached_is_metrics = optimise_strategy_params(
+            train_df,
+            strategy_type,
+            param_ranges,
+            tickers,
+            transaction_cost_bps=8.0,
+            slippage_bps=3.0,
+        )
+        cached_oos_params, cached_oos_metrics = optimise_strategy_params(
+            train_df,
+            strategy_type,
+            param_ranges,
+            tickers,
+            test_data=test_df,
+            transaction_cost_bps=8.0,
+            slippage_bps=3.0,
+        )
+
+        # Monkeypatching run_backtest forces the uncached baseline path.
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                "quant_trading_strategy_backtester.optimiser.run_backtest",
+                uncached_wrapper,
+            )
+            uncached_is_params, uncached_is_metrics = optimise_strategy_params(
+                train_df,
+                strategy_type,
+                param_ranges,
+                tickers,
+                transaction_cost_bps=8.0,
+                slippage_bps=3.0,
+            )
+            uncached_oos_params, uncached_oos_metrics = optimise_strategy_params(
+                train_df,
+                strategy_type,
+                param_ranges,
+                tickers,
+                test_data=test_df,
+                transaction_cost_bps=8.0,
+                slippage_bps=3.0,
+            )
+
+        assert cached_is_params == uncached_is_params
+        assert cached_oos_params == uncached_oos_params
+        assert cached_is_metrics == pytest.approx(uncached_is_metrics, nan_ok=True)
+        assert cached_oos_metrics == pytest.approx(uncached_oos_metrics, nan_ok=True)
+
+
+def test_cached_walk_forward_matches_uncached_across_all_strategies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify cached expanding walk-forward matches uncached run_backtest."""
+    single_data = _make_parity_single_frame(180)
+    pair_data = _make_parity_pair_frame(180)
+    real_run_backtest = run_backtest
+
+    def uncached_wrapper(*args: Any, **kwargs: Any) -> tuple[pl.DataFrame, dict]:
+        return real_run_backtest(*args, **kwargs)
+
+    cases: list[
+        tuple[
+            str,
+            pl.DataFrame,
+            dict[str, range | list[int | float]],
+            str | list[str],
+        ]
+    ] = [
+        (
+            "Moving Average Crossover",
+            single_data,
+            {"short_window": [3, 5], "long_window": [10, 16]},
+            "SYN",
+        ),
+        (
+            "Mean Reversion",
+            single_data,
+            {"window": [6, 12], "std_dev": [0.75, 1.25]},
+            "SYN",
+        ),
+        (
+            "Pairs Trading",
+            pair_data,
+            {
+                "window": [8, 14],
+                "entry_z_score": [1.25, 1.75],
+                "exit_z_score": [0.25, 0.5],
+                "max_net_exposure": [0.0, 0.25],
+            },
+            ["P1", "P2"],
+        ),
+    ]
+
+    for strategy_type, frame, param_ranges, tickers in cases:
+        cached_params, cached_metrics, cached_folds = walk_forward_optimise(
+            frame,
+            strategy_type,
+            param_ranges,
+            tickers,
+            n_folds=4,
+            transaction_cost_bps=7.0,
+            slippage_bps=2.0,
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                "quant_trading_strategy_backtester.optimiser.run_backtest",
+                uncached_wrapper,
+            )
+            uncached_params, uncached_metrics, uncached_folds = walk_forward_optimise(
+                frame,
+                strategy_type,
+                param_ranges,
+                tickers,
+                n_folds=4,
+                transaction_cost_bps=7.0,
+                slippage_bps=2.0,
+            )
+
+        assert cached_params == uncached_params
+        assert cached_metrics == pytest.approx(uncached_metrics, nan_ok=True)
+        assert len(cached_folds) == len(uncached_folds)
+        for cached_fold, uncached_fold in zip(
+            cached_folds, uncached_folds, strict=True
+        ):
+            assert cached_fold["params"] == uncached_fold["params"]
+            assert cached_fold["in_sample_sharpe"] == pytest.approx(
+                uncached_fold["in_sample_sharpe"], nan_ok=True
+            )
+            assert cached_fold["oos_metrics"] == pytest.approx(
+                uncached_fold["oos_metrics"], nan_ok=True
+            )
+
+
+def test_cached_grid_search_precomputes_once_and_preserves_validation_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify cache builds once per grid/walk-forward and preserves ValueErrors."""
+    pair_data = _make_parity_pair_frame(120)
+    precompute_calls: list[tuple[int, ...]] = []
+    real_precompute = PairsTradingStrategy.precompute_indicators
+
+    def spy_precompute(data: pl.DataFrame, windows: list[int]) -> Any:
+        precompute_calls.append(tuple(dict.fromkeys(windows)))
+        return real_precompute(data, windows)
+
+    monkeypatch.setattr(
+        PairsTradingStrategy,
+        "precompute_indicators",
+        classmethod(lambda cls, data, windows: spy_precompute(data, windows)),
+    )
+
+    walk_forward_optimise(
+        pair_data,
+        "Pairs Trading",
+        {
+            "window": [8, 12],
+            "entry_z_score": [1.25, 1.75],
+            "exit_z_score": [0.25, 0.5],
+        },
+        ["P1", "P2"],
+        n_folds=3,
+    )
+    # Expanding 3-fold walk-forward precomputes indicators ONCE for unique windows.
+    assert precompute_calls == [(8, 12)]
+
+    # Unsorted Date raises ValueError identically to uncached execution.
+    unsorted_data = pair_data.reverse()
+    with pytest.raises(ValueError, match="ascending chronological order"):
+        optimise_strategy_params(
+            unsorted_data,
+            "Pairs Trading",
+            {"window": [8], "entry_z_score": [1.5], "exit_z_score": [0.5]},
+            ["P1", "P2"],
+        )
+
+    # Missing required pair columns raises ValueError identically to uncached.
+    with pytest.raises(
+        ValueError, match="Data must contain 'Close_1' and 'Close_2' columns"
+    ):
+        optimise_strategy_params(
+            pair_data.select(["Date", "Close_1"]),
+            "Pairs Trading",
+            {"window": [8], "entry_z_score": [1.5], "exit_z_score": [0.5]},
+            ["P1", "P2"],
+        )
+
+    # All-non-positive prices produce no valid trades and raise identically.
+    bad_single = pl.DataFrame(
+        {
+            "Date": [
+                datetime.date(2020, 1, 1) + datetime.timedelta(days=i)
+                for i in range(30)
+            ],
+            "Close": [0.0 if i % 2 == 0 else -5.0 for i in range(30)],
+        }
+    )
+    with pytest.raises(ValueError, match="Parameter optimisation failed"):
+        optimise_strategy_params(
+            bad_single,
+            "Mean Reversion",
+            {"window": [5, 10], "std_dev": [1.0, 2.0]},
+            "BAD",
+        )
+
+
+def test_cached_grid_search_float32_parity_across_all_strategies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Float32 inputs produce identical winners on cached and uncached paths."""
+    rng = random.Random(42)
+    n_rows = 120
+    dates = [
+        datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(n_rows)
+    ]
+    single_prices = [1_000_000.0 + rng.gauss(0.0, 0.5) for _ in range(n_rows)]
+    single_f32 = pl.DataFrame(
+        {"Date": dates, "Close": pl.Series(single_prices, dtype=pl.Float32)}
+    )
+
+    pair_c2 = [1_000_000.0 + 0.08 * i + rng.gauss(0.0, 0.5) for i in range(n_rows)]
+    pair_c1 = [
+        1_000_000.0 + 1.4 * (pair_c2[i] - 1_000_000.0) + rng.gauss(0.0, 0.5)
+        for i in range(n_rows)
+    ]
+    pair_f32 = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close_1": pl.Series(pair_c1, dtype=pl.Float32),
+            "Close_2": pl.Series(pair_c2, dtype=pl.Float32),
+        }
+    )
+
+    cases: list[
+        tuple[
+            str,
+            pl.DataFrame,
+            dict[str, range | list[int | float]],
+            str | list[str],
+        ]
+    ] = [
+        (
+            "Moving Average Crossover",
+            single_f32,
+            {"short_window": [3, 5, 8], "long_window": [12, 18, 25]},
+            "F32",
+        ),
+        (
+            "Mean Reversion",
+            single_f32,
+            {"window": [6, 10, 15], "std_dev": [0.75, 1.25, 1.75]},
+            "F32",
+        ),
+        (
+            "Pairs Trading",
+            pair_f32,
+            {
+                "window": [10, 18],
+                "entry_z_score": [1.0, 1.5],
+                "exit_z_score": [0.25, 0.5],
+            },
+            ["P1", "P2"],
+        ),
+    ]
+
+    real_run_backtest = run_backtest
+
+    def uncached_wrapper(*args: Any, **kwargs: Any) -> tuple[pl.DataFrame, dict]:
+        return real_run_backtest(*args, **kwargs)
+
+    for strategy_type, frame, param_ranges, tickers in cases:
+        cached_params, cached_metrics = optimise_strategy_params(
+            frame,
+            strategy_type,
+            param_ranges,
+            tickers,
+            transaction_cost_bps=5.0,
+            slippage_bps=2.0,
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                "quant_trading_strategy_backtester.optimiser.run_backtest",
+                uncached_wrapper,
+            )
+            uncached_params, uncached_metrics = optimise_strategy_params(
+                frame,
+                strategy_type,
+                param_ranges,
+                tickers,
+                transaction_cost_bps=5.0,
+                slippage_bps=2.0,
+            )
+
+        assert cached_params == uncached_params
+        assert cached_metrics == pytest.approx(uncached_metrics, nan_ok=True)
+
+
+def test_ranking_grid_search_cached_matches_uncached(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ticker and pair ranking cached grid search matches uncached."""
+    n_rows = 120
+    dates = [
+        datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(n_rows)
+    ]
+    start_date, end_date = dates[0], dates[-1]
+
+    single_frames: dict[str, pl.DataFrame] = {
+        "AAA": pl.DataFrame(
+            {
+                "Date": dates,
+                "Close": [
+                    100.0 + 10.0 * math.sin(i / 4.0) + 0.25 * i for i in range(n_rows)
+                ],
+            }
+        ),
+        "BBB": pl.DataFrame(
+            {
+                "Date": dates,
+                "Close": [
+                    100.0 + 14.0 * math.cos(i / 5.0) + 0.05 * i for i in range(n_rows)
+                ],
+            }
+        ),
+        # Flat series triggers ValueError in _optimise_strategy_params_for_ranking
+        # so the failure branch is covered and skipped cleanly.
+        "FLAT": pl.DataFrame({"Date": dates, "Close": [100.0] * n_rows}),
+    }
+
+    def load_single(
+        ticker: str, _start: datetime.date, _end: datetime.date
+    ) -> pl.DataFrame | None:
+        return single_frames.get(ticker)
+
+    real_run_backtest = run_backtest
+
+    def uncached_wrapper(*args: Any, **kwargs: Any) -> tuple[pl.DataFrame, dict]:
+        return real_run_backtest(*args, **kwargs)
+
+    top_single = [("AAA", 3.0), ("BBB", 2.0), ("FLAT", 1.0)]
+    for strategy_type, param_ranges in (
+        (
+            "Moving Average Crossover",
+            {"short_window": [3, 5], "long_window": [10, 15]},
+        ),
+        ("Mean Reversion", {"window": [5, 10], "std_dev": [0.75, 1.25]}),
+    ):
+        cached_ticker = optimise_single_ticker_strategy_ticker(
+            top_single,
+            start_date,
+            end_date,
+            strategy_type,
+            param_ranges,
+            load_one_ticker=load_single,
+            optimise=True,
+            transaction_cost_bps=6.0,
+            slippage_bps=2.0,
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                "quant_trading_strategy_backtester.optimiser.run_backtest",
+                uncached_wrapper,
+            )
+            uncached_ticker = optimise_single_ticker_strategy_ticker(
+                top_single,
+                start_date,
+                end_date,
+                strategy_type,
+                param_ranges,
+                load_one_ticker=load_single,
+                optimise=True,
+                transaction_cost_bps=6.0,
+                slippage_bps=2.0,
+            )
+        assert cached_ticker == uncached_ticker
+
+    # Pairs ranking cached vs uncached without monkeypatching
+    # optimise_strategy_params or run_backtest on the cached run.
+    rng = random.Random(7)
+    base_walk = [100.0]
+    for _ in range(1, n_rows):
+        base_walk.append(base_walk[-1] + rng.gauss(0.1, 2.0))
+    spread_12 = [rng.gauss(0.0, 2.0) for _ in range(n_rows)]
+    spread_13 = [rng.gauss(0.0, 3.0) for _ in range(n_rows)]
+
+    pair_frames: dict[tuple[str, str], pl.DataFrame] = {
+        ("P1", "P2"): pl.DataFrame(
+            {
+                "Date": dates,
+                "Close_1": [
+                    10.0 + 1.5 * base_walk[i] + spread_12[i] for i in range(n_rows)
+                ],
+                "Close_2": base_walk,
+            }
+        ),
+        ("P1", "P3"): pl.DataFrame(
+            {
+                "Date": dates,
+                "Close_1": [
+                    15.0 + 1.2 * base_walk[i] + spread_13[i] for i in range(n_rows)
+                ],
+                "Close_2": base_walk,
+            }
+        ),
+        ("P2", "P3"): pl.DataFrame(
+            {
+                "Date": dates,
+                "Close_1": [100.0] * n_rows,
+                "Close_2": [100.0] * n_rows,
+            }
+        ),
+    }
+
+    def load_pair(
+        ticker_1: str, ticker_2: str, _start: datetime.date, _end: datetime.date
+    ) -> pl.DataFrame | None:
+        return pair_frames.get((ticker_1, ticker_2))
+
+    top_pairs = [("P1", 3.0), ("P2", 2.0), ("P3", 1.0)]
+    pair_ranges = {
+        "window": [10, 16],
+        "entry_z_score": [1.0, 1.5],
+        "exit_z_score": [0.25, 0.5],
+    }
+    cached_pair, cached_pair_params, cached_pair_metrics = (
+        optimise_pairs_trading_tickers(
+            top_pairs,
+            start_date,
+            end_date,
+            pair_ranges,
+            optimise=True,
+            load_two_tickers=load_pair,
+            same_company_check=lambda *_: False,
+            transaction_cost_bps=6.0,
+            slippage_bps=2.0,
+        )
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "quant_trading_strategy_backtester.optimiser.run_backtest",
+            uncached_wrapper,
+        )
+        uncached_pair, uncached_pair_params, uncached_pair_metrics = (
+            optimise_pairs_trading_tickers(
+                top_pairs,
+                start_date,
+                end_date,
+                pair_ranges,
+                optimise=True,
+                load_two_tickers=load_pair,
+                same_company_check=lambda *_: False,
+                transaction_cost_bps=6.0,
+                slippage_bps=2.0,
+            )
+        )
+
+    assert cached_pair == uncached_pair
+    assert cached_pair_params == uncached_pair_params
+    assert cached_pair_metrics == pytest.approx(uncached_pair_metrics, nan_ok=True)
+
+
+@pytest.mark.parametrize(
+    ("initial_capital", "transaction_cost_bps", "slippage_bps", "error_match"),
+    [
+        (0.0, 5.0, 2.0, "initial_capital must be finite and greater than 0"),
+        (-100.0, 5.0, 2.0, "initial_capital must be finite and greater than 0"),
+        (float("nan"), 5.0, 2.0, "initial_capital must be finite and greater than 0"),
+        (100_000.0, -1.0, 2.0, "transaction_cost_bps must be finite and non-negative"),
+        (
+            100_000.0,
+            float("inf"),
+            2.0,
+            "transaction_cost_bps must be finite and non-negative",
+        ),
+        (100_000.0, 5.0, -0.5, "slippage_bps must be finite and non-negative"),
+        (100_000.0, 5.0, float("nan"), "slippage_bps must be finite and non-negative"),
+    ],
+)
+def test_cached_grid_search_validates_trading_assumptions(
+    initial_capital: float,
+    transaction_cost_bps: float,
+    slippage_bps: float,
+    error_match: str,
+) -> None:
+    """Verify invalid capital or cost assumptions raise on the cached path."""
+    frame = _make_parity_single_frame(40)
+    with pytest.raises(ValueError, match=error_match):
+        optimise_strategy_params(
+            frame,
+            "Moving Average Crossover",
+            {"short_window": [3], "long_window": [10]},
+            "SYN",
+            initial_capital=initial_capital,
+            transaction_cost_bps=transaction_cost_bps,
+            slippage_bps=slippage_bps,
+        )
