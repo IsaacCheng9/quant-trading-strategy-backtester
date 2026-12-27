@@ -17,6 +17,11 @@ from quant_trading_strategy_backtester.backtester import (
     _calculate_calmar_ratio,
     _can_use_vectorised_long_only,
     build_trade_ledger,
+    precompute_pairs_asset_returns,
+    precompute_single_asset_returns,
+    score_binary_long_only_signals,
+    score_pairs_signals,
+    score_single_asset_signals,
     simulate_pairs_positions,
     simulate_single_asset_positions,
 )
@@ -2852,3 +2857,184 @@ def test_null_warmup_signals_open_positions_for_single_asset_and_pairs() -> None
     assert partial_null_pairs.effective_leg_1_weight[:2] == pytest.approx([0.0, 0.5])
     assert partial_null_pairs.effective_leg_2_weight[:2] == pytest.approx([0.0, -0.5])
     assert partial_null_pairs.strategy_returns[2] == pytest.approx(0.05)
+
+
+def test_get_optimisation_metrics_matches_performance_metrics_across_regimes() -> None:
+    """Verify get_optimisation_metrics matches get_performance_metrics exactly."""
+    # Unrun backtester returns None.
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(12)]
+    solvent_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": [
+                100.0,
+                102.0,
+                101.0,
+                105.0,
+                108.0,
+                104.0,
+                109.0,
+                112.0,
+                110.0,
+                115.0,
+                114.0,
+                120.0,
+            ],
+        }
+    )
+    unrun = Backtester(solvent_data, BuyAndHoldStrategy({}))
+    assert unrun.get_optimisation_metrics() is None
+
+    # Solvent run across default, include_initial_period=True, and non-zero rf.
+    unrun.run()
+    for include_init in (False, True):
+        for rf_rate in (0.0, 0.04):
+            full = unrun.get_performance_metrics(
+                risk_free_return_rate_annual=rf_rate,
+                include_initial_period=include_init,
+            )
+            opt = unrun.get_optimisation_metrics(
+                risk_free_return_rate_annual=rf_rate,
+                include_initial_period=include_init,
+            )
+            assert full is not None and opt is not None
+            assert set(opt.keys()) == {"Total Return", "Sharpe Ratio"}
+            assert opt["Total Return"] == pytest.approx(full["Total Return"])
+            assert opt["Sharpe Ratio"] == pytest.approx(full["Sharpe Ratio"])
+
+    # Zero-trade run produces Total Return == 0.0 and NaN Sharpe Ratio.
+    flat_data = pl.DataFrame({"Date": dates, "Close": [100.0] * len(dates)})
+    flat_bt = Backtester(
+        flat_data, MeanReversionStrategy({"window": 4, "std_dev": 1.0})
+    )
+    flat_bt.run()
+    flat_full = flat_bt.get_performance_metrics()
+    flat_opt = flat_bt.get_optimisation_metrics()
+    assert flat_full is not None and flat_opt is not None
+    assert flat_opt["Total Return"] == pytest.approx(flat_full["Total Return"])
+    assert math.isnan(flat_full["Sharpe Ratio"])
+    assert math.isnan(flat_opt["Sharpe Ratio"])
+
+    # Bankrupt pre-wipeout windfall invalidates non-negative Sharpe to NaN.
+    windfall_closes = [
+        90.0,
+        90.0,
+        90.0,
+        100.0,
+        199.0,
+        180.0,
+        200.0,
+        190.0,
+        180.0,
+        160.0,
+    ]
+    windfall_dates = [
+        datetime.date(2020, 1, 1) + datetime.timedelta(days=i)
+        for i in range(len(windfall_closes))
+    ]
+    windfall_bt = Backtester(
+        pl.DataFrame({"Date": windfall_dates, "Close": windfall_closes}),
+        MeanReversionStrategy({"window": 4, "std_dev": 0.5}),
+    )
+    windfall_bt.run()
+    windfall_full = windfall_bt.get_performance_metrics()
+    windfall_opt = windfall_bt.get_optimisation_metrics()
+    assert windfall_full is not None and windfall_opt is not None
+    assert windfall_opt["Total Return"] == pytest.approx(-1.0)
+    assert math.isnan(windfall_full["Sharpe Ratio"])
+    assert math.isnan(windfall_opt["Sharpe Ratio"])
+
+    # Bankrupt run with negative Sharpe preserves the negative finite Sharpe.
+    crash_dates = [
+        datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(6)
+    ]
+    crash_bt = Backtester(
+        pl.DataFrame(
+            {"Date": crash_dates, "Close": [100.0, 100.0, 110.0, 250.0, 240.0, 230.0]}
+        ),
+        MockHoldingStrategy({"signals": [0.0, -1.0, -1.0, -1.0, -1.0, -1.0]}),
+    )
+    crash_bt.run()
+    crash_full = crash_bt.get_performance_metrics()
+    crash_opt = crash_bt.get_optimisation_metrics()
+    assert crash_full is not None and crash_opt is not None
+    assert crash_opt["Total Return"] == pytest.approx(-1.0)
+    assert crash_opt["Sharpe Ratio"] < 0.0
+    assert crash_opt["Sharpe Ratio"] == pytest.approx(crash_full["Sharpe Ratio"])
+
+
+def test_fast_signal_scorers_match_backtester_performance_metrics() -> None:
+    """Verify fast grid-search signal scorers match full Backtester runs."""
+    dates = [datetime.date(2021, 1, 1) + datetime.timedelta(days=i) for i in range(60)]
+    closes = [100.0 + 10.0 * math.sin(i / 4.0) + 0.3 * i for i in range(len(dates))]
+    single_data = pl.DataFrame({"Date": dates, "Close": closes})
+    cost_bps = 12.0
+    slip_bps = 4.0
+    cost_rate = (cost_bps + slip_bps) / 10_000
+    pre_single = precompute_single_asset_returns(single_data)
+
+    # Moving average crossover binary long-only fast scorer.
+    ma_strategy = MovingAverageCrossoverStrategy({"short_window": 4, "long_window": 12})
+    ma_bt = Backtester(
+        single_data,
+        ma_strategy,
+        transaction_cost_bps=cost_bps,
+        slippage_bps=slip_bps,
+    )
+    ma_bt.run()
+    ma_full = ma_bt.get_performance_metrics()
+    ma_cache = MovingAverageCrossoverStrategy.precompute_indicators(
+        single_data, [4, 12]
+    )
+    ma_sig, ma_chg = ma_strategy.generate_signals_from_cache(ma_cache)
+    ma_fast = score_binary_long_only_signals(ma_sig, ma_chg, pre_single, cost_rate)
+    assert ma_full is not None
+    assert ma_fast["Total Return"] == pytest.approx(ma_full["Total Return"])
+    assert ma_fast["Sharpe Ratio"] == pytest.approx(ma_full["Sharpe Ratio"])
+
+    # Mean reversion single-asset fast scorer.
+    mr_strategy = MeanReversionStrategy({"window": 8, "std_dev": 1.0})
+    mr_bt = Backtester(
+        single_data,
+        mr_strategy,
+        transaction_cost_bps=cost_bps,
+        slippage_bps=slip_bps,
+    )
+    mr_bt.run()
+    mr_full = mr_bt.get_performance_metrics()
+    mr_cache = MeanReversionStrategy.precompute_indicators(single_data, [8])
+    mr_sig, mr_chg = mr_strategy.generate_signals_from_cache(mr_cache)
+    mr_fast = score_single_asset_signals(mr_sig, mr_chg, pre_single, cost_rate)
+    assert mr_full is not None
+    assert mr_fast["Total Return"] == pytest.approx(mr_full["Total Return"])
+    assert mr_fast["Sharpe Ratio"] == pytest.approx(mr_full["Sharpe Ratio"])
+
+    # Pairs trading fast scorer.
+    close_2 = [80.0 + 0.5 * i for i in range(len(dates))]
+    close_1 = [
+        15.0 + 1.5 * close_2[i] + 8.0 * math.sin(i / 3.0) for i in range(len(dates))
+    ]
+    pair_data = pl.DataFrame({"Date": dates, "Close_1": close_1, "Close_2": close_2})
+    pre_pairs = precompute_pairs_asset_returns(pair_data)
+    pair_strategy = PairsTradingStrategy(
+        {
+            "window": 10,
+            "entry_z_score": 1.2,
+            "exit_z_score": 0.3,
+            "max_net_exposure": 0.2,
+        }
+    )
+    pair_bt = Backtester(
+        pair_data,
+        pair_strategy,
+        transaction_cost_bps=cost_bps,
+        slippage_bps=slip_bps,
+    )
+    pair_bt.run()
+    pair_full = pair_bt.get_performance_metrics()
+    pair_cache = PairsTradingStrategy.precompute_indicators(pair_data, [10])
+    _, w1, w2, dw1, dw2 = pair_strategy.generate_signals_from_cache(pair_cache)
+    pair_fast = score_pairs_signals(w1, w2, dw1, dw2, pre_pairs, cost_rate)
+    assert pair_full is not None
+    assert pair_fast["Total Return"] == pytest.approx(pair_full["Total Return"])
+    assert pair_fast["Sharpe Ratio"] == pytest.approx(pair_full["Sharpe Ratio"])
