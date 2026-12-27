@@ -1272,23 +1272,6 @@ def _reconcile_fold_transition(
     return validation_results.with_columns(single_updates)
 
 
-def _has_prior_context(
-    context_data: pl.DataFrame, validation_data: pl.DataFrame
-) -> bool:
-    """Return whether context_data contains rows before validation_data."""
-    if context_data.is_empty() or validation_data.is_empty():
-        return False
-
-    try:
-        selected_indices = _resolve_validation_row_indices(
-            context_data, validation_data
-        )
-    except ValueError:
-        return False
-
-    return selected_indices[0] > 0
-
-
 def _reset_cumulative_result_columns(
     results: pl.DataFrame, initial_capital: float
 ) -> pl.DataFrame:

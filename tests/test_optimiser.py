@@ -29,7 +29,6 @@ from quant_trading_strategy_backtester.optimiser import (
     _batch_pair_calendar_frame,
     _extract_closing_position,
     _gather_non_contiguous_validation_results,
-    _has_prior_context,
     _optimisation_rank_key,
     _resolve_validation_row_indices,
     _split_data,
@@ -3395,14 +3394,6 @@ def test_evaluate_validation_period_duplicate_boundary_date_does_not_freeze() ->
     assert val_metrics["Trade Events"] > 0.0
     assert val_results["equity_curve"][-1] > 0.0
 
-    # Even when all rows share the same calendar date, suffix context still
-    # reports prior context rows.
-    same_date_context = data.with_columns(
-        pl.lit(datetime.date(2020, 1, 1)).alias("Date")
-    )
-    assert _has_prior_context(same_date_context, same_date_context[4:]) is True
-    assert _has_prior_context(same_date_context[4:], same_date_context[4:]) is False
-
 
 def test_optimise_pairs_trading_tickers_skips_untradable_pair_when_optimising(
     monkeypatch: pytest.MonkeyPatch,
@@ -5267,8 +5258,6 @@ def test_resolve_validation_row_indices_handles_duplicates_partial_and_errors() 
         ValueError, match="Validation dates produced no backtest results"
     ):
         _resolve_validation_row_indices(context, context.head(0))
-    assert _has_prior_context(context, disjoint) is False
-    assert _has_prior_context(context, context.head(0)) is False
 
 
 def test_evaluate_validation_period_uses_extra_context_columns_for_duplicates() -> None:

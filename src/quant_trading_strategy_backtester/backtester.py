@@ -877,7 +877,7 @@ def _can_use_vectorised_long_only(
             ).all()
             & (
                 ~(ret.is_not_null() & ret.is_finite())
-                | ((ret > -1.0 + 1e-9) & (ret < 1e100))
+                | (((1.0 + ret) * (1.0 - cost_rate) > 1e-9) & (ret < 1e100))
             ).all()
         ).alias("ok")
     )["ok"][0]

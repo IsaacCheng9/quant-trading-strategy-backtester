@@ -15,6 +15,7 @@ from quant_trading_strategy_backtester.backtester import (
     TRADING_DAYS_PER_YEAR,
     Backtester,
     _calculate_calmar_ratio,
+    _can_use_vectorised_long_only,
     build_trade_ledger,
     simulate_pairs_positions,
     simulate_single_asset_positions,
@@ -2658,6 +2659,47 @@ def test_vectorised_long_only_fast_path_matches_simulator_exactly() -> None:
     assert wipeout_results["effective_weight"].to_list() == pytest.approx(
         [1.0, 1.0, 0.0, 0.0, 0.0]
     )
+
+    # Near-100% fees combined with a near-100% crash fall back to the
+    # simulator so post-cost bankruptcy snapping matches identically.
+    near_wipeout_data = pl.DataFrame(
+        {
+            "Date": dates[:6],
+            "Close": [100.0, 100.0, 110.0, 120.0, 120.0 * 1e-8, 50.0],
+        }
+    )
+    near_wipeout_strategy = MovingAverageCrossoverStrategy(
+        {"short_window": 2, "long_window": 3}
+    )
+    near_wipeout_signals = near_wipeout_strategy.generate_signals(near_wipeout_data)
+    near_close = near_wipeout_data["Close"].cast(pl.Float64)
+    near_returns = (near_close - near_close.shift(1)) / near_close.shift(1)
+    near_cost_rate = 9999.9 / 10_000
+    assert (
+        _can_use_vectorised_long_only(
+            near_wipeout_signals, near_returns, near_cost_rate
+        )
+        is False
+    )
+    near_results = Backtester(
+        near_wipeout_data,
+        near_wipeout_strategy,
+        transaction_cost_bps=9999.9,
+        slippage_bps=0.0,
+    ).run()
+    near_expected = simulate_single_asset_positions(
+        near_wipeout_signals["signal"].to_list(),
+        near_wipeout_signals["position_change"].to_list(),
+        near_returns.to_list(),
+        near_cost_rate,
+    )
+    assert near_results["strategy_returns"].to_list() == pytest.approx(
+        near_expected.strategy_returns
+    )
+    assert near_results["transaction_costs"].to_list() == pytest.approx(
+        near_expected.transaction_costs
+    )
+    assert near_results["equity_curve"][-1] == pytest.approx(0.0)
 
     # Non-finite net_exposure values report 0.0 mean/max exposure cleanly.
     nan_exposure_bt = Backtester(data.head(2), BuyAndHoldStrategy({}))
