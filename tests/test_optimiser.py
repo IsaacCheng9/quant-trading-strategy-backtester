@@ -3450,13 +3450,14 @@ def test_shared_calendar_cutoff_skips_late_ipo_and_prevents_lookahead(
     dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(100)]
     cutoff = dates[70]
 
-    # FULL spans all 100 dates; MID starts on day 50; LATE_IPO starts on day 70
+    # FULL spans all 100 dates; MID starts on day 30 (40/70 training rows,
+    # above the 50% minimum history requirement); LATE_IPO starts on day 70
     # (entirely inside the validation window) and explodes upward.
     batch_data = pl.DataFrame(
         {
             "Date": dates,
             "FULL": [100.0 + i * 0.5 for i in range(100)],
-            "MID": [None if i < 50 else 100.0 + (i - 50) * 0.2 for i in range(100)],
+            "MID": [None if i < 30 else 100.0 + (i - 30) * 0.2 for i in range(100)],
             "LATE_IPO": [
                 None if i < 70 else 100.0 * (1.1 ** (i - 70)) for i in range(100)
             ],
@@ -3733,3 +3734,203 @@ def test_optimise_strategy_params_accepts_empty_params_and_run_backtest_raises()
     empty_data = pl.DataFrame(schema={"Date": pl.Date, "Close": pl.Float64})
     with pytest.raises(ValueError, match="No results available"):
         run_backtest(empty_data, "Buy and Hold", {}, "AAPL")
+
+
+def test_shared_calendar_minimum_history_skips_short_history_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify short-history high-Sharpe candidates cannot beat full-history ones."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(100)]
+    # Shared calendar has 70 training dates (requires >= 35) and 30 validation
+    # dates (requires >= 15). RECENT_IPO has only 9 pre-cutoff rows;
+    # EARLY_DELIST has only 5 post-cutoff rows.
+    batch_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "FULL": [100.0 + i * 0.5 for i in range(100)],
+            "FULL_2": [200.0 + i * 0.6 for i in range(100)],
+            "RECENT_IPO": [
+                None if i < 61 else 100.0 * (1.15 ** (i - 61)) for i in range(100)
+            ],
+            "EARLY_DELIST": [
+                None if i >= 75 else 100.0 * (1.05**i) for i in range(100)
+            ],
+        }
+    )
+    top_companies = [
+        ("RECENT_IPO", 4.0),
+        ("EARLY_DELIST", 3.0),
+        ("FULL", 2.0),
+        ("FULL_2", 1.0),
+    ]
+
+    # Buy and Hold skips RECENT_IPO and EARLY_DELIST despite higher returns.
+    best_bh, _, _ = optimise_buy_and_hold_ticker(
+        top_companies,
+        dates[0],
+        dates[-1],
+        load_many_tickers=lambda *_a, **_k: batch_data,
+    )
+    assert best_bh == "FULL"
+
+    # Single-ticker strategy skips RECENT_IPO and EARLY_DELIST despite higher
+    # noisy Sharpe ratios.
+    evaluated_single: list[str] = []
+
+    def spy_single_backtest(frame, strategy_type, params, tickers, **_kwargs):
+        ticker = str(tickers)
+        evaluated_single.append(ticker)
+        sharpe = (
+            12.0
+            if ticker in {"RECENT_IPO", "EARLY_DELIST"}
+            else (1.8 if ticker == "FULL" else 1.2)
+        )
+        return None, {"Sharpe Ratio": sharpe}
+
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.run_backtest",
+        spy_single_backtest,
+    )
+    best_single = optimise_single_ticker_strategy_ticker(
+        top_companies,
+        dates[0],
+        dates[-1],
+        "Moving Average Crossover",
+        {"short_window": 5, "long_window": 15},
+        load_many_tickers=lambda *_a, **_k: batch_data,
+    )
+    assert best_single == "FULL"
+    assert evaluated_single == ["FULL", "FULL_2"]
+
+    # Pairs trading skips any pair involving RECENT_IPO or EARLY_DELIST.
+    evaluated_pairs: list[tuple[str, str]] = []
+
+    def spy_pair_backtest(frame, strategy_type, params, tickers, **_kwargs):
+        pair = (tickers[0], tickers[1])
+        evaluated_pairs.append(pair)
+        return None, {"Sharpe Ratio": 1.5}
+
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.evaluate_cointegration",
+        lambda *_a, **_k: _cointegration_result(True),
+    )
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.run_backtest",
+        spy_pair_backtest,
+    )
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.evaluate_validation_period",
+        lambda *_a, **_k: (pl.DataFrame(), {"Sharpe Ratio": 1.2}),
+    )
+    best_pair, _, _ = optimise_pairs_trading_tickers(
+        top_companies,
+        dates[0],
+        dates[-1],
+        {"window": 10, "entry_z_score": 2.0, "exit_z_score": 0.5},
+        optimise=False,
+        load_many_tickers=lambda *_a, **_k: batch_data,
+        same_company_check=lambda *_a: False,
+    )
+    assert best_pair == ("FULL", "FULL_2")
+    assert evaluated_pairs == [("FULL", "FULL_2")]
+
+
+@pytest.mark.parametrize(
+    "invalid_params,match",
+    [
+        (
+            {"window": 0, "entry_z_score": 2.0, "exit_z_score": 0.5},
+            "window must be positive",
+        ),
+        (
+            {"window": 20, "entry_z_score": 1.5, "exit_z_score": 1.5},
+            "exit_z_score must be less than entry_z_score",
+        ),
+        (
+            {"window": 20, "entry_z_score": 2.0},
+            "Missing required parameter: exit_z_score",
+        ),
+    ],
+)
+def test_optimise_pairs_trading_tickers_validates_fixed_params_before_loading(
+    invalid_params: dict[str, Any],
+    match: str,
+) -> None:
+    """Verify optimise=False rejects invalid scalar params before data loading."""
+    top_companies = [("AAPL", 2.0), ("MSFT", 1.0)]
+    start = datetime.date(2020, 1, 1)
+    end = datetime.date(2020, 1, 31)
+
+    with pytest.raises(ValueError, match=match):
+        optimise_pairs_trading_tickers(
+            top_companies,
+            start,
+            end,
+            invalid_params,
+            optimise=False,
+            load_many_tickers=lambda *_a, **_k: pytest.fail(
+                "Data loader must not be called for invalid params"
+            ),
+            same_company_check=lambda *_a: pytest.fail(
+                "same_company_check must not be called for invalid params"
+            ),
+        )
+
+
+def test_optimise_pairs_trading_tickers_skips_untradable_pair_when_fixed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify optimise=False skips only a pair whose backtest raises ValueError."""
+    top_companies = [("AAPL", 3.0), ("GOOGL", 2.0), ("MSFT", 1.0)]
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(20)]
+    batch_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "AAPL": [100.0 + i for i in range(20)],
+            "GOOGL": [200.0 + i for i in range(20)],
+            "MSFT": [300.0 + i for i in range(20)],
+        }
+    )
+    attempted_pairs: list[tuple[str, str]] = []
+
+    def flaky_run_backtest(frame, strategy_type, params, tickers, **_kwargs):
+        pair = (tickers[0], tickers[1])
+        attempted_pairs.append(pair)
+        if pair == ("AAPL", "GOOGL"):
+            raise ValueError("No results available")
+        return None, {
+            "Sharpe Ratio": 2.1 if pair == ("AAPL", "MSFT") else 0.7,
+        }
+
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.evaluate_cointegration",
+        lambda *_a, **_k: _cointegration_result(True),
+    )
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.run_backtest",
+        flaky_run_backtest,
+    )
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.evaluate_validation_period",
+        lambda *_a, **_k: (pl.DataFrame(), {"Sharpe Ratio": 1.6}),
+    )
+
+    fixed_params = {"window": 5, "entry_z_score": 2.0, "exit_z_score": 0.5}
+    best_pair, best_params, metrics = optimise_pairs_trading_tickers(
+        top_companies,
+        dates[0],
+        dates[-1],
+        fixed_params,
+        optimise=False,
+        load_many_tickers=lambda *_a, **_k: batch_data,
+        same_company_check=lambda *_a: False,
+    )
+
+    assert attempted_pairs == [
+        ("AAPL", "GOOGL"),
+        ("AAPL", "MSFT"),
+        ("GOOGL", "MSFT"),
+    ]
+    assert best_pair == ("AAPL", "MSFT")
+    assert best_params == fixed_params
+    assert metrics["Sharpe Ratio"] == 1.6

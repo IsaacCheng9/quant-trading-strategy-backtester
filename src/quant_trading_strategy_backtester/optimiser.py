@@ -47,6 +47,7 @@ from quant_trading_strategy_backtester.strategies.pairs_trading import (
 )
 from quant_trading_strategy_backtester.strategy_params import (
     is_valid_strategy_params,
+    validate_strategy_params,
 )
 from quant_trading_strategy_backtester.utils import (
     DEFAULT_INITIAL_CAPITAL,
@@ -59,6 +60,7 @@ TRAIN_RATIO = 0.7
 WALK_FORWARD_FOLDS = 5
 MIN_CANDIDATE_TRAIN_ROWS = 2
 MIN_CANDIDATE_VALIDATION_ROWS = 1
+MIN_CANDIDATE_HISTORY_FRACTION = 0.5
 
 ProgressCallback = Callable[[int, int, str], None]
 StatusCallback = Callable[[str], None]
@@ -137,28 +139,44 @@ def _batch_calendar_frame(
     return active_dates if not active_dates.is_empty() else None
 
 
-def _shared_calendar_cutoff_date(
+@dataclass(frozen=True)
+class _SharedCalendarSplit:
+    """Store one shared calendar cutoff and scaled candidate row minimums."""
+
+    cutoff_date: datetime.date
+    min_train_rows: int
+    min_test_rows: int
+
+
+def _shared_calendar_split(
     frames: Sequence[pl.DataFrame],
     train_ratio: float = TRAIN_RATIO,
     min_train_rows: int = MIN_CANDIDATE_TRAIN_ROWS,
     min_test_rows: int = MIN_CANDIDATE_VALIDATION_ROWS,
-) -> datetime.date | None:
-    """Compute one shared calendar cutoff date across candidate DataFrames.
+    min_history_fraction: float = MIN_CANDIDATE_HISTORY_FRACTION,
+) -> _SharedCalendarSplit | None:
+    """Compute one shared calendar cutoff and scaled minimum row counts.
 
     Build the sorted unique union of available trading dates across all
     candidate DataFrames and take the date at ``int(n * train_ratio)`` as the
     first validation date so every candidate trains strictly before the cutoff
-    and validates on or after it.
+    and validates on or after it. Scale candidate minimum training and
+    validation row counts to ``min_history_fraction`` of the shared calendar
+    splits so recent listings with only a handful of observations cannot
+    compete against full-history candidates.
 
     Args:
         frames: Candidate DataFrames containing a ``Date`` column.
         train_ratio: Fraction of union calendar dates assigned to training.
         min_train_rows: Minimum training dates required in the union calendar.
         min_test_rows: Minimum validation dates required in the union calendar.
+        min_history_fraction: Minimum fraction of shared training and
+            validation calendar dates each candidate must cover.
 
     Returns:
-        The first validation date (inclusive), or None if the union calendar
-        cannot satisfy the minimum train and validation date counts.
+        A ``_SharedCalendarSplit`` with the first validation date (inclusive)
+        and scaled minimum row counts, or None if the union calendar cannot
+        satisfy the minimum train and validation date counts.
     """
     date_series_list = [
         frame.select(pl.col("Date").dt.date().alias("Date"))
@@ -172,39 +190,53 @@ def _shared_calendar_cutoff_date(
 
     calendar_dates = pl.concat(date_series_list).unique().sort()
     n_dates = len(calendar_dates)
-    split_idx = int(n_dates * train_ratio)
-    if split_idx < min_train_rows or (n_dates - split_idx) < min_test_rows:
+    shared_train_rows = int(n_dates * train_ratio)
+    shared_val_rows = n_dates - shared_train_rows
+    if shared_train_rows < min_train_rows or shared_val_rows < min_test_rows:
         return None
 
-    return cast(datetime.date, calendar_dates[split_idx])
+    required_train_rows = max(
+        min_train_rows,
+        math.ceil(shared_train_rows * min_history_fraction),
+    )
+    val_floor = max(min_test_rows, 2) if shared_val_rows >= 2 else min_test_rows
+    required_val_rows = max(
+        val_floor,
+        math.ceil(shared_val_rows * min_history_fraction),
+    )
+    return _SharedCalendarSplit(
+        cutoff_date=cast(datetime.date, calendar_dates[shared_train_rows]),
+        min_train_rows=required_train_rows,
+        min_test_rows=required_val_rows,
+    )
 
 
 def _split_data_by_cutoff(
     data: pl.DataFrame,
-    cutoff_date: datetime.date | None,
-    min_train_rows: int = MIN_CANDIDATE_TRAIN_ROWS,
-    min_test_rows: int = MIN_CANDIDATE_VALIDATION_ROWS,
+    calendar_split: _SharedCalendarSplit | None,
 ) -> tuple[pl.DataFrame, pl.DataFrame] | None:
-    """Split a candidate DataFrame around a shared calendar cutoff date.
+    """Split a candidate DataFrame around a shared calendar cutoff.
 
     Args:
         data: Candidate price DataFrame containing a ``Date`` column.
-        cutoff_date: First validation date (inclusive). Training uses rows
-            strictly earlier than ``cutoff_date``.
-        min_train_rows: Minimum training rows required for eligibility.
-        min_test_rows: Minimum validation rows required for eligibility.
+        calendar_split: Shared calendar cutoff and scaled minimum row counts.
+            Training uses rows strictly earlier than ``cutoff_date``;
+            validation uses rows on or after ``cutoff_date``.
 
     Returns:
         A tuple of ``(train_data, test_data)``, or None when the candidate
         lacks enough training or validation rows.
     """
-    if cutoff_date is None or data.is_empty() or "Date" not in data.columns:
+    if calendar_split is None or data.is_empty() or "Date" not in data.columns:
         return None
 
     date_expr = pl.col("Date").dt.date()
-    train_data = data.filter(date_expr < cutoff_date)
-    test_data = data.filter(date_expr >= cutoff_date)
-    if len(train_data) < min_train_rows or len(test_data) < min_test_rows:
+    train_data = data.filter(date_expr < calendar_split.cutoff_date)
+    test_data = data.filter(date_expr >= calendar_split.cutoff_date)
+    if (
+        len(train_data) < calendar_split.min_train_rows
+        or len(test_data) < calendar_split.min_test_rows
+    ):
         return None
 
     return train_data, test_data
@@ -950,8 +982,8 @@ def _load_single_ticker_candidates(
         [Sequence[str], datetime.date, datetime.date], pl.DataFrame | None
     ]
     | None = None,
-) -> tuple[dict[str, pl.DataFrame | None], datetime.date | None]:
-    """Load single-ticker candidates and compute a shared calendar cutoff."""
+) -> tuple[dict[str, pl.DataFrame | None], _SharedCalendarSplit | None]:
+    """Load single-ticker candidates and compute a shared calendar split."""
     unique_tickers = tuple(dict.fromkeys(ticker for ticker, _ in top_companies))
     if not unique_tickers:
         return {}, None
@@ -966,8 +998,8 @@ def _load_single_ticker_candidates(
             for frame in loaded.values()
             if frame is not None and not frame.is_empty()
         ]
-        cutoff_date = _shared_calendar_cutoff_date(non_empty)
-        return loaded, cutoff_date
+        calendar_split = _shared_calendar_split(non_empty)
+        return loaded, calendar_split
 
     batch_loader = (
         load_many_tickers
@@ -979,16 +1011,14 @@ def _load_single_ticker_candidates(
         return dict.fromkeys(unique_tickers, None), None
 
     calendar_frame = _batch_calendar_frame(batch_data, unique_tickers)
-    cutoff_date = (
-        _shared_calendar_cutoff_date([calendar_frame])
-        if calendar_frame is not None
-        else None
+    calendar_split = (
+        _shared_calendar_split([calendar_frame]) if calendar_frame is not None else None
     )
     loaded_batch: dict[str, pl.DataFrame | None] = {
         ticker: extract_ticker_close_data(batch_data, ticker)
         for ticker in unique_tickers
     }
-    return loaded_batch, cutoff_date
+    return loaded_batch, calendar_split
 
 
 def optimise_buy_and_hold_ticker(
@@ -1039,7 +1069,7 @@ def optimise_buy_and_hold_ticker(
     evaluated_tickers = 0
     total_tickers = len(top_companies)
 
-    candidate_data, cutoff_date = _load_single_ticker_candidates(
+    candidate_data, calendar_split = _load_single_ticker_candidates(
         top_companies,
         start_date,
         end_date,
@@ -1059,7 +1089,7 @@ def optimise_buy_and_hold_ticker(
         if data is None or data.is_empty():
             continue
 
-        split = _split_data_by_cutoff(data, cutoff_date)
+        split = _split_data_by_cutoff(data, calendar_split)
         if split is None:
             continue
         train_data, test_data = split
@@ -1186,7 +1216,7 @@ def optimise_single_ticker_strategy_ticker(
     evaluated_tickers = 0
     total_tickers = len(top_companies)
 
-    candidate_data, cutoff_date = _load_single_ticker_candidates(
+    candidate_data, calendar_split = _load_single_ticker_candidates(
         top_companies,
         start_date,
         end_date,
@@ -1206,7 +1236,7 @@ def optimise_single_ticker_strategy_ticker(
         if data is None or data.is_empty():
             continue
 
-        split = _split_data_by_cutoff(data, cutoff_date)
+        split = _split_data_by_cutoff(data, calendar_split)
         if split is None:
             continue
         train_data, _ = split
@@ -1426,12 +1456,6 @@ def optimise_pairs_trading_tickers(
     best_sharpe_ratio = float("-inf")
     evaluated_pairs = 0
 
-    ticker_pairs = _candidate_pairs(
-        top_companies,
-        same_company_check=same_company_check,
-        company_ciks=company_ciks,
-    )
-    total_combinations = len(ticker_pairs)
     parameter_combinations = 0
     optimisation_parameter_ranges = None
     if optimise:
@@ -1444,10 +1468,19 @@ def optimise_pairs_trading_tickers(
         )
         if parameter_combinations == 0:
             raise ValueError("No valid parameter combinations for Pairs Trading")
+    else:
+        validate_strategy_params("Pairs Trading", strategy_params)
+
+    ticker_pairs = _candidate_pairs(
+        top_companies,
+        same_company_check=same_company_check,
+        company_ciks=company_ciks,
+    )
+    total_combinations = len(ticker_pairs)
 
     batch_data: pl.DataFrame | None = None
     pair_frames: dict[tuple[str, str], pl.DataFrame | None] | None = None
-    cutoff_date: datetime.date | None = None
+    calendar_split: _SharedCalendarSplit | None = None
     if load_two_tickers is None and ticker_pairs:
         unique_tickers = tuple(
             dict.fromkeys(ticker for pair in ticker_pairs for ticker in pair)
@@ -1459,8 +1492,8 @@ def optimise_pairs_trading_tickers(
         )
         batch_data = batch_loader(unique_tickers, start_date, end_date)
         calendar_frame = _batch_calendar_frame(batch_data, unique_tickers)
-        cutoff_date = (
-            _shared_calendar_cutoff_date([calendar_frame])
+        calendar_split = (
+            _shared_calendar_split([calendar_frame])
             if calendar_frame is not None
             else None
         )
@@ -1474,7 +1507,7 @@ def optimise_pairs_trading_tickers(
             for frame in pair_frames.values()
             if frame is not None and not frame.is_empty()
         ]
-        cutoff_date = _shared_calendar_cutoff_date(non_empty_pairs)
+        calendar_split = _shared_calendar_split(non_empty_pairs)
 
     prev_pair_processing_time = 0.0
     rejected_pairs = 0
@@ -1500,7 +1533,7 @@ def optimise_pairs_trading_tickers(
         if data is None or data.is_empty():
             continue
 
-        split = _split_data_by_cutoff(data, cutoff_date)
+        split = _split_data_by_cutoff(data, calendar_split)
         if split is None:
             end_time = time.time()
             prev_pair_processing_time = end_time - start_time
