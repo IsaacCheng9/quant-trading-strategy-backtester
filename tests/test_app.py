@@ -1219,14 +1219,16 @@ def test_pairs_auto_selection_cutoff_aligns_cointegration_and_validation(
     expected_cutoff = dates[70]
 
     # AAA and BBB are strongly cointegrated on dates[0..98] and missing the
-    # final date (99 rows). CCC covers all 100 dates so the union calendar has
-    # 100 dates (cutoff = dates[70]).
+    # final date (99 rows). CCC and DDD form a 100-date candidate pair so the
+    # shared pair calendar has 100 dates (cutoff = dates[70]).
     rng = random.Random(42)
     base_trend: list[float] = [100.0]
     ccc_prices: list[float] = [100.0]
+    ddd_prices: list[float] = [80.0]
     for _ in range(99):
         base_trend.append(max(20.0, base_trend[-1] + rng.gauss(0.1, 1.5)))
         ccc_prices.append(max(20.0, ccc_prices[-1] + rng.gauss(0.2, 2.5)))
+        ddd_prices.append(max(20.0, ddd_prices[-1] + rng.gauss(-0.1, 3.0)))
     aaa_base: list[float | None] = [
         base_trend[i] + rng.gauss(0.0, 0.8) for i in range(99)
     ] + [None]
@@ -1241,6 +1243,7 @@ def test_pairs_auto_selection_cutoff_aligns_cointegration_and_validation(
                 "AAA": aaa,
                 "BBB": bbb_base,
                 "CCC": ccc_prices,
+                "DDD": ddd_prices,
             }
         )
 
@@ -1260,7 +1263,7 @@ def test_pairs_auto_selection_cutoff_aligns_cointegration_and_validation(
     monkeypatch.setattr(
         app,
         "_cached_get_top_sp500_companies",
-        lambda _n: [("AAA", 3.0), ("BBB", 2.0), ("CCC", 1.0)],
+        lambda _n: [("AAA", 4.0), ("BBB", 3.0), ("CCC", 2.0), ("DDD", 1.0)],
     )
     monkeypatch.setattr(app, "_cached_is_same_company", lambda *_a: False)
 

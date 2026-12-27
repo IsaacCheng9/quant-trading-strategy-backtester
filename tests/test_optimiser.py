@@ -23,8 +23,10 @@ from quant_trading_strategy_backtester.backtester import (
     build_trade_ledger,
 )
 from quant_trading_strategy_backtester.cointegration import CointegrationResult
+from quant_trading_strategy_backtester.data import extract_pair_close_data
 from quant_trading_strategy_backtester.optimiser import (
     PortfolioPosition,
+    _batch_pair_calendar_frame,
     _extract_closing_position,
     _has_prior_context,
     _split_data,
@@ -3499,11 +3501,23 @@ def test_shared_calendar_cutoff_skips_late_ipo_and_prevents_lookahead(
         assert max_date < cutoff
 
     # Pairs selection must also split all pairs at the shared cutoff date.
+    # Include a second full-history ticker so a candidate pair spans all 100
+    # dates and defines the same shared cutoff as the single-ticker checks.
+    pairs_batch_data = batch_data.with_columns(
+        pl.Series("FULL_2", [150.0 + i * 0.4 for i in range(100)])
+    )
+    pairs_top_companies = [
+        ("FULL", 4.0),
+        ("FULL_2", 3.0),
+        ("MID", 2.0),
+        ("LATE_IPO", 1.0),
+    ]
     pair_train_bounds: dict[tuple[str, str], datetime.date] = {}
 
     def spy_pair_backtest(frame, strategy_type, params, tickers, **_kwargs):
-        pair_train_bounds[(tickers[0], tickers[1])] = frame["Date"].max()
-        return None, {"Sharpe Ratio": 1.2}
+        pair = (tickers[0], tickers[1])
+        pair_train_bounds[pair] = frame["Date"].max()
+        return None, {"Sharpe Ratio": 1.5 if pair == ("FULL", "MID") else 1.2}
 
     monkeypatch.setattr(
         "quant_trading_strategy_backtester.optimiser.evaluate_cointegration",
@@ -3519,17 +3533,22 @@ def test_shared_calendar_cutoff_skips_late_ipo_and_prevents_lookahead(
     )
 
     best_pair, _, _ = optimise_pairs_trading_tickers(
-        top_companies,
+        pairs_top_companies,
         dates[0],
         dates[-1],
         {"window": 10, "entry_z_score": 2.0, "exit_z_score": 0.5},
         optimise=False,
-        load_many_tickers=lambda *_a, **_k: batch_data,
+        load_many_tickers=lambda *_a, **_k: pairs_batch_data,
         same_company_check=lambda *_a: False,
     )
     assert best_pair == ("FULL", "MID")
-    assert list(pair_train_bounds.keys()) == [("FULL", "MID")]
-    assert pair_train_bounds[("FULL", "MID")] < cutoff
+    assert set(pair_train_bounds.keys()) == {
+        ("FULL", "FULL_2"),
+        ("FULL", "MID"),
+        ("FULL_2", "MID"),
+    }
+    for max_date in pair_train_bounds.values():
+        assert max_date < cutoff
 
 
 def test_optimise_single_ticker_optimises_per_candidate_and_skips_untradable(
@@ -4129,6 +4148,7 @@ def test_selection_cutoff_callback_prevents_validation_leakage_for_missing_final
         {
             "Date": dates,
             "OTHER": [100.0 + i * 0.2 for i in range(100)],
+            "OTHER_2": [150.0 + i * 0.3 for i in range(100)],
             "WINNER": [None if i == 99 else 100.0 + i * 1.5 for i in range(100)],
             "PAIR_MATE": [None if i == 99 else 200.0 + i * 3.0 for i in range(100)],
         }
@@ -4222,7 +4242,7 @@ def test_selection_cutoff_callback_prevents_validation_leakage_for_missing_final
     )
     pair_cutoffs: list[datetime.date] = []
     best_pair, _, _ = optimise_pairs_trading_tickers(
-        [("OTHER", 3.0), ("WINNER", 2.0), ("PAIR_MATE", 1.0)],
+        [("OTHER", 4.0), ("OTHER_2", 3.0), ("WINNER", 2.0), ("PAIR_MATE", 1.0)],
         dates[0],
         dates[-1],
         {"window": 10, "entry_z_score": 2.0, "exit_z_score": 0.5},
@@ -4362,3 +4382,179 @@ def test_run_optimisation_respects_cutoff_date_and_cutoff_callback() -> None:
         cutoff_callback=captured_cutoffs.append,
     )
     assert captured_cutoffs == [dates[int(40 * 0.7)]]
+
+
+def test_optimise_pairs_batch_matches_sequential_for_staggered_history() -> None:
+    """Verify batch and sequential pair calendars match on staggered history."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(200)]
+    cointegrated = _make_pairs_transition_data(80)
+    close_1 = cointegrated["Close_1"].to_list()
+    close_2 = cointegrated["Close_2"].to_list()
+    batch_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "AAPL": [100.0 + 0.3 * i for i in range(120)] + close_1,
+            "META": [None] * 120 + close_2,
+        }
+    )
+    top_companies = [("AAPL", 2.0), ("META", 1.0)]
+    params = {"window": 10, "entry_z_score": 1.5, "exit_z_score": 0.2}
+    expected_cutoff = dates[120 + int(80 * 0.7)]
+
+    batch_cutoffs: list[datetime.date] = []
+    batch_pair, batch_params, batch_metrics = optimise_pairs_trading_tickers(
+        top_companies,
+        dates[0],
+        dates[-1],
+        params,
+        optimise=False,
+        load_many_tickers=lambda *_a, **_k: batch_data,
+        same_company_check=lambda *_a: False,
+        cutoff_callback=batch_cutoffs.append,
+    )
+
+    seq_cutoffs: list[datetime.date] = []
+    seq_pair, seq_params, seq_metrics = optimise_pairs_trading_tickers(
+        top_companies,
+        dates[0],
+        dates[-1],
+        params,
+        optimise=False,
+        load_two_tickers=lambda t1, t2, *_a: extract_pair_close_data(
+            batch_data, t1, t2
+        ),
+        same_company_check=lambda *_a: False,
+        cutoff_callback=seq_cutoffs.append,
+    )
+
+    assert batch_pair == seq_pair == ("AAPL", "META")
+    assert batch_cutoffs == seq_cutoffs == [expected_cutoff]
+    assert batch_params == seq_params == params
+    assert batch_metrics == pytest.approx(seq_metrics)
+
+
+def test_optimise_pairs_batch_matches_sequential_with_same_company_filter() -> None:
+    """Verify excluded same-company pairs do not stretch the batch pair calendar."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(200)]
+    cointegrated = _make_pairs_transition_data(80)
+    close_1 = cointegrated["Close_1"].to_list()
+    close_2 = cointegrated["Close_2"].to_list()
+    # Both GOOG and GOOGL span all 200 dates, but (GOOG, GOOGL) is excluded by
+    # same_company_check so only pairs with META (80 dates) are candidates.
+    batch_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "GOOG": [120.0 + 0.25 * i for i in range(120)] + close_1,
+            "GOOGL": [122.0 + 0.26 * i for i in range(120)]
+            + [price * 1.01 + 0.5 for price in close_1],
+            "META": [None] * 120 + close_2,
+        }
+    )
+    top_companies = [("GOOG", 3.0), ("GOOGL", 2.5), ("META", 1.0)]
+    params = {"window": 10, "entry_z_score": 1.5, "exit_z_score": 0.2}
+    expected_cutoff = dates[120 + int(80 * 0.7)]
+
+    def same_company(ticker1: str, ticker2: str) -> bool:
+        return {ticker1, ticker2} == {"GOOG", "GOOGL"}
+
+    batch_cutoffs: list[datetime.date] = []
+    batch_pair, batch_params, batch_metrics = optimise_pairs_trading_tickers(
+        top_companies,
+        dates[0],
+        dates[-1],
+        params,
+        optimise=False,
+        load_many_tickers=lambda *_a, **_k: batch_data,
+        same_company_check=same_company,
+        cutoff_callback=batch_cutoffs.append,
+    )
+
+    seq_cutoffs: list[datetime.date] = []
+    seq_pair, seq_params, seq_metrics = optimise_pairs_trading_tickers(
+        top_companies,
+        dates[0],
+        dates[-1],
+        params,
+        optimise=False,
+        load_two_tickers=lambda t1, t2, *_a: extract_pair_close_data(
+            batch_data, t1, t2
+        ),
+        same_company_check=same_company,
+        cutoff_callback=seq_cutoffs.append,
+    )
+
+    assert batch_pair == seq_pair
+    assert batch_pair in {("GOOG", "META"), ("GOOGL", "META")}
+    assert batch_cutoffs == seq_cutoffs == [expected_cutoff]
+    assert batch_params == seq_params == params
+    assert batch_metrics == pytest.approx(seq_metrics)
+
+
+def test_optimise_pairs_batch_matches_sequential_on_split_duplicate_dates() -> None:
+    """Verify duplicate dates with legs valid on separate rows are excluded."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(140)]
+    cointegrated = _make_pairs_transition_data(80)
+    close_1 = cointegrated["Close_1"].to_list()
+    close_2 = cointegrated["Close_2"].to_list()
+
+    # On the first 60 dates, leg 1 and leg 2 appear on separate duplicate rows
+    # (mixing None and NaN) so no single row has both closes valid.
+    dup_dates: list[datetime.date] = []
+    dup_aapl: list[float | None] = []
+    dup_msft: list[float | None] = []
+    for i in range(60):
+        dup_dates.append(dates[i])
+        dup_aapl.append(100.0 + 0.2 * i)
+        dup_msft.append(float("nan") if i % 2 == 0 else None)
+
+        dup_dates.append(dates[i])
+        dup_aapl.append(None if i % 2 == 0 else float("nan"))
+        dup_msft.append(200.0 + 0.2 * i)
+
+    batch_data = pl.DataFrame(
+        {
+            "Date": dup_dates + dates[60:],
+            "AAPL": dup_aapl + close_1,
+            "MSFT": dup_msft + close_2,
+        }
+    )
+
+    pair_calendar = _batch_pair_calendar_frame(batch_data, [("aapl", " msft ")])
+    assert pair_calendar is not None
+    assert pair_calendar.columns == ["Date"]
+    assert pair_calendar["Date"].to_list() == dates[60:]
+
+    top_companies = [("AAPL", 2.0), ("MSFT", 1.0)]
+    params = {"window": 10, "entry_z_score": 1.5, "exit_z_score": 0.2}
+    expected_cutoff = dates[60 + int(80 * 0.7)]
+
+    batch_cutoffs: list[datetime.date] = []
+    batch_pair, batch_params, batch_metrics = optimise_pairs_trading_tickers(
+        top_companies,
+        dates[0],
+        dates[-1],
+        params,
+        optimise=False,
+        load_many_tickers=lambda *_a, **_k: batch_data,
+        same_company_check=lambda *_a: False,
+        cutoff_callback=batch_cutoffs.append,
+    )
+
+    seq_cutoffs: list[datetime.date] = []
+    seq_pair, seq_params, seq_metrics = optimise_pairs_trading_tickers(
+        top_companies,
+        dates[0],
+        dates[-1],
+        params,
+        optimise=False,
+        load_two_tickers=lambda t1, t2, *_a: extract_pair_close_data(
+            batch_data, t1, t2
+        ),
+        same_company_check=lambda *_a: False,
+        cutoff_callback=seq_cutoffs.append,
+    )
+
+    assert batch_pair == seq_pair == ("AAPL", "MSFT")
+    assert batch_cutoffs == seq_cutoffs == [expected_cutoff]
+    assert batch_params == seq_params == params
+    assert batch_metrics == pytest.approx(seq_metrics)

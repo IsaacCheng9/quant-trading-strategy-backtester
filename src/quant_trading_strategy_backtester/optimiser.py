@@ -112,6 +112,11 @@ def _split_data(
     return data[:split_idx], data[split_idx:]
 
 
+def _valid_price_expr(column: str) -> pl.Expr:
+    """Return a boolean expression matching non-null, non-NaN close prices."""
+    return pl.col(column).is_not_null() & pl.col(column).cast(pl.Float64).is_not_nan()
+
+
 def _batch_calendar_frame(
     batch_data: pl.DataFrame | None,
     candidate_tickers: Sequence[str],
@@ -120,23 +125,70 @@ def _batch_calendar_frame(
     if batch_data is None or batch_data.is_empty() or "Date" not in batch_data.columns:
         return None
 
-    normalised_columns = [
-        cleaned
-        for ticker in candidate_tickers
-        if (cleaned := ticker.strip().upper()) in batch_data.columns
-    ]
+    normalised_columns = list(
+        dict.fromkeys(
+            cleaned
+            for ticker in candidate_tickers
+            if (cleaned := ticker.strip().upper()) in batch_data.columns
+        )
+    )
     if not normalised_columns:
         return None
 
     has_any_price = pl.any_horizontal(
-        [
-            pl.col(column).is_not_null() & pl.col(column).cast(pl.Float64).is_not_nan()
-            for column in normalised_columns
-        ]
+        [_valid_price_expr(column) for column in normalised_columns]
     )
     active_dates = batch_data.filter(
         pl.col("Date").is_not_null() & has_any_price
-    ).select(pl.col("Date"))
+    ).select(["Date"])
+    return active_dates if not active_dates.is_empty() else None
+
+
+def _batch_pair_calendar_frame(
+    batch_data: pl.DataFrame | None,
+    ticker_pairs: Sequence[tuple[str, str]],
+) -> pl.DataFrame | None:
+    """Return a single-column Date frame for rows valid for any candidate pair.
+
+    Filter ``batch_data`` to rows where ``Date`` is non-null and at least one
+    candidate pair ``(ticker1, ticker2)`` has both normalised close columns
+    present and non-null/non-NaN on the same row.
+
+    Args:
+        batch_data: Wide batched close-price table containing ``Date`` and
+            per-ticker close columns, or None.
+        ticker_pairs: Candidate ``(ticker1, ticker2)`` pairs.
+
+    Returns:
+        A single-column ``Date`` DataFrame of active pair rows, or None when
+        no candidate pair has valid simultaneous closes.
+    """
+    if batch_data is None or batch_data.is_empty() or "Date" not in batch_data.columns:
+        return None
+
+    available_columns = set(batch_data.columns)
+    valid_pairs = list(
+        dict.fromkeys(
+            (col1, col2)
+            for ticker1, ticker2 in ticker_pairs
+            if (col1 := ticker1.strip().upper()) in available_columns
+            and (col2 := ticker2.strip().upper()) in available_columns
+            and col1 != col2
+        )
+    )
+    if not valid_pairs:
+        return None
+
+    pair_columns = list(
+        dict.fromkeys(column for pair in valid_pairs for column in pair)
+    )
+    valid_exprs = {column: _valid_price_expr(column) for column in pair_columns}
+    has_any_pair = pl.any_horizontal(
+        [valid_exprs[col1] & valid_exprs[col2] for col1, col2 in valid_pairs]
+    )
+    active_dates = batch_data.filter(
+        pl.col("Date").is_not_null() & has_any_pair
+    ).select(["Date"])
     return active_dates if not active_dates.is_empty() else None
 
 
@@ -1598,7 +1650,7 @@ def optimise_pairs_trading_tickers(
             else load_yfinance_data_many_tickers
         )
         batch_data = batch_loader(unique_tickers, start_date, end_date)
-        calendar_frame = _batch_calendar_frame(batch_data, unique_tickers)
+        calendar_frame = _batch_pair_calendar_frame(batch_data, ticker_pairs)
         calendar_split = (
             _shared_calendar_split([calendar_frame])
             if calendar_frame is not None
