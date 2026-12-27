@@ -19,6 +19,7 @@ import time
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypedDict, cast
 from urllib.parse import urlparse
@@ -108,23 +109,33 @@ _ACTIVE_UI_LOG: ContextVar[list[tuple[str, Any]] | None] = ContextVar(
 _ACTIVE_PAIR_BATCH_CAPTURE: ContextVar[list[pl.DataFrame] | None] = ContextVar(
     "_ACTIVE_PAIR_BATCH_CAPTURE", default=None
 )
-_ACTIVE_FAILED_COMPANY_LOOKUPS: ContextVar[set[str] | None] = ContextVar(
-    "_ACTIVE_FAILED_COMPANY_LOOKUPS", default=None
+
+
+@dataclass
+class _FailedCompanyLookupScope:
+    """Track per-run failed company identity lookups without global caching."""
+
+    failed_names: set[str] = field(default_factory=set)
+    cik_fetch_failed: bool = False
+
+
+_ACTIVE_FAILED_COMPANY_LOOKUPS: ContextVar[_FailedCompanyLookupScope | None] = (
+    ContextVar("_ACTIVE_FAILED_COMPANY_LOOKUPS", default=None)
 )
 
 
 @contextmanager
-def _failed_company_lookup_scope() -> Generator[set[str]]:
-    """Scope failed company-name memoisation to a single selection run."""
+def _failed_company_lookup_scope() -> Generator[_FailedCompanyLookupScope]:
+    """Scope failed company-identity memoisation to a single selection run."""
     existing = _ACTIVE_FAILED_COMPANY_LOOKUPS.get()
     if existing is not None:
         yield existing
         return
 
-    failed: set[str] = set()
-    token = _ACTIVE_FAILED_COMPANY_LOOKUPS.set(failed)
+    scope = _FailedCompanyLookupScope()
+    token = _ACTIVE_FAILED_COMPANY_LOOKUPS.set(scope)
     try:
-        yield failed
+        yield scope
     finally:
         _ACTIVE_FAILED_COMPANY_LOOKUPS.reset(token)
 
@@ -584,9 +595,14 @@ def _get_sp500_company_ciks_cached_impl() -> dict[str, str]:
 
 def _get_sp500_company_ciks_uncached_empty() -> dict[str, str]:
     """Return cached S&P 500 CIKs without retaining transient empty results."""
+    scope = _ACTIVE_FAILED_COMPANY_LOOKUPS.get()
+    if scope is not None and scope.cik_fetch_failed:
+        return {}
     try:
         return _get_sp500_company_ciks_cached_impl()
     except _EmptyCachedResultError:
+        if scope is not None:
+            scope.cik_fetch_failed = True
         return {}
 
 
@@ -594,6 +610,9 @@ def _clear_sp500_company_ciks_cache(*args: Any, **kwargs: Any) -> None:
     """Clear both Streamlit and data-module S&P 500 CIK caches."""
     _get_sp500_company_ciks_cached_impl.clear(*args, **kwargs)
     clear_sp500_cik_cache()
+    scope = _ACTIVE_FAILED_COMPANY_LOOKUPS.get()
+    if scope is not None:
+        scope.cik_fetch_failed = False
 
 
 _cached_get_sp500_company_ciks = _CachedCall(
@@ -624,16 +643,16 @@ def _lookup_company_name_for_identity(ticker: str) -> str | None:
     if not normalised:
         return None
 
-    failed_lookups = _ACTIVE_FAILED_COMPANY_LOOKUPS.get()
-    if failed_lookups is not None and normalised in failed_lookups:
+    scope = _ACTIVE_FAILED_COMPANY_LOOKUPS.get()
+    if scope is not None and normalised in scope.failed_names:
         return None
 
     resolved = _valid_company_name(
         _cached_get_full_company_name(normalised), normalised
     )
     if resolved is None:
-        if failed_lookups is not None:
-            failed_lookups.add(normalised)
+        if scope is not None:
+            scope.failed_names.add(normalised)
         return None
     return resolved
 
@@ -1968,7 +1987,9 @@ def _execute_active_config(
 
     ui_events: list[tuple[str, Any]] = []
     log_token = _ACTIVE_UI_LOG.set(ui_events)
-    failed_lookups_token = _ACTIVE_FAILED_COMPANY_LOOKUPS.set(set())
+    failed_lookups_token = _ACTIVE_FAILED_COMPANY_LOOKUPS.set(
+        _FailedCompanyLookupScope()
+    )
     try:
         walk_forward_oos: tuple[pl.DataFrame, dict[str, float]] | None = None
         selection_cutoff_date: datetime.date | None = None

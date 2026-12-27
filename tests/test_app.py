@@ -4748,11 +4748,23 @@ def test_slow_name_lookup_race_never_poisons_refreshed_cik_identity_check(
 def test_missing_cik_failing_name_lookups_are_linear_per_run_and_retry_next_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify 20 tickers across 190 pairs trigger 20 lookups per run, not 380."""
+    """Verify 20 tickers across 190 pairs trigger 1 CIK and 20 name calls per run."""
     tickers = [f"T{i:02d}" for i in range(20)]
     top_companies = [(ticker, float(1000 - i)) for i, ticker in enumerate(tickers)]
+    cik_calls = 0
+    ciks_ready = {"flag": False}
     name_lookup_calls: list[str] = []
     should_fail = {"flag": True}
+
+    def fake_get_sp500_company_ciks(*, force_refresh: bool = False) -> dict[str, str]:
+        nonlocal cik_calls
+        cik_calls += 1
+        if not ciks_ready["flag"]:
+            return {}
+        return {
+            ticker: "0000000001" if ticker in ("T00", "T01") else f"{i + 2:010d}"
+            for i, ticker in enumerate(tickers)
+        }
 
     def fake_get_full_company_name(ticker: str) -> str | None:
         name_lookup_calls.append(ticker)
@@ -4762,32 +4774,57 @@ def test_missing_cik_failing_name_lookups_are_linear_per_run_and_retry_next_run(
             return "Shared Corp"
         return f"{ticker} Holdings"
 
-    monkeypatch.setattr(
-        app, "get_sp500_company_ciks", lambda *, force_refresh=False: {}
-    )
+    monkeypatch.setattr(app, "get_sp500_company_ciks", fake_get_sp500_company_ciks)
     monkeypatch.setattr(app, "get_full_company_name", fake_get_full_company_name)
 
-    # Run 1 inside a selection scope: 190 candidate pairs trigger only 20 calls.
-    with app._failed_company_lookup_scope():
+    # Run 1 inside a selection scope: 190 candidate pairs trigger only 1 CIK
+    # fetch and 20 name lookups (nested scope reuses the active scope).
+    with app._failed_company_lookup_scope(), app._failed_company_lookup_scope():
         pairs_run_1 = optimiser._candidate_pairs(
             top_companies, same_company_check=app._cached_is_same_company
         )
     assert len(pairs_run_1) == 190
+    assert cik_calls == 1
     assert len(name_lookup_calls) == 20
     assert set(name_lookup_calls) == set(tickers)
 
-    # Run 2 starts a fresh scope and retries all 20 tickers cleanly.
-    name_lookup_calls.clear()
+    # Run 2 starts a fresh scope and retries both CIK fetch (once) and all 20
+    # tickers cleanly without caching the prior empty CIK response.
     should_fail["flag"] = False
     with app._failed_company_lookup_scope():
         pairs_run_2 = optimiser._candidate_pairs(
             top_companies, same_company_check=app._cached_is_same_company
         )
-    assert len(name_lookup_calls) == 20
+    assert cik_calls == 2
+    assert len(name_lookup_calls) == 40
     assert ("T00", "T01") not in pairs_run_2
     assert len(pairs_run_2) == 189
 
-    # Outside a selection scope, blank or failing lookups return None cleanly.
+    # Explicit clear inside an active scope resets failed-CIK memoisation so
+    # subsequent lookups in the same scope refetch and recover.
+    with app._failed_company_lookup_scope():
+        assert app._cached_get_sp500_company_ciks() == {}
+        assert app._cached_get_sp500_company_ciks() == {}
+        assert cik_calls == 3
+
+        ciks_ready["flag"] = True
+        app._cached_get_sp500_company_ciks.clear()
+        pairs_run_3 = optimiser._candidate_pairs(
+            top_companies, same_company_check=app._cached_is_same_company
+        )
+    assert cik_calls == 4
+    assert len(name_lookup_calls) == 40
+    assert ("T00", "T01") not in pairs_run_3
+    assert len(pairs_run_3) == 189
+
+    # Outside a selection scope, blank or failing lookups return None / {} and
+    # retry cleanly without global caching.
+    ciks_ready["flag"] = False
+    app._cached_get_sp500_company_ciks.clear()
+    assert app._cached_get_sp500_company_ciks() == {}
+    assert app._cached_get_sp500_company_ciks() == {}
+    assert cik_calls == 6
+
     should_fail["flag"] = True
     assert app._lookup_company_name_for_identity("   ") is None
     assert app._lookup_company_name_for_identity("UNRESOLVED") is None
