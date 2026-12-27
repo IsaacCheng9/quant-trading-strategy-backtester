@@ -13,7 +13,10 @@ from typing import Any, cast
 
 import polars as pl
 
-from quant_trading_strategy_backtester.backtester import Backtester
+from quant_trading_strategy_backtester.backtester import (
+    Backtester,
+    freeze_post_bankruptcy_results,
+)
 from quant_trading_strategy_backtester.cointegration import (
     COINTEGRATION_P_VALUE_THRESHOLD,
     evaluate_cointegration,
@@ -233,6 +236,7 @@ def evaluate_validation_period(
         initial_capital=initial_capital,
         transaction_cost_bps=transaction_cost_bps,
         slippage_bps=slippage_bps,
+        freeze_post_bankruptcy=False,
     )
     validation_dates = validation_data.select(pl.col("Date").unique())
     validation_results = context_results.join(
@@ -501,17 +505,8 @@ def _has_prior_context(
 def _reset_cumulative_result_columns(
     results: pl.DataFrame, initial_capital: float
 ) -> pl.DataFrame:
-    """Reset cumulative returns and costs from the first validation row."""
-    gross_growth = (1 + pl.col("gross_strategy_returns")).clip(lower_bound=0.0)
-    net_growth = (1 + pl.col("strategy_returns")).clip(lower_bound=0.0)
-    return results.with_columns(
-        [
-            gross_growth.cum_prod().alias("gross_cumulative_returns"),
-            net_growth.cum_prod().alias("cumulative_returns"),
-            (initial_capital * net_growth.cum_prod()).alias("equity_curve"),
-            pl.col("transaction_costs").cum_sum().alias("cumulative_transaction_costs"),
-        ]
-    )
+    """Reset cumulative returns and costs and freeze post-bankruptcy activity."""
+    return freeze_post_bankruptcy_results(results, initial_capital)
 
 
 def _optimisation_score(
@@ -1539,6 +1534,8 @@ def run_backtest(
     initial_capital: float = DEFAULT_INITIAL_CAPITAL,
     transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+    *,
+    freeze_post_bankruptcy: bool = True,
 ) -> tuple[pl.DataFrame, dict]:
     """Execute a backtest using the selected strategy and trading assumptions.
 
@@ -1550,6 +1547,8 @@ def run_backtest(
         initial_capital: Starting capital for the backtest.
         transaction_cost_bps: Transaction cost per trade in basis points.
         slippage_bps: Slippage per trade in basis points.
+        freeze_post_bankruptcy: Whether to freeze activity strictly after
+            cumulative equity hits zero.
 
     Returns:
         A tuple containing the backtest results DataFrame and performance
@@ -1564,7 +1563,7 @@ def run_backtest(
         slippage_bps=slippage_bps,
         tickers=tickers,
     )
-    results = backtester.run()
+    results = backtester.run(freeze_post_bankruptcy=freeze_post_bankruptcy)
     metrics = backtester.get_performance_metrics()
     assert metrics is not None, (
         "No results available for the selected ticker and date range"

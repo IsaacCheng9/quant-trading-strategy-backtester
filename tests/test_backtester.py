@@ -1468,3 +1468,107 @@ def test_backtester_run_rejects_unsorted_and_reverse_chronological_dates() -> No
     )
     results = Backtester(non_decreasing_data, BuyAndHoldStrategy({})).run()
     assert results.height == 3
+
+
+def test_build_trade_ledger_records_bankruptcy_bar_trade_and_stops() -> None:
+    """Verify a trade on the exact wipeout bar is recorded and later bars stop."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(5)]
+    # Day 1 enters short; day 2 jumps +150% (wipeout) while exiting to flat;
+    # days 3-4 try to re-enter and exit.
+    data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": [100.0, 100.0, 250.0, 200.0, 180.0],
+        }
+    )
+    strategy = MockHoldingStrategy({"signals": [0.0, -1.0, 0.0, 1.0, 0.0]})
+    backtester = Backtester(
+        data,
+        strategy,
+        initial_capital=100_000.0,
+        transaction_cost_bps=10.0,
+        slippage_bps=5.0,
+    )
+    results = backtester.run()
+
+    ledger = build_trade_ledger(results)
+    assert ledger["Date"].to_list() == [
+        datetime.date(2020, 1, 2),
+        datetime.date(2020, 1, 3),
+    ]
+    assert ledger["Action"].to_list() == ["Enter Short", "Exit Short"]
+    assert ledger["Equity"].to_list()[1] == pytest.approx(0.0)
+
+    # Even with un-frozen post-bankruptcy rows after the wipeout-bar trade,
+    # build_trade_ledger must stop immediately after the bankruptcy bar.
+    unfrozen_results = backtester.run(freeze_post_bankruptcy=False)
+    assert unfrozen_results["trade_turnover"][3] == pytest.approx(1.0)
+    unfrozen_ledger = build_trade_ledger(unfrozen_results)
+    assert unfrozen_ledger["Date"].to_list() == [
+        datetime.date(2020, 1, 2),
+        datetime.date(2020, 1, 3),
+    ]
+    assert unfrozen_ledger["Action"].to_list() == ["Enter Short", "Exit Short"]
+    assert unfrozen_ledger["Equity"].to_list()[1] == pytest.approx(0.0)
+
+
+def test_unfrozen_post_bankruptcy_results_ignored_by_ledger_and_metrics() -> None:
+    """Verify ledger and metrics ignore un-frozen zombie rows after bankruptcy."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(5)]
+    cost_rate = 0.001
+    unfrozen_results = pl.DataFrame(
+        {
+            "Date": dates,
+            "signal": [-1.0, -1.0, 1.0, 0.0, 1.0],
+            "position_change": [-1.0, 0.0, 2.0, -1.0, 1.0],
+            "trade_turnover": [1.0, 0.0, 2.0, 1.0, 1.0],
+            "gross_strategy_returns": [0.0, -1.5, 0.25, 0.20, 0.30],
+            "transaction_costs": [
+                cost_rate,
+                0.0,
+                2.0 * cost_rate,
+                cost_rate,
+                cost_rate,
+            ],
+            "strategy_returns": [
+                -cost_rate,
+                -1.5,
+                0.25 - 2.0 * cost_rate,
+                0.20 - cost_rate,
+                0.30 - cost_rate,
+            ],
+            "gross_cumulative_returns": [1.0, 0.0, 0.0, 0.0, 0.0],
+            "cumulative_returns": [1.0 - cost_rate, 0.0, 0.0, 0.0, 0.0],
+            "cumulative_transaction_costs": [
+                cost_rate,
+                cost_rate,
+                3.0 * cost_rate,
+                4.0 * cost_rate,
+                5.0 * cost_rate,
+            ],
+            "equity_curve": [100_000.0 * (1.0 - cost_rate), 0.0, 0.0, 0.0, 0.0],
+        }
+    )
+
+    ledger = build_trade_ledger(unfrozen_results)
+    assert ledger.height == 1
+    assert ledger["Date"].to_list() == [datetime.date(2020, 1, 1)]
+    assert ledger["Action"].to_list() == ["Enter Short"]
+
+    backtester = Backtester(
+        pl.DataFrame({"Date": dates, "Close": [100.0] * 5}),
+        BuyAndHoldStrategy({}),
+        initial_capital=100_000.0,
+        transaction_cost_bps=10.0,
+        slippage_bps=0.0,
+    )
+    backtester.results = unfrozen_results
+    metrics = backtester.get_performance_metrics(include_initial_period=True)
+    assert metrics is not None
+
+    assert metrics["Total Return"] == pytest.approx(-1.0)
+    assert metrics["Total Costs"] == pytest.approx(cost_rate)
+    assert metrics["Total Turnover"] == pytest.approx(1.0)
+    assert metrics["Trade Events"] == 1.0
+    assert metrics["Sharpe Ratio"] < 0.0
+    assert metrics["Sortino Ratio"] < 0.0

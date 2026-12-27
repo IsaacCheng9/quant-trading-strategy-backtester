@@ -123,14 +123,28 @@ def calculate_benchmark_relative_metrics(
         .join(valid_benchmark.select("Date"), on="Date", how="inner")
         .sort("Date")
     )
-    if shared_dates.is_empty():
+    valid_shared_dates = (
+        strategy_returns_data.filter(
+            pl.col("strategy_returns").is_not_null()
+            & pl.col("strategy_returns").is_finite()
+        )
+        .select("Date")
+        .join(valid_benchmark.select("Date"), on="Date", how="inner")
+        .sort("Date")
+    )
+    if shared_dates.is_empty() or valid_shared_dates.is_empty():
         return _undefined_metrics(aligned_returns.height)
 
     first_shared_date: datetime.date = shared_dates["Date"][0]
-    last_shared_date: datetime.date = shared_dates["Date"][-1]
+    last_shared_date: datetime.date = valid_shared_dates["Date"][-1]
     first_strategy_date: datetime.date = strategy_returns_data["Date"][0]
+    first_strategy_return = strategy_returns_data["strategy_returns"][0]
+    has_valid_first_strategy_return = first_strategy_return is not None and (
+        math.isfinite(float(first_strategy_return))
+    )
     if (
         normalised_prior_date is not None
+        and has_valid_first_strategy_return
         and normalised_prior_date < first_strategy_date
         and valid_benchmark.filter(pl.col("Date") == normalised_prior_date).height > 0
     ):
