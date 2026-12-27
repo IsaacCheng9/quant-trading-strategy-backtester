@@ -121,3 +121,34 @@ def test_moving_average_crossover_flattens_on_non_positive_or_non_finite_close(
     assert signals["signal"][3] == 1.0
     assert signals["signal"][4] == 0.0
     assert signals["position_change"][4] == -1.0
+
+
+def test_moving_average_crossover_indicator_cache_parity_and_causal_slicing() -> None:
+    """Verify cached rolling means match generate_signals and have no look-ahead."""
+    start_date = date(2023, 1, 1)
+    prices: list[float | None] = (
+        [100.0 + float(i) for i in range(30)]
+        + [None, 0.0, -5.0, float("nan"), float("inf")]
+        + [130.0 - 0.8 * float(i) for i in range(45)]
+    )
+    dates = [start_date + timedelta(days=i) for i in range(len(prices))]
+    data = pl.DataFrame({"Date": dates, "Close": pl.Series(prices, dtype=pl.Float64)})
+
+    cache = MovingAverageCrossoverStrategy.precompute_indicators(data, [3, 5, 10, 20])
+    for short_w, long_w in [(3, 10), (5, 20), (10, 20)]:
+        strategy = MovingAverageCrossoverStrategy(
+            {"short_window": short_w, "long_window": long_w}
+        )
+        full_uncached = strategy.generate_signals(data)
+        full_sig, full_chg = strategy.generate_signals_from_cache(cache)
+        assert full_sig.tolist() == full_uncached["signal"].to_list()
+        assert full_chg.tolist() == full_uncached["position_change"].to_list()
+
+        # Prefix slicing full-series cache must match computing directly on data[:k].
+        for prefix_len in (15, 36, 60):
+            prefix_uncached = strategy.generate_signals(data[:prefix_len])
+            prefix_sig, prefix_chg = strategy.generate_signals_from_cache(
+                cache, end=prefix_len
+            )
+            assert prefix_sig.tolist() == prefix_uncached["signal"].to_list()
+            assert prefix_chg.tolist() == prefix_uncached["position_change"].to_list()

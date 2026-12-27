@@ -4,6 +4,8 @@ that asset prices tend to revert to their mean over time.
 """
 
 import math
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import polars as pl
@@ -12,6 +14,24 @@ from quant_trading_strategy_backtester.strategies.base import BaseStrategy
 from quant_trading_strategy_backtester.strategy_params import (
     validate_strategy_params,
 )
+
+
+@dataclass(frozen=True)
+class MeanReversionIndicatorCache:
+    """Store strictly causal rolling mean and std stats for grid search.
+
+    Attributes:
+        n_rows: Number of rows in the source price DataFrame.
+        closes: Float64 Close values with nulls replaced by 0.0 (guarded by
+            per-window validity masks).
+        window_stats: Mapping from window size to ``(means, stds, row_valid)``
+            lists where ``row_valid`` guarantees finite positive Close, finite
+            mean, and finite positive std.
+    """
+
+    n_rows: int
+    closes: list[float]
+    window_stats: dict[int, tuple[list[float], list[float], list[bool]]]
 
 
 class MeanReversionStrategy(BaseStrategy):
@@ -147,6 +167,159 @@ class MeanReversionStrategy(BaseStrategy):
             ]
         )
 
+    @classmethod
+    def precompute_indicators(
+        cls,
+        data: pl.DataFrame,
+        windows: Sequence[int],
+    ) -> MeanReversionIndicatorCache:
+        """Precompute strictly causal rolling mean and std per unique window.
+
+        Args:
+            data: Price DataFrame containing a ``Close`` column.
+            windows: Candidate rolling window sizes to precompute.
+
+        Returns:
+            A ``MeanReversionIndicatorCache`` storing cast Close prices and
+            per-window rolling statistics and row validity masks.
+        """
+        unique_windows = tuple(dict.fromkeys(windows))
+        if data.is_empty():
+            return MeanReversionIndicatorCache(
+                n_rows=0,
+                closes=[],
+                window_stats={window: ([], [], []) for window in unique_windows},
+            )
+
+        close_f64 = pl.col("Close").cast(pl.Float64)
+        base = data.select(
+            [
+                close_f64.alias("_close"),
+                (
+                    pl.col("Close").is_not_null()
+                    & close_f64.is_finite()
+                    & (close_f64 > 0.0)
+                ).alias("_close_valid"),
+            ]
+        )
+        computed = (
+            base.lazy()
+            .with_columns(
+                [
+                    pl.col("_close")
+                    .rolling_mean(window_size=window, min_samples=window)
+                    .alias(f"_mean_{window}")
+                    for window in unique_windows
+                ]
+                + [
+                    pl.col("_close")
+                    .rolling_std(window_size=window, min_samples=window)
+                    .alias(f"_std_{window}")
+                    for window in unique_windows
+                ]
+            )
+            .with_columns(
+                [
+                    (
+                        pl.col("_close_valid")
+                        & pl.col(f"_mean_{window}").is_not_null()
+                        & pl.col(f"_mean_{window}").is_finite()
+                        & pl.col(f"_std_{window}").is_not_null()
+                        & pl.col(f"_std_{window}").is_finite()
+                        & (pl.col(f"_std_{window}") > 0.0)
+                    ).alias(f"_valid_{window}")
+                    for window in unique_windows
+                ]
+            )
+            .collect()
+        )
+
+        closes: list[float] = computed["_close"].fill_null(0.0).to_list()
+        window_stats: dict[int, tuple[list[float], list[float], list[bool]]] = {}
+        for window in unique_windows:
+            means: list[float] = computed[f"_mean_{window}"].fill_null(0.0).to_list()
+            stds: list[float] = computed[f"_std_{window}"].fill_null(0.0).to_list()
+            row_valid: list[bool] = computed[f"_valid_{window}"].to_list()
+            window_stats[window] = (means, stds, row_valid)
+
+        return MeanReversionIndicatorCache(
+            n_rows=computed.height,
+            closes=closes,
+            window_stats=window_stats,
+        )
+
+    def generate_signals_from_cache(
+        self,
+        cache: MeanReversionIndicatorCache,
+        *,
+        end: int | None = None,
+    ) -> tuple[list[float], list[float]]:
+        """Generate stateful signals and position changes from cached stats.
+
+        Args:
+            cache: Precomputed mean-reversion indicator cache.
+            end: Optional prefix length to evaluate (for causal expanding
+                walk-forward folds). Defaults to the full cached length.
+
+        Returns:
+            A tuple ``(signals, position_changes)`` matching
+            ``generate_signals(data[:end])``.
+        """
+        n_rows = cache.n_rows if end is None else end
+        if n_rows <= 0:
+            return [], []
+
+        closes = cache.closes
+        means, stds, row_valid = cache.window_stats[self.window]
+        std_dev = self.std_dev
+        isfinite = math.isfinite
+
+        signals: list[float] = [0.0] * n_rows
+        position_changes: list[float] = [0.0] * n_rows
+        signal = 0.0
+        previous_signal = 0.0
+
+        for idx in range(n_rows):
+            if not row_valid[idx]:
+                signal = 0.0
+            else:
+                close_value = closes[idx]
+                mean_value = means[idx]
+                band_offset = std_dev * stds[idx]
+                upper_band = mean_value + band_offset
+                lower_band = mean_value - band_offset
+                if not (
+                    isfinite(upper_band)
+                    and isfinite(lower_band)
+                    and upper_band > lower_band
+                ):
+                    signal = 0.0
+                elif signal > 0.0:
+                    if close_value > upper_band:
+                        signal = -1.0
+                    elif close_value >= mean_value:
+                        signal = 0.0
+                    else:
+                        signal = 1.0
+                elif signal < 0.0:
+                    if close_value < lower_band:
+                        signal = 1.0
+                    elif close_value <= mean_value:
+                        signal = 0.0
+                    else:
+                        signal = -1.0
+                elif close_value < lower_band:
+                    signal = 1.0
+                elif close_value > upper_band:
+                    signal = -1.0
+
+            signals[idx] = signal
+            if signal != previous_signal:
+                position_changes[idx] = signal - previous_signal
+                previous_signal = signal
+
+        return signals, position_changes
+
     def _generate_stateful_signals(
         self,
         indicators: pl.DataFrame,
@@ -154,78 +327,79 @@ class MeanReversionStrategy(BaseStrategy):
         state_start_index: int = 0,
     ) -> list[float]:
         """Generate mean-reversion signals using entry and exit state."""
-        signal = 0.0
-        signals: list[float] = []
+        n_rows = indicators.height
+        if n_rows == 0:
+            return []
 
-        for idx, (close, mean, std, upper_band, lower_band) in enumerate(
-            indicators.select(
-                ["Close", "mean", "std", "upper_band", "lower_band"]
-            ).iter_rows()
-        ):
+        cast_frame = indicators.select(
+            [
+                pl.col("Close").cast(pl.Float64, strict=False),
+                pl.col("mean").cast(pl.Float64, strict=False),
+                pl.col("std").cast(pl.Float64, strict=False),
+                pl.col("upper_band").cast(pl.Float64, strict=False),
+                pl.col("lower_band").cast(pl.Float64, strict=False),
+            ]
+        )
+        closes: list[float | None] = cast_frame["Close"].to_list()
+        means: list[float | None] = cast_frame["mean"].to_list()
+        stds: list[float | None] = cast_frame["std"].to_list()
+        upper_bands: list[float | None] = cast_frame["upper_band"].to_list()
+        lower_bands: list[float | None] = cast_frame["lower_band"].to_list()
+
+        isfinite = math.isfinite
+        signal = 0.0
+        signals: list[float] = [0.0] * n_rows
+
+        for idx in range(n_rows):
             if initial_state is not None and idx == state_start_index:
                 signal = initial_state
 
-            if not self._has_valid_band(close, mean, std, upper_band, lower_band):
+            close = closes[idx]
+            mean = means[idx]
+            std = stds[idx]
+            upper_band = upper_bands[idx]
+            lower_band = lower_bands[idx]
+
+            if (
+                close is None
+                or mean is None
+                or std is None
+                or upper_band is None
+                or lower_band is None
+                or not (
+                    isfinite(close)
+                    and close > 0.0
+                    and isfinite(mean)
+                    and isfinite(std)
+                    and std > 0.0
+                    and isfinite(upper_band)
+                    and isfinite(lower_band)
+                    and upper_band > lower_band
+                )
+            ):
                 signal = 0.0
-            else:
-                close_value = float(close)
-                mean_value = float(mean)
-                upper_band_value = float(upper_band)
-                lower_band_value = float(lower_band)
-
-                if signal > 0:
-                    if close_value > upper_band_value:
-                        signal = -1.0
-                    elif close_value >= mean_value:
-                        signal = 0.0
-                    else:
-                        signal = 1.0
-                elif signal < 0:
-                    if close_value < lower_band_value:
-                        signal = 1.0
-                    elif close_value <= mean_value:
-                        signal = 0.0
-                    else:
-                        signal = -1.0
-                elif close_value < lower_band_value:
-                    signal = 1.0
-                elif close_value > upper_band_value:
+            elif signal > 0.0:
+                if close > upper_band:
                     signal = -1.0
+                elif close >= mean:
+                    signal = 0.0
+                else:
+                    signal = 1.0
+            elif signal < 0.0:
+                if close < lower_band:
+                    signal = 1.0
+                elif close <= mean:
+                    signal = 0.0
+                else:
+                    signal = -1.0
+            elif close < lower_band:
+                signal = 1.0
+            elif close > upper_band:
+                signal = -1.0
 
-            signals.append(signal)
+            signals[idx] = signal
 
         return signals
-
-    @staticmethod
-    def _has_valid_band(
-        close: Any,
-        mean: Any,
-        std: Any,
-        upper_band: Any,
-        lower_band: Any,
-    ) -> bool:
-        """Return whether the row has a positive price and tradable band."""
-        return (
-            MeanReversionStrategy._is_finite_number(close)
-            and float(close) > 0.0
-            and MeanReversionStrategy._is_finite_number(mean)
-            and MeanReversionStrategy._is_finite_number(std)
-            and MeanReversionStrategy._is_finite_number(upper_band)
-            and MeanReversionStrategy._is_finite_number(lower_band)
-            and float(std) > 0.0
-            and float(upper_band) > float(lower_band)
-        )
-
-    @staticmethod
-    def _is_finite_number(value: Any) -> bool:
-        """Return whether a value can be interpreted as a finite number."""
-        if value is None:
-            return False
-
-        try:
-            return math.isfinite(float(value))
-        except (TypeError, ValueError):
-            return False
 
     @staticmethod
     def _calculate_position_changes(

@@ -261,3 +261,59 @@ def test_mean_reversion_seeds_initial_state_at_boundary_index() -> None:
         strategy.generate_signals(data, initial_state=0.0, state_start_index=-1)
     with pytest.raises(ValueError, match="finite"):
         strategy.generate_signals(data, initial_state=float("nan"))
+
+
+def test_mean_reversion_indicator_cache_parity_and_causal_slicing() -> None:
+    """Verify cached rolling mean/std match generate_signals with zero look-ahead."""
+    start_date = date(2023, 1, 1)
+    prices: list[float | None] = [
+        100.0,
+        102.0,
+        98.0,
+        101.0,
+        99.0,
+        82.0,
+        88.0,
+        95.0,
+        118.0,
+        112.0,
+        104.0,
+        None,
+        0.0,
+        -3.0,
+        float("nan"),
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        125.0,
+        70.0,
+        95.0,
+        105.0,
+        102.0,
+        98.0,
+        115.0,
+        90.0,
+        100.0,
+        101.0,
+    ]
+    dates = [start_date + timedelta(days=i) for i in range(len(prices))]
+    data = pl.DataFrame({"Date": dates, "Close": pl.Series(prices, dtype=pl.Float64)})
+
+    cache = MeanReversionStrategy.precompute_indicators(data, [4, 7])
+    for window in (4, 7):
+        for std_dev in (0.75, 1.5):
+            strategy = MeanReversionStrategy({"window": window, "std_dev": std_dev})
+            uncached = strategy.generate_signals(data)
+            cached_sig, cached_chg = strategy.generate_signals_from_cache(cache)
+            assert cached_sig == uncached["signal"].to_list()
+            assert cached_chg == uncached["position_change"].to_list()
+
+            for prefix_len in (10, 18, 25):
+                prefix_uncached = strategy.generate_signals(data[:prefix_len])
+                prefix_sig, prefix_chg = strategy.generate_signals_from_cache(
+                    cache, end=prefix_len
+                )
+                assert prefix_sig == prefix_uncached["signal"].to_list()
+                assert prefix_chg == prefix_uncached["position_change"].to_list()
