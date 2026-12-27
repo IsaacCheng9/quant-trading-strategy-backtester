@@ -7174,3 +7174,203 @@ def test_optimisation_functions_validate_metric_and_min_trades() -> None:
             optimise=False,
             optimisation_metric="Bad",
         )
+
+
+def test_next_open_execution_across_optimisers_and_walk_forward_carry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify next_open threads cleanly through validation, optimisation, and WF."""
+    n_rows = 90
+    dates = [
+        datetime.date(2022, 1, 1) + datetime.timedelta(days=i) for i in range(n_rows)
+    ]
+    closes = [100.0 + 10.0 * math.sin(i / 4.0) + 0.3 * i for i in range(n_rows)]
+    opens = [closes[0]] + [
+        closes[i - 1] * (1.0 + 0.008 * math.cos(i / 2.0)) for i in range(1, n_rows)
+    ]
+    single_df = pl.DataFrame({"Date": dates, "Open": opens, "Close": closes})
+
+    # Unsupported execution_price raises ValueError across entry points.
+    with pytest.raises(ValueError, match="Unsupported execution_price"):
+        run_backtest(
+            single_df, "Buy and Hold", {}, "SYN", execution_price="invalid_mode"
+        )
+    with pytest.raises(ValueError, match="Unsupported execution_price"):
+        optimise_strategy_params(
+            single_df,
+            "Mean Reversion",
+            {"window": [5, 10], "std_dev": [1.0]},
+            "SYN",
+            execution_price="invalid_mode",
+        )
+    with pytest.raises(ValueError, match="Unsupported execution_price"):
+        walk_forward_optimise(
+            single_df,
+            "Mean Reversion",
+            {"window": [5, 10], "std_dev": [1.0]},
+            "SYN",
+            n_folds=3,
+            execution_price="invalid_mode",
+        )
+
+    # Walk-forward fold carry invariance under execution_price="next_open":
+    # With a single parameter combination, stitched walk-forward OOS matches a
+    # continuous single-pass next_open backtest sliced over the exact OOS rows!
+    n_folds = 3
+    segment_size = n_rows // (n_folds + 1)
+    mr_params: dict[str, Any] = {"window": [8], "std_dev": [1.0]}
+    _, wf_stitched_res, wf_stitched_metrics = run_walk_forward_optimisation(
+        single_df,
+        "Mean Reversion",
+        mr_params,
+        "SYN",
+        n_folds=n_folds,
+        transaction_cost_bps=10.0,
+        slippage_bps=3.0,
+        execution_price="next_open",
+    )
+    full_res, _ = run_backtest(
+        single_df,
+        "Mean Reversion",
+        {"window": 8, "std_dev": 1.0},
+        "SYN",
+        transaction_cost_bps=10.0,
+        slippage_bps=3.0,
+        execution_price="next_open",
+    )
+    expected_oos = full_res[segment_size:]
+    assert wf_stitched_res.height == expected_oos.height
+    assert wf_stitched_res["strategy_returns"].to_list() == pytest.approx(
+        expected_oos["strategy_returns"].to_list(), rel=1e-11, abs=1e-11
+    )
+    assert wf_stitched_res["trade_turnover"].to_list() == pytest.approx(
+        expected_oos["trade_turnover"].to_list(), rel=1e-11, abs=1e-11
+    )
+    assert wf_stitched_res["effective_weight"].to_list() == pytest.approx(
+        expected_oos["effective_weight"].to_list(), rel=1e-11, abs=1e-11
+    )
+    assert math.isfinite(wf_stitched_metrics["Total Return"])
+
+    # Pairs walk-forward fold carry invariance under execution_price="next_open".
+    c2 = [80.0 + 0.4 * i + 2.0 * math.cos(i / 5.0) for i in range(n_rows)]
+    c1 = [15.0 + 1.5 * c2[i] + 7.0 * math.sin(i / 3.0) for i in range(n_rows)]
+    o1 = [c1[0]] + [c1[i - 1] * (1.0 + 0.004 * math.sin(i)) for i in range(1, n_rows)]
+    o2 = [c2[0]] + [c2[i - 1] * (1.0 - 0.004 * math.cos(i)) for i in range(1, n_rows)]
+    pair_df = pl.DataFrame(
+        {"Date": dates, "Open_1": o1, "Open_2": o2, "Close_1": c1, "Close_2": c2}
+    )
+    pair_fixed = {"window": [10], "entry_z_score": [1.0], "exit_z_score": [0.2]}
+    _, pair_wf_res, _ = run_walk_forward_optimisation(
+        pair_df,
+        "Pairs Trading",
+        pair_fixed,
+        ["AAA", "BBB"],
+        n_folds=n_folds,
+        transaction_cost_bps=8.0,
+        slippage_bps=2.0,
+        execution_price="next_open",
+    )
+    pair_full_res, _ = run_backtest(
+        pair_df,
+        "Pairs Trading",
+        {"window": 10, "entry_z_score": 1.0, "exit_z_score": 0.2},
+        ["AAA", "BBB"],
+        transaction_cost_bps=8.0,
+        slippage_bps=2.0,
+        execution_price="next_open",
+    )
+    expected_pair_oos = pair_full_res[segment_size:]
+    assert pair_wf_res["strategy_returns"].to_list() == pytest.approx(
+        expected_pair_oos["strategy_returns"].to_list(), rel=1e-11, abs=1e-11
+    )
+    assert pair_wf_res["trade_turnover"].to_list() == pytest.approx(
+        expected_pair_oos["trade_turnover"].to_list(), rel=1e-11, abs=1e-11
+    )
+    assert pair_wf_res["effective_leg_1_weight"].to_list() == pytest.approx(
+        expected_pair_oos["effective_leg_1_weight"].to_list(), rel=1e-11, abs=1e-11
+    )
+
+    # Standard optimise_strategy_params & run_optimisation with next_open.
+    train_df, test_df = single_df[:60], single_df[60:]
+    best_p, test_m = optimise_strategy_params(
+        train_df,
+        "Mean Reversion",
+        {"window": [5, 10], "std_dev": [1.0, 1.5]},
+        "SYN",
+        test_data=test_df,
+        transaction_cost_bps=8.0,
+        slippage_bps=2.0,
+        execution_price="next_open",
+    )
+    val_res, val_m = evaluate_validation_period(
+        single_df,
+        test_df,
+        "Mean Reversion",
+        best_p,
+        "SYN",
+        transaction_cost_bps=8.0,
+        slippage_bps=2.0,
+        execution_price="next_open",
+    )
+    assert test_m == pytest.approx(val_m, nan_ok=True)
+    assert "execution_fill_price" in val_res.columns
+
+    ro_params, ro_metrics = run_optimisation(
+        single_df,
+        "Mean Reversion",
+        {"window": [5, 10], "std_dev": [1.0, 1.5]},
+        dates[0],
+        dates[-1],
+        "SYN",
+        execution_price="next_open",
+    )
+    assert set(ro_params.keys()) == {"window", "std_dev"}
+    assert math.isfinite(ro_metrics["Total Return"])
+
+    # Ticker optimisers with custom OHLC loaders work under execution_price="next_open".
+    df_alt = pl.DataFrame(
+        {
+            "Date": dates,
+            "Open": [o * 0.9 for o in opens],
+            "Close": [c * 0.9 for c in closes],
+        }
+    )
+    frames_by_ticker = {"AAA": single_df, "BBB": df_alt}
+    bh_winner, _, bh_metrics = optimise_buy_and_hold_ticker(
+        [("AAA", 2.0), ("BBB", 1.0)],
+        dates[0],
+        dates[-1],
+        load_one_ticker=lambda t, _s, _e: frames_by_ticker[t],
+        execution_price="next_open",
+    )
+    assert bh_winner in ("AAA", "BBB")
+    assert math.isfinite(bh_metrics["Total Return"])
+
+    single_winner = optimise_single_ticker_strategy_ticker(
+        [("AAA", 2.0), ("BBB", 1.0)],
+        dates[0],
+        dates[-1],
+        "Mean Reversion",
+        {"window": [5, 8], "std_dev": [1.0]},
+        load_one_ticker=lambda t, _s, _e: frames_by_ticker[t],
+        execution_price="next_open",
+    )
+    assert single_winner in ("AAA", "BBB")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "quant_trading_strategy_backtester.optimiser.evaluate_cointegration",
+            lambda *_a, **_k: _cointegration_result(True),
+        )
+        pair_winner, _, pair_metrics = optimise_pairs_trading_tickers(
+            [("AAA", 2.0), ("BBB", 1.0)],
+            dates[0],
+            dates[-1],
+            {"window": 10, "entry_z_score": 1.0, "exit_z_score": 0.2},
+            optimise=False,
+            load_two_tickers=lambda _t1, _t2, _s, _e: pair_df,
+            same_company_check=lambda *_: False,
+            execution_price="next_open",
+        )
+    assert pair_winner == ("AAA", "BBB")
+    assert math.isfinite(pair_metrics["Total Return"])

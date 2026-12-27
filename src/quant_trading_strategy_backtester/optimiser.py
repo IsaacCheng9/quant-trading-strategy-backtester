@@ -84,6 +84,36 @@ DEFAULT_OPTIMISATION_METRIC: str = getattr(
     "DEFAULT_OPTIMISATION_METRIC",
     "Sharpe Ratio",
 )
+EXECUTION_PRICE_MODES: tuple[str, ...] = getattr(
+    _backtester,
+    "EXECUTION_PRICE_MODES",
+    ("close", "next_open"),
+)
+DEFAULT_EXECUTION_PRICE: str = getattr(
+    _backtester,
+    "DEFAULT_EXECUTION_PRICE",
+    "close",
+)
+
+
+def validate_execution_price(execution_price: str = DEFAULT_EXECUTION_PRICE) -> None:
+    """Validate that execution_price is a supported execution timing mode.
+
+    Args:
+        execution_price: Execution price mode (``close`` or ``next_open``).
+
+    Raises:
+        ValueError: If ``execution_price`` is not supported.
+    """
+    validator = getattr(_backtester, "validate_execution_price", None)
+    if callable(validator):
+        validator(execution_price)
+        return
+    if execution_price not in EXECUTION_PRICE_MODES:
+        raise ValueError(
+            f"Unsupported execution_price '{execution_price}'. "
+            f"Expected one of: {', '.join(EXECUTION_PRICE_MODES)}"
+        )
 
 
 def validate_optimisation_options(
@@ -853,8 +883,11 @@ def _run_seeded_stateful_backtest(
     initial_capital: float,
     transaction_cost_bps: float,
     slippage_bps: float,
+    *,
+    execution_price: str = DEFAULT_EXECUTION_PRICE,
 ) -> pl.DataFrame:
     """Run a stateful strategy over context_data seeded at validation start."""
+    validate_execution_price(execution_price)
     if strategy_type == "Pairs Trading":
         if prior_position.leg_1_weight is None or prior_position.leg_2_weight is None:
             raise ValueError(
@@ -881,19 +914,27 @@ def _run_seeded_stateful_backtest(
         strategy = MeanReversionStrategy(strategy_params)
         initial_state = prior_position.signal
 
+    # In next_open mode, bar state_start_index executes the signal decided on
+    # Close_{state_start_index - 1}, so seed state one bar earlier.
+    effective_state_start = (
+        max(state_start_index - 1, 0)
+        if execution_price == "next_open"
+        else state_start_index
+    )
     seeded_strategy = _SeededStatefulStrategy(
         strategy,
         initial_state=initial_state,
-        state_start_index=state_start_index,
+        state_start_index=effective_state_start,
     )
-    backtester = Backtester(
-        context_data,
-        seeded_strategy,
-        initial_capital=initial_capital,
-        transaction_cost_bps=transaction_cost_bps,
-        slippage_bps=slippage_bps,
-        tickers=tickers,
-    )
+    bt_kwargs: dict[str, Any] = {
+        "initial_capital": initial_capital,
+        "transaction_cost_bps": transaction_cost_bps,
+        "slippage_bps": slippage_bps,
+        "tickers": tickers,
+    }
+    if execution_price != DEFAULT_EXECUTION_PRICE:
+        bt_kwargs["execution_price"] = execution_price
+    backtester = Backtester(context_data, seeded_strategy, **bt_kwargs)
     return backtester.run(freeze_post_bankruptcy=False)
 
 
@@ -969,6 +1010,8 @@ def evaluate_validation_period(
     transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
     prior_position: PortfolioPosition | None = None,
+    *,
+    execution_price: str = DEFAULT_EXECUTION_PRICE,
 ) -> tuple[pl.DataFrame, dict[str, float]]:
     """Evaluate validation rows while preserving prior strategy state.
 
@@ -992,14 +1035,17 @@ def evaluate_validation_period(
             from this position at the start of the validation slice and row
             0's overnight gross return, position/leg weight changes, turnover,
             and transaction costs are reconciled from it.
+        execution_price: Execution price mode (``close`` or ``next_open``).
 
     Returns:
         Validation-period results and performance metrics.
 
     Raises:
-        ValueError: If validation data is empty, produces no result rows, or
-            lacks columns required for fold-transition reconciliation.
+        ValueError: If validation data is empty, produces no result rows,
+            uses an unsupported execution price, or lacks columns required for
+            fold-transition reconciliation.
     """
+    validate_execution_price(execution_price)
     if validation_data.is_empty():
         raise ValueError("Validation data must not be empty")
 
@@ -1022,17 +1068,23 @@ def evaluate_validation_period(
             initial_capital=initial_capital,
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
+            execution_price=execution_price,
         )
     else:
+        run_kwargs: dict[str, Any] = {
+            "initial_capital": initial_capital,
+            "transaction_cost_bps": transaction_cost_bps,
+            "slippage_bps": slippage_bps,
+            "freeze_post_bankruptcy": False,
+        }
+        if execution_price != DEFAULT_EXECUTION_PRICE:
+            run_kwargs["execution_price"] = execution_price
         context_results, _ = run_backtest(
             context_data,
             strategy_type,
             strategy_params,
             tickers,
-            initial_capital=initial_capital,
-            transaction_cost_bps=transaction_cost_bps,
-            slippage_bps=slippage_bps,
-            freeze_post_bankruptcy=False,
+            **run_kwargs,
         )
 
     if context_results.height != context_data.height:
@@ -1054,6 +1106,7 @@ def evaluate_validation_period(
             prior_position,
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
+            execution_price=execution_price,
         )
     else:
         contiguous_results = _normalise_transition_column_dtypes(contiguous_slice)
@@ -1076,14 +1129,15 @@ def evaluate_validation_period(
         )
 
     strategy = create_strategy(strategy_type, strategy_params)
-    backtester = Backtester(
-        validation_data,
-        strategy,
-        initial_capital=initial_capital,
-        transaction_cost_bps=transaction_cost_bps,
-        slippage_bps=slippage_bps,
-        tickers=tickers,
-    )
+    bt_kwargs: dict[str, Any] = {
+        "initial_capital": initial_capital,
+        "transaction_cost_bps": transaction_cost_bps,
+        "slippage_bps": slippage_bps,
+        "tickers": tickers,
+    }
+    if execution_price != DEFAULT_EXECUTION_PRICE:
+        bt_kwargs["execution_price"] = execution_price
+    backtester = Backtester(validation_data, strategy, **bt_kwargs)
     backtester.results = validation_results
     include_initial_period = selected_indices[0] > 0
     metrics = backtester.get_performance_metrics(
@@ -1188,6 +1242,8 @@ def _reconcile_fold_transition(
     prior_position: PortfolioPosition,
     transaction_cost_bps: float,
     slippage_bps: float,
+    *,
+    execution_price: str = DEFAULT_EXECUTION_PRICE,
 ) -> pl.DataFrame:
     """Reconcile validation results against the prior fold's drifted position.
 
@@ -1202,6 +1258,7 @@ def _reconcile_fold_transition(
         prior_position: Actual closing position from the preceding fold.
         transaction_cost_bps: Transaction cost per trade in basis points.
         slippage_bps: Slippage per trade in basis points.
+        execution_price: Execution price mode (``close`` or ``next_open``).
 
     Returns:
         Validation results reconciled with Float64 dtypes preserved.
@@ -1209,6 +1266,7 @@ def _reconcile_fold_transition(
     Raises:
         ValueError: If required columns or pairs leg weights are missing.
     """
+    validate_execution_price(execution_price)
     cost_rate = (transaction_cost_bps + slippage_bps) / 10_000
     is_pairs = (
         "leg_1_weight" in validation_results.columns
@@ -1240,6 +1298,15 @@ def _reconcile_fold_transition(
             "transaction_costs",
             "strategy_returns",
         }
+        if execution_price == "next_open":
+            required_columns.update(
+                {
+                    "overnight_1_returns",
+                    "overnight_2_returns",
+                    "intraday_1_returns",
+                    "intraday_2_returns",
+                }
+            )
         missing_columns = required_columns - set(validation_results.columns)
         if missing_columns:
             raise ValueError(
@@ -1257,27 +1324,50 @@ def _reconcile_fold_transition(
         leg_2_changes = (
             validation_results["leg_2_weight_change"].cast(pl.Float64).to_list()
         )
-        asset_1_rets = validation_results["asset_1_returns"].cast(pl.Float64).to_list()
-        asset_2_rets = validation_results["asset_2_returns"].cast(pl.Float64).to_list()
 
         pos_changes[0] = _finite_float(signals_list[0]) - prior_position.signal
         leg_1_changes[0] = _finite_float(leg_1_weights[0]) - prior_position.leg_1_weight
         leg_2_changes[0] = _finite_float(leg_2_weights[0]) - prior_position.leg_2_weight
 
-        pairs_accounting = simulate_pairs_positions(
-            leg_1_weights,
-            leg_2_weights,
-            leg_1_changes,
-            leg_2_changes,
-            asset_1_rets,
-            asset_2_rets,
-            cost_rate,
-            initial_effective_weights=(
-                prior_position.effective_leg_1_weight,
-                prior_position.effective_leg_2_weight,
-            ),
-            freeze_post_bankruptcy=False,
-        )
+        if execution_price == "next_open":
+            pairs_accounting = _backtester.simulate_pairs_next_open_positions(
+                leg_1_weights,
+                leg_2_weights,
+                leg_1_changes,
+                leg_2_changes,
+                validation_results["overnight_1_returns"].cast(pl.Float64).to_list(),
+                validation_results["overnight_2_returns"].cast(pl.Float64).to_list(),
+                validation_results["intraday_1_returns"].cast(pl.Float64).to_list(),
+                validation_results["intraday_2_returns"].cast(pl.Float64).to_list(),
+                cost_rate,
+                initial_effective_weights=(
+                    prior_position.effective_leg_1_weight,
+                    prior_position.effective_leg_2_weight,
+                ),
+                signals_already_shifted=True,
+                freeze_post_bankruptcy=False,
+            )
+        else:
+            asset_1_rets = (
+                validation_results["asset_1_returns"].cast(pl.Float64).to_list()
+            )
+            asset_2_rets = (
+                validation_results["asset_2_returns"].cast(pl.Float64).to_list()
+            )
+            pairs_accounting = simulate_pairs_positions(
+                leg_1_weights,
+                leg_2_weights,
+                leg_1_changes,
+                leg_2_changes,
+                asset_1_rets,
+                asset_2_rets,
+                cost_rate,
+                initial_effective_weights=(
+                    prior_position.effective_leg_1_weight,
+                    prior_position.effective_leg_2_weight,
+                ),
+                freeze_post_bankruptcy=False,
+            )
 
         updates: list[pl.Series] = [
             pl.Series(
@@ -1363,6 +1453,8 @@ def _reconcile_fold_transition(
         "transaction_costs",
         "strategy_returns",
     }
+    if execution_price == "next_open":
+        required_columns.update({"overnight_returns", "intraday_returns"})
     missing_columns = required_columns - set(validation_results.columns)
     if missing_columns:
         raise ValueError(
@@ -1372,7 +1464,6 @@ def _reconcile_fold_transition(
 
     signals_list = validation_results["signal"].cast(pl.Float64).to_list()
     pos_changes = validation_results["position_change"].cast(pl.Float64).to_list()
-    asset_rets = validation_results["asset_returns"].cast(pl.Float64).to_list()
 
     pos_changes[0] = _finite_float(signals_list[0]) - prior_position.signal
     prior_effective_weight = (
@@ -1380,14 +1471,27 @@ def _reconcile_fold_transition(
         if prior_position.effective_weight is not None
         else prior_position.signal
     )
-    single_accounting = simulate_single_asset_positions(
-        signals_list,
-        pos_changes,
-        asset_rets,
-        cost_rate,
-        initial_effective_weight=prior_effective_weight,
-        freeze_post_bankruptcy=False,
-    )
+    if execution_price == "next_open":
+        single_accounting = _backtester.simulate_single_asset_next_open_positions(
+            signals_list,
+            pos_changes,
+            validation_results["overnight_returns"].cast(pl.Float64).to_list(),
+            validation_results["intraday_returns"].cast(pl.Float64).to_list(),
+            cost_rate,
+            initial_effective_weight=prior_effective_weight,
+            signals_already_shifted=True,
+            freeze_post_bankruptcy=False,
+        )
+    else:
+        asset_rets = validation_results["asset_returns"].cast(pl.Float64).to_list()
+        single_accounting = simulate_single_asset_positions(
+            signals_list,
+            pos_changes,
+            asset_rets,
+            cost_rate,
+            initial_effective_weight=prior_effective_weight,
+            freeze_post_bankruptcy=False,
+        )
 
     single_updates: list[pl.Series] = [
         pl.Series(
@@ -1484,14 +1588,20 @@ def _optimisation_rank_key(
     return (0, score if score is not None else float("-inf"))
 
 
-def _can_use_cached_grid_search(strategy_type: str, data: pl.DataFrame) -> bool:
+def _can_use_cached_grid_search(
+    strategy_type: str,
+    data: pl.DataFrame,
+    execution_price: str = DEFAULT_EXECUTION_PRICE,
+) -> bool:
     """Return whether grid search can use the cached indicator fast path.
 
     Falls back to ``run_backtest`` whenever tests monkeypatch ``run_backtest``,
-    ``Backtester``, or ``create_strategy``, or when ``data`` is empty.
+    ``Backtester``, or ``create_strategy``, when ``execution_price`` is not
+    ``close``, or when ``data`` is empty.
     """
     return (
-        not data.is_empty()
+        execution_price == DEFAULT_EXECUTION_PRICE
+        and not data.is_empty()
         and run_backtest is _DEFAULT_RUN_BACKTEST
         and Backtester is _DEFAULT_BACKTESTER
         and create_strategy is _DEFAULT_CREATE_STRATEGY
@@ -1550,6 +1660,7 @@ class _CachedGridEvaluator:
         initial_capital: float,
         transaction_cost_bps: float,
         slippage_bps: float,
+        execution_price: str = DEFAULT_EXECUTION_PRICE,
     ) -> "_CachedGridEvaluator | None":
         """Build a cached evaluator, or return None to fall back to uncached.
 
@@ -1560,6 +1671,7 @@ class _CachedGridEvaluator:
             initial_capital: Starting capital for validation parity.
             transaction_cost_bps: Transaction cost in basis points.
             slippage_bps: Slippage in basis points.
+            execution_price: Execution price mode (``close`` or ``next_open``).
 
         Returns:
             A configured ``_CachedGridEvaluator``, or None when uncached
@@ -1569,7 +1681,9 @@ class _CachedGridEvaluator:
             ValueError: If trading assumptions, chronological ``Date`` order,
                 or required pair columns are invalid.
         """
-        if not _can_use_cached_grid_search(strategy_type, data):
+        if not _can_use_cached_grid_search(
+            strategy_type, data, execution_price=execution_price
+        ):
             return None
 
         _validate_trading_assumptions(
@@ -1715,9 +1829,11 @@ def _optimise_strategy_params_for_ranking(
     *,
     optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
     min_trades: int = 0,
+    execution_price: str = DEFAULT_EXECUTION_PRICE,
 ) -> tuple[dict[str, int | float], dict[str, float]]:
     """Run grid search returning winning params and lightweight ranking metrics."""
     validate_optimisation_options(optimisation_metric, min_trades)
+    validate_execution_price(execution_price)
     if optimise_strategy_params is not _DEFAULT_OPTIMISE_STRATEGY_PARAMS:
         extra_kwargs: dict[str, Any] = {}
         if grid_results_callback is not None:
@@ -1726,6 +1842,8 @@ def _optimise_strategy_params_for_ranking(
             extra_kwargs["optimisation_metric"] = optimisation_metric
         if min_trades != 0:
             extra_kwargs["min_trades"] = min_trades
+        if execution_price != DEFAULT_EXECUTION_PRICE:
+            extra_kwargs["execution_price"] = execution_price
         return optimise_strategy_params(
             data,
             strategy_type,
@@ -1748,6 +1866,7 @@ def _optimise_strategy_params_for_ranking(
         initial_capital=initial_capital,
         transaction_cost_bps=transaction_cost_bps,
         slippage_bps=slippage_bps,
+        execution_price=execution_price,
     )
     if evaluator is None:
         return optimise_strategy_params(
@@ -1761,6 +1880,7 @@ def _optimise_strategy_params_for_ranking(
             grid_results_callback=grid_results_callback,
             optimisation_metric=optimisation_metric,
             min_trades=min_trades,
+            execution_price=execution_price,
         )
 
     long_only_solvent = evaluator.is_long_only_solvent()
@@ -1816,18 +1936,27 @@ def _score_single_candidate_for_ranking(
     *,
     optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
     include_trade_events: bool = False,
+    execution_price: str = DEFAULT_EXECUTION_PRICE,
 ) -> dict[str, float]:
     """Score a single fixed-parameter candidate using lightweight metrics."""
     validate_optimisation_options(optimisation_metric)
-    if not _can_use_cached_grid_search(strategy_type, data):
+    validate_execution_price(execution_price)
+    if not _can_use_cached_grid_search(
+        strategy_type, data, execution_price=execution_price
+    ):
+        run_kwargs: dict[str, Any] = {
+            "initial_capital": initial_capital,
+            "transaction_cost_bps": transaction_cost_bps,
+            "slippage_bps": slippage_bps,
+        }
+        if execution_price != DEFAULT_EXECUTION_PRICE:
+            run_kwargs["execution_price"] = execution_price
         _, train_metrics = run_backtest(
             data,
             strategy_type,
             strategy_params,
             tickers,
-            initial_capital=initial_capital,
-            transaction_cost_bps=transaction_cost_bps,
-            slippage_bps=slippage_bps,
+            **run_kwargs,
         )
         return train_metrics
 
@@ -1889,6 +2018,7 @@ def run_walk_forward_optimisation(
     grid_results_callback: GridResultsCallback | None = None,
     optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
     min_trades: int = 0,
+    execution_price: str = DEFAULT_EXECUTION_PRICE,
 ) -> tuple[dict[str, int | float], pl.DataFrame, dict[str, float]]:
     """Run walk-forward optimisation and return stitched OOS results.
 
@@ -1911,12 +2041,14 @@ def run_walk_forward_optimisation(
             strictly in-sample grid evaluation records.
         optimisation_metric: Metric used to rank candidate combinations.
         min_trades: Minimum number of trade events required per candidate.
+        execution_price: Execution price mode (``close`` or ``next_open``).
 
     Returns:
         A tuple containing the final-fold optimal parameters, stitched
         out-of-sample results DataFrame, and stitched performance metrics.
     """
     validate_optimisation_options(optimisation_metric, min_trades)
+    validate_execution_price(execution_price)
     best_params, _, fold_results = walk_forward_optimise(
         data,
         strategy_type,
@@ -1931,6 +2063,7 @@ def run_walk_forward_optimisation(
         grid_results_callback=grid_results_callback,
         optimisation_metric=optimisation_metric,
         min_trades=min_trades,
+        execution_price=execution_price,
     )
     stitched_results, stitched_metrics = stitch_walk_forward_oos_results(
         fold_results,
@@ -1971,6 +2104,7 @@ def run_optimisation(
     grid_results_callback: GridResultsCallback | None = None,
     optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
     min_trades: int = 0,
+    execution_price: str = DEFAULT_EXECUTION_PRICE,
 ) -> tuple[dict[str, Any], dict[str, float]]:
     """Run optimisation for strategy parameters or ticker selection.
 
@@ -2004,6 +2138,7 @@ def run_optimisation(
             in-sample parameter grid evaluation records.
         optimisation_metric: Metric used to rank candidates.
         min_trades: Minimum number of trade events required per candidate.
+        execution_price: Execution price mode (``close`` or ``next_open``).
 
     Returns:
         A tuple containing:
@@ -2011,6 +2146,7 @@ def run_optimisation(
             - Performance metrics for the optimised strategy.
     """
     validate_optimisation_options(optimisation_metric, min_trades)
+    validate_execution_price(execution_price)
     if strategy_type == "Buy and Hold":
         top_companies_loader = (
             get_top_companies
@@ -2018,20 +2154,25 @@ def run_optimisation(
             else get_top_sp500_companies
         )
         top_companies = top_companies_loader(NUM_TOP_COMPANIES_ONE_TICKER)
+        bh_kwargs: dict[str, Any] = {
+            "progress_callback": progress_callback,
+            "status_callback": status_callback,
+            "load_one_ticker": load_one_ticker,
+            "initial_capital": initial_capital,
+            "transaction_cost_bps": transaction_cost_bps,
+            "slippage_bps": slippage_bps,
+            "load_many_tickers": load_many_tickers,
+            "cutoff_callback": cutoff_callback,
+            "optimisation_metric": optimisation_metric,
+            "min_trades": min_trades,
+        }
+        if execution_price != DEFAULT_EXECUTION_PRICE:
+            bh_kwargs["execution_price"] = execution_price
         best_ticker, strategy_params, metrics = optimise_buy_and_hold_ticker(
             top_companies,
             start_date,
             end_date,
-            progress_callback=progress_callback,
-            status_callback=status_callback,
-            load_one_ticker=load_one_ticker,
-            initial_capital=initial_capital,
-            transaction_cost_bps=transaction_cost_bps,
-            slippage_bps=slippage_bps,
-            load_many_tickers=load_many_tickers,
-            cutoff_callback=cutoff_callback,
-            optimisation_metric=optimisation_metric,
-            min_trades=min_trades,
+            **bh_kwargs,
         )
         if status_callback is not None:
             status_callback(f"Best ticker for Buy and Hold: {best_ticker}")
@@ -2049,6 +2190,7 @@ def run_optimisation(
             grid_results_callback=grid_results_callback,
             optimisation_metric=optimisation_metric,
             min_trades=min_trades,
+            execution_price=execution_price,
         )
         if fold_results_callback is not None:
             fold_results_callback(fold_results)
@@ -2076,6 +2218,7 @@ def run_optimisation(
             grid_results_callback=grid_results_callback,
             optimisation_metric=optimisation_metric,
             min_trades=min_trades,
+            execution_price=execution_price,
         )
 
     return strategy_params, metrics
@@ -2156,6 +2299,7 @@ def optimise_buy_and_hold_ticker(
     cutoff_callback: CutoffCallback | None = None,
     optimisation_metric: str = "Total Return",
     min_trades: int = 0,
+    execution_price: str = DEFAULT_EXECUTION_PRICE,
 ) -> tuple[str, dict[str, Any], dict[str, float]]:
     """Optimise ticker selection for the Buy and Hold strategy.
 
@@ -2186,12 +2330,14 @@ def optimise_buy_and_hold_ticker(
         optimisation_metric: Metric used to rank candidates (defaults to
             ``Total Return``).
         min_trades: Minimum number of trade events required per candidate.
+        execution_price: Execution price mode (``close`` or ``next_open``).
 
     Returns:
         A tuple containing the best ticker, strategy parameters, and
         out-of-sample performance metrics.
     """
     validate_optimisation_options(optimisation_metric, min_trades)
+    validate_execution_price(execution_price)
     best_ticker = None
     best_test_data = None
     best_rank: tuple[int, float] | None = None
@@ -2229,14 +2375,15 @@ def optimise_buy_and_hold_ticker(
 
         evaluated_tickers += 1
         try:
-            backtester = Backtester(
-                train_data,
-                BuyAndHoldStrategy({}),
-                initial_capital=initial_capital,
-                transaction_cost_bps=transaction_cost_bps,
-                slippage_bps=slippage_bps,
-                tickers=ticker,
-            )
+            bt_kwargs: dict[str, Any] = {
+                "initial_capital": initial_capital,
+                "transaction_cost_bps": transaction_cost_bps,
+                "slippage_bps": slippage_bps,
+                "tickers": ticker,
+            }
+            if execution_price != DEFAULT_EXECUTION_PRICE:
+                bt_kwargs["execution_price"] = execution_price
+            backtester = Backtester(train_data, BuyAndHoldStrategy({}), **bt_kwargs)
             backtester.run()
             train_metrics = (
                 backtester.get_optimisation_metrics(
@@ -2276,14 +2423,15 @@ def optimise_buy_and_hold_ticker(
     if not best_ticker or best_test_data is None:
         raise ValueError("Buy and Hold optimisation failed")
 
-    backtester = Backtester(
-        best_test_data,
-        BuyAndHoldStrategy({}),
-        initial_capital=initial_capital,
-        transaction_cost_bps=transaction_cost_bps,
-        slippage_bps=slippage_bps,
-        tickers=best_ticker,
-    )
+    eval_bt_kwargs: dict[str, Any] = {
+        "initial_capital": initial_capital,
+        "transaction_cost_bps": transaction_cost_bps,
+        "slippage_bps": slippage_bps,
+        "tickers": best_ticker,
+    }
+    if execution_price != DEFAULT_EXECUTION_PRICE:
+        eval_bt_kwargs["execution_price"] = execution_price
+    backtester = Backtester(best_test_data, BuyAndHoldStrategy({}), **eval_bt_kwargs)
     backtester.run()
     best_test_metrics = backtester.get_performance_metrics()
     if best_test_metrics is None:
@@ -2314,6 +2462,7 @@ def optimise_single_ticker_strategy_ticker(
     cutoff_callback: CutoffCallback | None = None,
     optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
     min_trades: int = 0,
+    execution_price: str = DEFAULT_EXECUTION_PRICE,
 ) -> str:
     """Optimise ticker selection for single-ticker strategies.
 
@@ -2352,6 +2501,7 @@ def optimise_single_ticker_strategy_ticker(
             once computed.
         optimisation_metric: Metric used to rank candidates.
         min_trades: Minimum number of trade events required per candidate.
+        execution_price: Execution price mode (``close`` or ``next_open``).
 
     Returns:
         The best ticker.
@@ -2361,6 +2511,7 @@ def optimise_single_ticker_strategy_ticker(
             options are invalid, or no candidate qualifies.
     """
     validate_optimisation_options(optimisation_metric, min_trades)
+    validate_execution_price(execution_price)
     valid_combinations = _valid_parameter_combinations(strategy_type, strategy_params)
     if not valid_combinations:
         raise ValueError(f"No valid parameter combinations for {strategy_type}")
@@ -2424,6 +2575,7 @@ def optimise_single_ticker_strategy_ticker(
                     slippage_bps=slippage_bps,
                     optimisation_metric=optimisation_metric,
                     min_trades=min_trades,
+                    execution_price=execution_price,
                 )
             else:
                 train_metrics = _score_single_candidate_for_ranking(
@@ -2436,6 +2588,7 @@ def optimise_single_ticker_strategy_ticker(
                     slippage_bps=slippage_bps,
                     optimisation_metric=optimisation_metric,
                     include_trade_events=min_trades > 0,
+                    execution_price=execution_price,
                 )
         except ValueError:
             continue
@@ -2482,6 +2635,7 @@ def optimise_strategy_params(
     *,
     optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
     min_trades: int = 0,
+    execution_price: str = DEFAULT_EXECUTION_PRICE,
 ) -> tuple[dict[str, int | float], dict[str, float]]:
     """Optimise strategy parameters across all valid grid combinations.
 
@@ -2508,11 +2662,13 @@ def optimise_strategy_params(
             in-sample combination.
         optimisation_metric: Metric used to rank candidate combinations.
         min_trades: Minimum number of trade events required per candidate.
+        execution_price: Execution price mode (``close`` or ``next_open``).
 
     Returns:
         A tuple containing the best parameters and their performance metrics.
     """
     validate_optimisation_options(optimisation_metric, min_trades)
+    validate_execution_price(execution_price)
     best_params = None
     best_metrics = None
     best_rank: tuple[int, float] | None = None
@@ -2548,6 +2704,7 @@ def optimise_strategy_params(
         initial_capital=initial_capital,
         transaction_cost_bps=transaction_cost_bps,
         slippage_bps=slippage_bps,
+        execution_price=execution_price,
     )
     if evaluator is not None:
         long_only_solvent = evaluator.is_long_only_solvent()
@@ -2615,6 +2772,14 @@ def optimise_strategy_params(
         )
         return best_params, best_metrics
 
+    run_kwargs: dict[str, Any] = {
+        "initial_capital": initial_capital,
+        "transaction_cost_bps": transaction_cost_bps,
+        "slippage_bps": slippage_bps,
+    }
+    if execution_price != DEFAULT_EXECUTION_PRICE:
+        run_kwargs["execution_price"] = execution_price
+
     for i, current_params in enumerate(param_combinations):
         if progress_callback is not None:
             progress_callback(
@@ -2628,9 +2793,7 @@ def optimise_strategy_params(
             strategy_type,
             current_params,
             tickers,
-            initial_capital=initial_capital,
-            transaction_cost_bps=transaction_cost_bps,
-            slippage_bps=slippage_bps,
+            **run_kwargs,
         )
         if grid_results is not None:
             grid_results.append(
@@ -2666,9 +2829,7 @@ def optimise_strategy_params(
             strategy_type,
             best_params,
             tickers,
-            initial_capital=initial_capital,
-            transaction_cost_bps=transaction_cost_bps,
-            slippage_bps=slippage_bps,
+            **run_kwargs,
         )
         return best_params, test_metrics
 
@@ -2702,6 +2863,7 @@ def optimise_pairs_trading_tickers(
     grid_results_callback: GridResultsCallback | None = None,
     optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
     min_trades: int = 0,
+    execution_price: str = DEFAULT_EXECUTION_PRICE,
 ) -> tuple[tuple[str, str], dict[str, Any], dict[str, float]]:
     """Optimise ticker pair selection and parameters for pairs trading.
 
@@ -2743,12 +2905,14 @@ def optimise_pairs_trading_tickers(
         optimisation_metric: Metric used to rank candidate pairs and parameter
             combinations.
         min_trades: Minimum number of trade events required per candidate.
+        execution_price: Execution price mode (``close`` or ``next_open``).
 
     Returns:
         A tuple containing the best ticker pair, best parameters, and best
         metrics.
     """
     validate_optimisation_options(optimisation_metric, min_trades)
+    validate_execution_price(execution_price)
     best_pair = None
     best_params = None
     best_context_data = None
@@ -2884,6 +3048,7 @@ def optimise_pairs_trading_tickers(
                     ),
                     optimisation_metric=optimisation_metric,
                     min_trades=min_trades,
+                    execution_price=execution_price,
                 )
             except ValueError:
                 end_time = time.time()
@@ -2903,6 +3068,7 @@ def optimise_pairs_trading_tickers(
                     slippage_bps=slippage_bps,
                     optimisation_metric=optimisation_metric,
                     include_trade_events=min_trades > 0,
+                    execution_price=execution_price,
                 )
             except ValueError:
                 end_time = time.time()
@@ -2964,15 +3130,20 @@ def optimise_pairs_trading_tickers(
     if grid_results_callback is not None and best_grid_results is not None:
         grid_results_callback(best_grid_results)
 
+    val_kwargs: dict[str, Any] = {
+        "initial_capital": initial_capital,
+        "transaction_cost_bps": transaction_cost_bps,
+        "slippage_bps": slippage_bps,
+    }
+    if execution_price != DEFAULT_EXECUTION_PRICE:
+        val_kwargs["execution_price"] = execution_price
     _, best_metrics = evaluate_validation_period(
         best_context_data,
         best_test_data,
         "Pairs Trading",
         best_params,
         list(best_pair),
-        initial_capital=initial_capital,
-        transaction_cost_bps=transaction_cost_bps,
-        slippage_bps=slippage_bps,
+        **val_kwargs,
     )
 
     return best_pair, best_params, best_metrics
@@ -3069,6 +3240,7 @@ def walk_forward_optimise(
     grid_results_callback: GridResultsCallback | None = None,
     optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
     min_trades: int = 0,
+    execution_price: str = DEFAULT_EXECUTION_PRICE,
 ) -> tuple[dict[str, int | float], dict[str, float], list[dict[str, Any]]]:
     """Optimise strategy parameters using walk-forward validation.
 
@@ -3101,6 +3273,7 @@ def walk_forward_optimise(
             evaluation records.
         optimisation_metric: Metric used to rank candidate combinations.
         min_trades: Minimum number of trade events required per candidate.
+        execution_price: Execution price mode (``close`` or ``next_open``).
 
     Returns:
         A tuple containing:
@@ -3109,6 +3282,7 @@ def walk_forward_optimise(
             - Per-fold results with params, oos_metrics, and oos_results.
     """
     validate_optimisation_options(optimisation_metric, min_trades)
+    validate_execution_price(execution_price)
     n_rows = len(data)
     segment_size = n_rows // (n_folds + 1)
     if segment_size < 2:
@@ -3147,7 +3321,15 @@ def walk_forward_optimise(
         initial_capital=initial_capital,
         transaction_cost_bps=transaction_cost_bps,
         slippage_bps=slippage_bps,
+        execution_price=execution_price,
     )
+    run_kwargs: dict[str, Any] = {
+        "initial_capital": initial_capital,
+        "transaction_cost_bps": transaction_cost_bps,
+        "slippage_bps": slippage_bps,
+    }
+    if execution_price != DEFAULT_EXECUTION_PRICE:
+        run_kwargs["execution_price"] = execution_price
 
     for fold in range(n_folds):
         train_end = segment_size * (fold + 1)
@@ -3190,9 +3372,7 @@ def walk_forward_optimise(
                     strategy_type,
                     current_params,
                     tickers,
-                    initial_capital=initial_capital,
-                    transaction_cost_bps=transaction_cost_bps,
-                    slippage_bps=slippage_bps,
+                    **run_kwargs,
                 )
             if fold_grid_results is not None:
                 fold_grid_results.append(
@@ -3225,10 +3405,8 @@ def walk_forward_optimise(
             strategy_type,
             best_params,
             tickers,
-            initial_capital=initial_capital,
-            transaction_cost_bps=transaction_cost_bps,
-            slippage_bps=slippage_bps,
             prior_position=prior_position,
+            **run_kwargs,
         )
         prior_position = _extract_closing_position(oos_results)
 
@@ -3356,6 +3534,7 @@ def run_backtest(
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
     *,
     freeze_post_bankruptcy: bool = True,
+    execution_price: str = DEFAULT_EXECUTION_PRICE,
 ) -> tuple[pl.DataFrame, dict]:
     """Execute a backtest using the selected strategy and trading assumptions.
 
@@ -3369,20 +3548,23 @@ def run_backtest(
         slippage_bps: Slippage per trade in basis points.
         freeze_post_bankruptcy: Whether to freeze activity strictly after
             cumulative equity hits zero.
+        execution_price: Execution price mode (``close`` or ``next_open``).
 
     Returns:
         A tuple containing the backtest results DataFrame and performance
         metrics.
     """
+    validate_execution_price(execution_price)
     strategy = create_strategy(strategy_type, strategy_params)
-    backtester = Backtester(
-        data,
-        strategy,
-        initial_capital=initial_capital,
-        transaction_cost_bps=transaction_cost_bps,
-        slippage_bps=slippage_bps,
-        tickers=tickers,
-    )
+    bt_kwargs: dict[str, Any] = {
+        "initial_capital": initial_capital,
+        "transaction_cost_bps": transaction_cost_bps,
+        "slippage_bps": slippage_bps,
+        "tickers": tickers,
+    }
+    if execution_price != DEFAULT_EXECUTION_PRICE:
+        bt_kwargs["execution_price"] = execution_price
+    backtester = Backtester(data, strategy, **bt_kwargs)
     results = backtester.run(freeze_post_bankruptcy=freeze_post_bankruptcy)
     metrics = backtester.get_performance_metrics()
     if metrics is None:
