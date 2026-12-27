@@ -146,6 +146,7 @@ def test_get_sidebar_inputs_separates_dynamic_controls_and_form_fields(
         "Initial Capital ($)",
         "Transaction Cost (bps)",
         "Slippage (bps)",
+        "Benchmark Ticker",
         "Run Backtest",
     ]
     assert harness.number_input_defaults == {
@@ -154,6 +155,7 @@ def test_get_sidebar_inputs_separates_dynamic_controls_and_form_fields(
         "Slippage (bps)": DEFAULT_SLIPPAGE_BPS,
     }
     assert config.ticker == "AAPL"
+    assert config.benchmark_ticker == "SPY"
     assert config.strategy_params == {"short_window": 20, "long_window": 50}
     assert config.initial_capital == 250_000.0
     assert config.transaction_cost_bps == 12.5
@@ -333,3 +335,24 @@ def test_apptest_date_inputs_survive_midnight_utc_rollover(monkeypatch) -> None:
 
     assert app_test.session_state["last_config"].start_date == chosen_start
     assert app_test.session_state["last_config"].end_date == chosen_end
+
+
+def test_get_sidebar_inputs_normalises_benchmark_ticker_and_blank_fallback(
+    monkeypatch,
+) -> None:
+    """Verify Benchmark Ticker strips/uppercases and defaults to SPY when blank."""
+    custom_harness = _FakeStreamlitHarness(
+        strategy_type="Buy and Hold",
+        text_inputs={"Benchmark Ticker": "  qqq \t"},
+    )
+    monkeypatch.setattr(streamlit_ui, "st", custom_harness)
+    custom_config, _ = streamlit_ui.get_sidebar_inputs()
+    assert custom_config.benchmark_ticker == "QQQ"
+
+    blank_harness = _FakeStreamlitHarness(
+        strategy_type="Buy and Hold",
+        text_inputs={"Benchmark Ticker": "   "},
+    )
+    monkeypatch.setattr(streamlit_ui, "st", blank_harness)
+    blank_config, _ = streamlit_ui.get_sidebar_inputs()
+    assert blank_config.benchmark_ticker == "SPY"

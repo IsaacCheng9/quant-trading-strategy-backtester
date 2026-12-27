@@ -6,6 +6,7 @@ from typing import Any
 
 import streamlit as st
 
+from quant_trading_strategy_backtester.benchmark import BENCHMARK_TICKER
 from quant_trading_strategy_backtester.strategies.base import TRADING_STRATEGIES
 from quant_trading_strategy_backtester.utils import (
     DEFAULT_INITIAL_CAPITAL,
@@ -42,6 +43,7 @@ class BacktestConfig:
     initial_capital: float = DEFAULT_INITIAL_CAPITAL
     transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS
+    benchmark_ticker: str = BENCHMARK_TICKER
 
 
 def _render_auto_select_checkbox(strategy_type: str) -> bool:
@@ -191,6 +193,10 @@ def get_sidebar_inputs() -> tuple[BacktestConfig, bool]:
         initial_capital, transaction_cost_bps, slippage_bps = get_trading_assumptions(
             container=st
         )
+        raw_benchmark_ticker = (
+            st.text_input("Benchmark Ticker", value=BENCHMARK_TICKER).strip().upper()
+        )
+        benchmark_ticker = raw_benchmark_ticker or BENCHMARK_TICKER
         submitted = st.form_submit_button("Run Backtest")
 
     config = BacktestConfig(
@@ -205,6 +211,7 @@ def get_sidebar_inputs() -> tuple[BacktestConfig, bool]:
         initial_capital=initial_capital,
         transaction_cost_bps=transaction_cost_bps,
         slippage_bps=slippage_bps,
+        benchmark_ticker=benchmark_ticker,
     )
     return config, submitted
 

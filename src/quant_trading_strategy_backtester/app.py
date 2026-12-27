@@ -24,12 +24,19 @@ from pathlib import Path
 from typing import Any, TypedDict, cast
 from urllib.parse import urlparse
 
+import numpy as np
 import polars as pl
 import streamlit as st
 
+from quant_trading_strategy_backtester.backtester import (
+    TRADING_DAYS_PER_YEAR,
+    build_trade_ledger,
+    calculate_round_trip_trade_analytics,
+)
 from quant_trading_strategy_backtester.benchmark import (
     BENCHMARK_TICKER,
     calculate_benchmark_relative_metrics,
+    calculate_deflated_sharpe_ratio,
 )
 from quant_trading_strategy_backtester.cointegration import evaluate_cointegration
 from quant_trading_strategy_backtester.data import (
@@ -89,11 +96,14 @@ from quant_trading_strategy_backtester.visualisation import (
     display_benchmark_metrics,
     display_performance_metrics,
     display_returns_by_month,
+    display_trade_analytics,
     display_trade_ledger,
     display_walk_forward_results,
     plot_equity_curve,
     plot_pairs_spread,
+    plot_parameter_sensitivity_heatmap,
     plot_strategy_returns,
+    plot_underwater_drawdown,
 )
 
 HISTORICAL_RESULTS_LIMIT = 25
@@ -109,6 +119,12 @@ _ACTIVE_UI_LOG: ContextVar[list[tuple[str, Any]] | None] = ContextVar(
 )
 _ACTIVE_PAIR_BATCH_CAPTURE: ContextVar[list[pl.DataFrame] | None] = ContextVar(
     "_ACTIVE_PAIR_BATCH_CAPTURE", default=None
+)
+_ACTIVE_BENCHMARK_DATA_CAPTURE: ContextVar[list[pl.DataFrame] | None] = ContextVar(
+    "_ACTIVE_BENCHMARK_DATA_CAPTURE", default=None
+)
+_ACTIVE_GRID_RESULTS_CAPTURE: ContextVar[list[list[dict[str, Any]]] | None] = (
+    ContextVar("_ACTIVE_GRID_RESULTS_CAPTURE", default=None)
 )
 
 
@@ -153,9 +169,20 @@ class _BacktestRunBundle(TypedDict):
     results: pl.DataFrame
     metrics: dict[str, float]
     company_display: str
+    benchmark_ticker: str
+    benchmark_data: pl.DataFrame | None
     benchmark_metrics: dict[str, float] | None
     benchmark_warning: str | None
+    trade_analytics: dict[str, float] | None
+    grid_results: list[dict[str, Any]] | None
+    deflated_sharpe: float | None
     ui_events: tuple[tuple[str, Any], ...]
+
+
+def _normalise_benchmark_ticker(ticker: str | None) -> str:
+    """Strip and uppercase benchmark ticker, defaulting to BENCHMARK_TICKER."""
+    cleaned = (ticker or "").strip().upper()
+    return cleaned or BENCHMARK_TICKER
 
 
 def _record_ui_event(kind: str, payload: Any) -> None:
@@ -770,6 +797,11 @@ def _run_optimisation_with_ui(
     st.info("Optimising strategy. This may take a while...")
     start_time = time.time()
 
+    captured_grid_results = _ACTIVE_GRID_RESULTS_CAPTURE.get()
+    grid_results_callback = (
+        captured_grid_results.append if captured_grid_results is not None else None
+    )
+
     with _streamlit_progress() as progress_callback:
         optimised_params, metrics = run_optimisation(
             data,
@@ -788,6 +820,7 @@ def _run_optimisation_with_ui(
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
             cutoff_date=cutoff_date,
+            grid_results_callback=grid_results_callback,
         )
 
     duration = time.time() - start_time
@@ -811,6 +844,11 @@ def _run_walk_forward_optimisation_with_ui(
     st.info("Optimising strategy. This may take a while...")
     start_time = time.time()
 
+    captured_grid_results = _ACTIVE_GRID_RESULTS_CAPTURE.get()
+    grid_results_callback = (
+        captured_grid_results.append if captured_grid_results is not None else None
+    )
+
     with _streamlit_progress() as progress_callback:
         best_params, stitched_results, stitched_metrics = run_walk_forward_optimisation(
             data,
@@ -824,6 +862,7 @@ def _run_walk_forward_optimisation_with_ui(
             initial_capital=initial_capital,
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
+            grid_results_callback=grid_results_callback,
         )
 
     duration = time.time() - start_time
@@ -1059,19 +1098,22 @@ def _compute_benchmark_comparison(
     results: pl.DataFrame,
     backtest_data: pl.DataFrame,
     full_data: pl.DataFrame | None = None,
+    benchmark_ticker: str = BENCHMARK_TICKER,
 ) -> tuple[dict[str, float] | None, str | None]:
-    """Compute strategy metrics relative to the default benchmark.
+    """Compute strategy metrics relative to the configured benchmark ticker.
 
     Args:
         results: Backtest results for the displayed period.
         backtest_data: Price data for the displayed period.
         full_data: Optional full historical price data used to locate the
             trading date immediately before a validation slice.
+        benchmark_ticker: Benchmark ticker symbol (defaults to SPY).
 
     Returns:
         A tuple of (benchmark_metrics, benchmark_warning) where at most one
         entry is populated.
     """
+    resolved_benchmark = _normalise_benchmark_ticker(benchmark_ticker)
     prior_date = (
         _get_prior_date(full_data, backtest_data) if full_data is not None else None
     )
@@ -1085,13 +1127,13 @@ def _compute_benchmark_comparison(
                 "Benchmark comparison unavailable: requires at least two trading days.",
             )
         benchmark_data = _cached_load_yfinance_data_one_ticker(
-            BENCHMARK_TICKER, benchmark_start_date, benchmark_end_date
+            resolved_benchmark, benchmark_start_date, benchmark_end_date
         )
         if not _has_valid_one_ticker_frame(benchmark_data):
             return (
                 None,
                 "Benchmark comparison unavailable: no benchmark data "
-                f"for {BENCHMARK_TICKER}.",
+                f"for {resolved_benchmark}.",
             )
         benchmark_metrics = calculate_benchmark_relative_metrics(
             results, benchmark_data, prior_date=prior_date
@@ -1103,8 +1145,12 @@ def _compute_benchmark_comparison(
         return (
             None,
             "Benchmark comparison unavailable: no overlapping benchmark data "
-            f"for {BENCHMARK_TICKER}.",
+            f"for {resolved_benchmark}.",
         )
+
+    captured_benchmark = _ACTIVE_BENCHMARK_DATA_CAPTURE.get()
+    if captured_benchmark is not None:
+        captured_benchmark.append(benchmark_data)
 
     return benchmark_metrics, None
 
@@ -1112,32 +1158,157 @@ def _compute_benchmark_comparison(
 def _render_benchmark_comparison(
     benchmark_metrics: dict[str, float] | None,
     benchmark_warning: str | None,
+    benchmark_ticker: str = BENCHMARK_TICKER,
 ) -> None:
     """Render precomputed benchmark metrics or warning without recalculating."""
     if benchmark_warning is not None:
         st.warning(benchmark_warning)
         return
     if benchmark_metrics is not None:
-        display_benchmark_metrics(benchmark_metrics, BENCHMARK_TICKER)
+        display_benchmark_metrics(
+            benchmark_metrics, _normalise_benchmark_ticker(benchmark_ticker)
+        )
 
 
 def _display_benchmark_comparison(
     results: pl.DataFrame,
     backtest_data: pl.DataFrame,
     full_data: pl.DataFrame | None = None,
+    benchmark_ticker: str = BENCHMARK_TICKER,
 ) -> None:
-    """Display strategy metrics relative to the default benchmark.
+    """Display strategy metrics relative to the configured benchmark ticker.
 
     Args:
         results: Backtest results for the displayed period.
         backtest_data: Price data for the displayed period.
         full_data: Optional full historical price data used to locate the
             trading date immediately before a validation slice.
+        benchmark_ticker: Benchmark ticker symbol (defaults to SPY).
     """
+    resolved_benchmark = _normalise_benchmark_ticker(benchmark_ticker)
     benchmark_metrics, benchmark_warning = _compute_benchmark_comparison(
-        results, backtest_data, full_data=full_data
+        results,
+        backtest_data,
+        full_data=full_data,
+        benchmark_ticker=resolved_benchmark,
     )
-    _render_benchmark_comparison(benchmark_metrics, benchmark_warning)
+    _render_benchmark_comparison(
+        benchmark_metrics, benchmark_warning, benchmark_ticker=resolved_benchmark
+    )
+
+
+def _compute_deflated_sharpe_from_results(
+    results: pl.DataFrame,
+    grid_results: list[dict[str, Any]] | None,
+    *,
+    include_initial_period: bool,
+) -> float | None:
+    """Compute Deflated Sharpe Ratio from displayed returns and grid trials."""
+    if (
+        not grid_results
+        or len(grid_results) <= 1
+        or results.is_empty()
+        or "strategy_returns" not in results.columns
+    ):
+        return None
+
+    strat_returns = results["strategy_returns"].cast(pl.Float64)
+    if "cumulative_returns" in results.columns:
+        dead = (
+            (results["cumulative_returns"].cast(pl.Float64) <= 0.0)
+            .fill_null(False)
+            .cum_max()
+            .shift(1, fill_value=False)
+        )
+        effective_df = pl.DataFrame({"ret": strat_returns, "dead": dead}).select(
+            pl.when(~pl.col("dead"))
+            .then(pl.col("ret").clip(lower_bound=-1.0))
+            .otherwise(0.0)
+            .alias("ret")
+        )
+        effective = effective_df["ret"]
+    else:
+        effective = strat_returns.clip(lower_bound=-1.0)
+
+    period_returns = effective if include_initial_period else effective.slice(1)
+    returns_array = (
+        period_returns.fill_null(float("nan")).to_numpy().astype(np.float64, copy=False)
+    )
+
+    finite_grid_sharpes = [
+        float(row["Sharpe Ratio"])
+        for row in grid_results
+        if row.get("Sharpe Ratio") is not None
+        and math.isfinite(float(row["Sharpe Ratio"]))
+    ]
+    sharpe_variance = (
+        float(np.var(finite_grid_sharpes, ddof=1)) / TRADING_DAYS_PER_YEAR
+        if len(finite_grid_sharpes) >= 2
+        else None
+    )
+    return calculate_deflated_sharpe_ratio(
+        returns_array,
+        n_trials=len(grid_results),
+        annualisation_factor=float(TRADING_DAYS_PER_YEAR),
+        sharpe_variance=sharpe_variance,
+    )
+
+
+def _render_parameter_sensitivity_diagnostics(
+    grid_results: list[dict[str, Any]] | None,
+    deflated_sharpe: float | None,
+    strategy_type: str,
+    best_params: Mapping[str, Any],
+) -> None:
+    """Render Deflated Sharpe Ratio and parameter sensitivity heatmap."""
+    if not grid_results or len(grid_results) <= 1:
+        return
+
+    st.subheader("Parameter Sensitivity & Overfitting Diagnostics")
+    dsr_col, trials_col = st.columns(2)
+    dsr_text = (
+        f"{deflated_sharpe:.2%}"
+        if deflated_sharpe is not None and math.isfinite(deflated_sharpe)
+        else "N/A"
+    )
+    dsr_col.metric("Deflated Sharpe Ratio", dsr_text)
+    trials_col.metric("Evaluated Parameter Trials", f"{len(grid_results)}")
+
+    heatmap_fig = plot_parameter_sensitivity_heatmap(
+        grid_results,
+        strategy_type=strategy_type,
+        metric="Sharpe Ratio",
+        best_params=best_params,
+    )
+    if heatmap_fig is not None:
+        st.plotly_chart(heatmap_fig)
+
+
+def _render_csv_exports(results: pl.DataFrame) -> None:
+    """Render CSV download buttons for backtest results and trade ledger."""
+    if results.is_empty():
+        return
+
+    st.subheader("Export Data")
+    results_col, ledger_col = st.columns(2)
+    results_csv = results.write_csv().encode("utf-8")
+    results_col.download_button(
+        label="Download Backtest Results (CSV)",
+        data=results_csv,
+        file_name="backtest_results.csv",
+        mime="text/csv",
+    )
+    try:
+        ledger = build_trade_ledger(results)
+    except ValueError:
+        return
+    ledger_csv = ledger.write_csv().encode("utf-8")
+    ledger_col.download_button(
+        label="Download Trade Ledger (CSV)",
+        data=ledger_csv,
+        file_name="trade_ledger.csv",
+        mime="text/csv",
+    )
 
 
 # Trading strategy preparation functions
@@ -1436,6 +1607,12 @@ def prepare_pairs_trading_strategy_with_optimisation(
 
     # Optimise ticker pair selection and strategy parameters.
     captured_pair_batches: list[pl.DataFrame] = []
+    captured_grid_results = _ACTIVE_GRID_RESULTS_CAPTURE.get()
+    grid_results_callback = (
+        captured_grid_results.append
+        if optimise and captured_grid_results is not None
+        else None
+    )
     pair_batch_token = _ACTIVE_PAIR_BATCH_CAPTURE.set(captured_pair_batches)
     try:
         with _failed_company_lookup_scope(), _streamlit_progress() as progress_callback:
@@ -1453,6 +1630,7 @@ def prepare_pairs_trading_strategy_with_optimisation(
                 transaction_cost_bps=transaction_cost_bps,
                 slippage_bps=slippage_bps,
                 cutoff_callback=_capture_cutoff,
+                grid_results_callback=grid_results_callback,
             )
     finally:
         _ACTIVE_PAIR_BATCH_CAPTURE.reset(pair_batch_token)
@@ -1804,6 +1982,7 @@ def _build_config_key(config: BacktestConfig) -> str:
         "initial_capital": config.initial_capital,
         "transaction_cost_bps": config.transaction_cost_bps,
         "slippage_bps": config.slippage_bps,
+        "benchmark_ticker": _normalise_benchmark_ticker(config.benchmark_ticker),
     }
     return json.dumps(payload, sort_keys=True, default=str)
 
@@ -2024,9 +2203,14 @@ def _execute_active_config(
     initial_capital = active_config.initial_capital
     transaction_cost_bps = active_config.transaction_cost_bps
     slippage_bps = active_config.slippage_bps
+    benchmark_ticker = _normalise_benchmark_ticker(active_config.benchmark_ticker)
 
     ui_events: list[tuple[str, Any]] = []
+    captured_grid_results: list[list[dict[str, Any]]] = []
+    captured_benchmark_data: list[pl.DataFrame] = []
     log_token = _ACTIVE_UI_LOG.set(ui_events)
+    grid_token = _ACTIVE_GRID_RESULTS_CAPTURE.set(captured_grid_results)
+    benchmark_token = _ACTIVE_BENCHMARK_DATA_CAPTURE.set(captured_benchmark_data)
     failed_lookups_token = _ACTIVE_FAILED_COMPANY_LOOKUPS.set(
         _FailedCompanyLookupScope()
     )
@@ -2196,8 +2380,45 @@ def _execute_active_config(
             or (use_validation_data and strategy_type != "Buy and Hold")
             else None
         )
-        benchmark_metrics, benchmark_warning = _compute_benchmark_comparison(
-            results, backtest_data, full_data=benchmark_full_data
+        if benchmark_ticker == BENCHMARK_TICKER:
+            benchmark_metrics, benchmark_warning = _compute_benchmark_comparison(
+                results, backtest_data, full_data=benchmark_full_data
+            )
+        else:
+            benchmark_metrics, benchmark_warning = _compute_benchmark_comparison(
+                results,
+                backtest_data,
+                full_data=benchmark_full_data,
+                benchmark_ticker=benchmark_ticker,
+            )
+
+        benchmark_data = (
+            captured_benchmark_data[-1] if captured_benchmark_data else None
+        )
+        trade_analytics: dict[str, float] | None = (
+            calculate_round_trip_trade_analytics(
+                results, initial_capital=initial_capital
+            )
+            if not results.is_empty()
+            and {"signal", "equity_curve", "cumulative_returns"}.issubset(
+                results.columns
+            )
+            else None
+        )
+        grid_results: list[dict[str, Any]] | None = (
+            captured_grid_results[-1] if optimise and captured_grid_results else None
+        )
+        include_initial_period = walk_forward_oos is not None or (
+            use_validation_data and strategy_type != "Buy and Hold"
+        )
+        deflated_sharpe = (
+            _compute_deflated_sharpe_from_results(
+                results,
+                grid_results,
+                include_initial_period=include_initial_period,
+            )
+            if optimise
+            else None
         )
 
         return {
@@ -2210,12 +2431,19 @@ def _execute_active_config(
             "results": results,
             "metrics": metrics,
             "company_display": company_display,
+            "benchmark_ticker": benchmark_ticker,
+            "benchmark_data": benchmark_data,
             "benchmark_metrics": benchmark_metrics,
             "benchmark_warning": benchmark_warning,
+            "trade_analytics": trade_analytics,
+            "grid_results": grid_results,
+            "deflated_sharpe": deflated_sharpe,
             "ui_events": tuple(ui_events),
         }
     finally:
         _ACTIVE_FAILED_COMPANY_LOOKUPS.reset(failed_lookups_token)
+        _ACTIVE_BENCHMARK_DATA_CAPTURE.reset(benchmark_token)
+        _ACTIVE_GRID_RESULTS_CAPTURE.reset(grid_token)
         _ACTIVE_UI_LOG.reset(log_token)
 
 
@@ -2362,16 +2590,41 @@ def main() -> None:
         )
 
     display_performance_metrics(metrics, company_display)
+    trade_analytics = bundle["trade_analytics"]
+    if trade_analytics is not None:
+        display_trade_analytics(trade_analytics)
+    benchmark_ticker = bundle["benchmark_ticker"]
+    benchmark_data = bundle["benchmark_data"]
     _render_benchmark_comparison(
         bundle["benchmark_metrics"],
         bundle["benchmark_warning"],
+        benchmark_ticker=benchmark_ticker,
     )
     plot_equity_curve(
         results,
         ticker_display,
         company_display,
         is_pairs=strategy_type == "Pairs Trading",
+        benchmark_data=benchmark_data,
+        benchmark_ticker=benchmark_ticker,
+        initial_capital=initial_capital,
     )
+    if not results.is_empty() and {"Date", "equity_curve"}.issubset(results.columns):
+        st.subheader("Underwater Drawdown")
+        st.plotly_chart(
+            plot_underwater_drawdown(
+                results,
+                initial_capital=initial_capital,
+                ticker_label=ticker_display,
+            )
+        )
+    if optimise:
+        _render_parameter_sensitivity_diagnostics(
+            bundle["grid_results"],
+            bundle["deflated_sharpe"],
+            strategy_type,
+            strategy_params,
+        )
     if strategy_type == "Pairs Trading":
         plot_pairs_spread(
             results,
@@ -2383,6 +2636,7 @@ def main() -> None:
     plot_strategy_returns(results, ticker_display, company_display)
     display_returns_by_month(results)
     display_trade_ledger(results)
+    _render_csv_exports(results)
 
     # Display the raw data from Yahoo Finance for the backtest period
     st.header(f"Raw Data for {company_display}")
