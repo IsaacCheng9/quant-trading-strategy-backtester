@@ -18,6 +18,7 @@ from quant_trading_strategy_backtester.backtester import (
     _calculate_calmar_ratio,
     _can_use_vectorised_long_only,
     build_trade_ledger,
+    calculate_round_trip_trade_analytics,
     freeze_post_bankruptcy_results,
     precompute_pairs_asset_returns,
     precompute_single_asset_returns,
@@ -3739,3 +3740,288 @@ def test_fast_signal_scorers_handle_none_warmup_entries_with_backtester_parity()
         np.array([float("nan"), 0.10, -1.0], dtype=np.float64)
     )
     assert terminal_wipeout_after_null["Total Return"] == pytest.approx(-1.0)
+
+
+def test_round_trip_trade_analytics_empty_flat_and_validation() -> None:
+    """Verify empty, flat, pre-run, and invalid-schema trade analytics cases."""
+    empty = pl.DataFrame(
+        schema={
+            "signal": pl.Float64,
+            "equity_curve": pl.Float64,
+            "cumulative_returns": pl.Float64,
+        }
+    )
+    empty_stats = calculate_round_trip_trade_analytics(empty)
+    assert empty_stats["Closed Trades"] == 0.0
+    for key in (
+        "Win Rate",
+        "Profit Factor",
+        "Average Win",
+        "Average Loss",
+        "Median Holding Period (Bars)",
+    ):
+        assert math.isnan(empty_stats[key])
+
+    with pytest.raises(ValueError, match="Round-trip trade analytics require"):
+        calculate_round_trip_trade_analytics(pl.DataFrame({"signal": [1.0, 0.0]}))
+
+    dates = [datetime.date(2024, 1, d) for d in range(1, 6)]
+    data = pl.DataFrame({"Date": dates, "Close": [100.0, 102.0, 101.0, 103.0, 105.0]})
+    bt = Backtester(
+        data,
+        MockHoldingStrategy({"signals": [0.0, 0.0, 0.0, 0.0, 0.0]}),
+        transaction_cost_bps=10.0,
+        slippage_bps=0.0,
+    )
+    assert bt.get_trade_analytics() is None
+    bt.run()
+    flat_stats = bt.get_trade_analytics()
+    assert flat_stats is not None
+    assert flat_stats["Closed Trades"] == 0.0
+    assert math.isnan(flat_stats["Win Rate"])
+    assert math.isnan(flat_stats["Profit Factor"])
+
+
+def test_round_trip_trade_analytics_single_trade_and_cost_inclusion() -> None:
+    """Verify entry and exit transaction costs are both captured in trade PnL."""
+    dates = [datetime.date(2024, 1, d) for d in range(1, 5)]
+    # Zero price move with 10 bps cost on both entry and exit -> ~ -20 bps.
+    flat_price_df = pl.DataFrame({"Date": dates, "Close": [100.0, 100.0, 100.0, 100.0]})
+    bt_delayed = Backtester(
+        flat_price_df,
+        MockHoldingStrategy({"signals": [0.0, 1.0, 1.0, 0.0]}),
+        initial_capital=10_000.0,
+        transaction_cost_bps=10.0,
+        slippage_bps=0.0,
+    )
+    bt_delayed.run()
+    delayed_stats = bt_delayed.get_trade_analytics()
+    assert delayed_stats is not None
+    expected_zero_move_return = (1.0 - 0.001) * (1.0 - 0.001) - 1.0
+    assert delayed_stats["Closed Trades"] == 1.0
+    assert delayed_stats["Win Rate"] == 0.0
+    assert delayed_stats["Profit Factor"] == 0.0
+    assert math.isnan(delayed_stats["Average Win"])
+    assert delayed_stats["Average Loss"] == pytest.approx(expected_zero_move_return)
+    assert delayed_stats["Median Holding Period (Bars)"] == 2.0
+
+    # Bar-0 entry with explicit bar-0 position_change captures both entry and
+    # exit costs, whether initial_capital is passed or inferred from results.
+    class BarZeroEntryStrategy(BaseStrategy):
+        def __init__(self, params: dict[str, Any]) -> None:
+            super().__init__(params)
+
+        def generate_signals(self, data: pl.DataFrame) -> pl.DataFrame:
+            return data.select(
+                [
+                    pl.col("Date"),
+                    pl.Series("signal", [1.0, 1.0, 0.0, 0.0], dtype=pl.Float64),
+                    pl.Series(
+                        "position_change", [1.0, 0.0, -1.0, 0.0], dtype=pl.Float64
+                    ),
+                ]
+            )
+
+    bt_bar0 = Backtester(
+        flat_price_df,
+        BarZeroEntryStrategy({}),
+        initial_capital=10_000.0,
+        transaction_cost_bps=10.0,
+        slippage_bps=0.0,
+    )
+    res_bar0 = bt_bar0.run()
+    bar0_from_bt = bt_bar0.get_trade_analytics()
+    bar0_inferred = calculate_round_trip_trade_analytics(res_bar0)
+    bar0_from_cum = calculate_round_trip_trade_analytics(
+        res_bar0.select(["signal", "equity_curve", "cumulative_returns"])
+    )
+    for stats in (bar0_from_bt, bar0_inferred, bar0_from_cum):
+        assert stats is not None
+        assert stats["Closed Trades"] == 1.0
+        assert stats["Average Loss"] == pytest.approx(expected_zero_move_return)
+        assert stats["Median Holding Period (Bars)"] == 2.0
+
+
+def test_round_trip_trade_analytics_direction_flip_and_open_trailing_trade() -> None:
+    """Verify direction flips close/reopen trades and open trailing trades skip."""
+    dates = [datetime.date(2024, 1, d) for d in range(1, 9)]
+    # Bar 0: flat (100)
+    # Bar 1: enter long (+1) at 100
+    # Bar 2: hold long at 110 (+10%)
+    # Bar 3: flip to short (-1) at 120 (+20% on long trade, 2 bars held)
+    # Bar 4: hold short at 108 (+10% on short trade)
+    # Bar 5: exit to flat (0) at 96 (+20% on short trade, 2 bars held)
+    # Bar 6: enter long (+1) at 100 (remains open on final bar 7 -> ignored)
+    # Bar 7: hold long at 150
+    df = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": [100.0, 100.0, 110.0, 120.0, 108.0, 96.0, 100.0, 150.0],
+        }
+    )
+    bt = Backtester(
+        df,
+        MockHoldingStrategy({"signals": [0.0, 1.0, 1.0, -1.0, -1.0, 0.0, 1.0, 1.0]}),
+        initial_capital=10_000.0,
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    bt.run()
+    stats = bt.get_trade_analytics()
+    assert stats is not None
+    # Both closed trades gained +20% (100->120 long, 120->96 short), 2 bars each.
+    assert stats["Closed Trades"] == 2.0
+    assert stats["Win Rate"] == pytest.approx(1.0)
+    assert math.isinf(stats["Profit Factor"])
+    assert stats["Average Win"] == pytest.approx(0.20)
+    assert math.isnan(stats["Average Loss"])
+    assert stats["Median Holding Period (Bars)"] == 2.0
+
+    # Buy-and-hold stays open through the final bar -> 0 closed trades.
+    bh_bt = Backtester(df, BuyAndHoldStrategy({}), transaction_cost_bps=0.0)
+    bh_bt.run()
+    bh_stats = bh_bt.get_trade_analytics()
+    assert bh_stats is not None
+    assert bh_stats["Closed Trades"] == 0.0
+    assert math.isnan(bh_stats["Profit Factor"])
+
+
+def test_round_trip_trade_analytics_mixed_winners_losers_and_breakeven() -> None:
+    """Verify profit factor, win rate, averages, and median bars on mixed runs."""
+    # Trade 1: bars 1..2 (1 bar), +10%
+    # Trade 2: bars 3..6 (3 bars), -5%
+    # Trade 3: bars 7..9 (2 bars), +20%
+    results = pl.DataFrame(
+        {
+            "signal": [0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, -1.0, -1.0, 0.0],
+            "equity_curve": [
+                100.0,
+                100.0,
+                110.0,
+                110.0,
+                108.0,
+                106.0,
+                104.5,
+                104.5,
+                115.0,
+                125.4,
+            ],
+            "cumulative_returns": [
+                1.0,
+                1.0,
+                1.1,
+                1.1,
+                1.08,
+                1.06,
+                1.045,
+                1.045,
+                1.15,
+                1.254,
+            ],
+        }
+    )
+    stats = calculate_round_trip_trade_analytics(results)
+    assert stats["Closed Trades"] == 3.0
+    assert stats["Win Rate"] == pytest.approx(2.0 / 3.0)
+    assert stats["Profit Factor"] == pytest.approx((0.10 + 0.20) / 0.05)
+    assert stats["Average Win"] == pytest.approx(0.15)
+    assert stats["Average Loss"] == pytest.approx(-0.05)
+    assert stats["Median Holding Period (Bars)"] == pytest.approx(2.0)
+
+    # All-breakeven trades have winning_sum == 0 and losing_sum == 0 -> NaN PF.
+    breakeven = pl.DataFrame(
+        {
+            "signal": [0.0, 1.0, 0.0],
+            "equity_curve": [100.0, 100.0, 100.0],
+            "cumulative_returns": [1.0, 1.0, 1.0],
+        }
+    )
+    be_stats = calculate_round_trip_trade_analytics(breakeven)
+    assert be_stats["Closed Trades"] == 1.0
+    assert be_stats["Win Rate"] == 0.0
+    assert math.isnan(be_stats["Profit Factor"])
+    assert math.isnan(be_stats["Average Win"])
+    assert math.isnan(be_stats["Average Loss"])
+    assert be_stats["Median Holding Period (Bars)"] == 1.0
+
+
+def test_round_trip_trade_analytics_bankruptcy_closes_open_and_ignores_zombies() -> (
+    None
+):
+    """Verify bankruptcy closes open trade at -1.0 and skips zombie rows."""
+    dates = [datetime.date(2024, 1, d) for d in range(1, 8)]
+    # Bar 0: flat (100)
+    # Bar 1: enter short (-1) at 100
+    # Bar 2: price rises to 250 -> short wipes out (equity = 0, cum_ret = 0)
+    # Bars 3..6: frozen post-bankruptcy bars.
+    df = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": [100.0, 100.0, 250.0, 100.0, 90.0, 80.0, 70.0],
+        }
+    )
+    bt = Backtester(
+        df,
+        MockHoldingStrategy({"signals": [0.0, -1.0, -1.0, 1.0, 0.0, 1.0, 0.0]}),
+        initial_capital=10_000.0,
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    bt.run()
+    stats = bt.get_trade_analytics()
+    assert stats is not None
+    assert stats["Closed Trades"] == 1.0
+    assert stats["Win Rate"] == 0.0
+    assert stats["Profit Factor"] == 0.0
+    assert stats["Average Loss"] == pytest.approx(-1.0)
+    assert stats["Median Holding Period (Bars)"] == 1.0
+
+    # Even on synthetic unfrozen results with post-bankruptcy zombie trades,
+    # analytics must stop at the wipeout bar and never process later rows.
+    zombie_results = pl.DataFrame(
+        {
+            "signal": [0.0, 1.0, 0.0, -1.0, -1.0, 1.0, 0.0],
+            "equity_curve": [100.0, 100.0, 110.0, 110.0, 0.0, 50.0, 200.0],
+            "cumulative_returns": [1.0, 1.0, 1.1, 1.1, 0.0, 0.5, 2.0],
+        }
+    )
+    zombie_stats = calculate_round_trip_trade_analytics(zombie_results)
+    assert zombie_stats["Closed Trades"] == 2.0
+    assert zombie_stats["Win Rate"] == pytest.approx(0.5)
+    assert zombie_stats["Profit Factor"] == pytest.approx(0.10 / 1.0)
+    assert zombie_stats["Average Win"] == pytest.approx(0.10)
+    assert zombie_stats["Average Loss"] == pytest.approx(-1.0)
+    assert zombie_stats["Median Holding Period (Bars)"] == pytest.approx(1.0)
+
+
+def test_round_trip_trade_analytics_pairs_trading_strategy() -> None:
+    """Verify Backtester.get_trade_analytics works on pairs trading results."""
+    dates = [datetime.date(2024, 1, d) for d in range(1, 7)]
+    df = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close_1": [100.0, 100.0, 110.0, 110.0, 100.0, 100.0],
+            "Close_2": [100.0, 100.0, 100.0, 100.0, 100.0, 100.0],
+        }
+    )
+    strat = MockPairsWeightedStrategy(
+        {
+            "signals": [0.0, 1.0, 0.0, -1.0, 0.0, 0.0],
+            "leg_1_weights": [0.0, 0.5, 0.0, -0.5, 0.0, 0.0],
+            "leg_2_weights": [0.0, -0.5, 0.0, 0.5, 0.0, 0.0],
+        }
+    )
+    bt = Backtester(
+        df,
+        strat,
+        initial_capital=10_000.0,
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    bt.run()
+    stats = bt.get_trade_analytics()
+    assert stats is not None
+    assert stats["Closed Trades"] == 2.0
+    assert stats["Win Rate"] == pytest.approx(1.0)
+    assert math.isinf(stats["Profit Factor"])
+    assert stats["Median Holding Period (Bars)"] == pytest.approx(1.0)

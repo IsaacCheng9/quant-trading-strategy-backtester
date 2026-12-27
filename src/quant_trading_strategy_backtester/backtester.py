@@ -9,6 +9,7 @@ this repository.
 
 import copy
 import math
+import statistics
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -1268,6 +1269,190 @@ def build_trade_ledger(results: pl.DataFrame) -> pl.DataFrame:
     return pl.DataFrame(records, schema=TRADE_LEDGER_SCHEMA)
 
 
+def _empty_round_trip_trade_analytics() -> dict[str, float]:
+    """Return default round-trip trade analytics when no trades closed."""
+    return {
+        "Closed Trades": 0.0,
+        "Win Rate": float("nan"),
+        "Profit Factor": float("nan"),
+        "Average Win": float("nan"),
+        "Average Loss": float("nan"),
+        "Median Holding Period (Bars)": float("nan"),
+    }
+
+
+def _resolve_initial_bar_entry_equity(
+    equities: Sequence[Any],
+    cum_returns: Sequence[Any],
+    strategy_returns: Sequence[Any] | None,
+    initial_capital: float | None,
+) -> float | None:
+    """Resolve pre-cost entry equity when a round-trip opens on bar 0."""
+    if (
+        initial_capital is not None
+        and math.isfinite(initial_capital)
+        and initial_capital > 0.0
+    ):
+        return float(initial_capital)
+
+    eq0 = _optional_finite_float(equities[0])
+    if eq0 is None or eq0 <= 0.0:
+        return None
+
+    if strategy_returns is not None:
+        ret0 = _optional_finite_float(strategy_returns[0])
+        if ret0 is not None and (1.0 + ret0) > 0.0:
+            candidate = eq0 / (1.0 + ret0)
+            if math.isfinite(candidate) and candidate > 0.0:
+                return candidate
+
+    cum0 = _optional_finite_float(cum_returns[0])
+    if cum0 is not None and cum0 > 0.0:
+        candidate = eq0 / cum0
+        if math.isfinite(candidate) and candidate > 0.0:
+            return candidate
+
+    return eq0
+
+
+def calculate_round_trip_trade_analytics(
+    results: pl.DataFrame,
+    initial_capital: float | None = None,
+) -> dict[str, float]:
+    """Calculate closed round-trip trade statistics from backtest results.
+
+    Reconstruct closed round-trip trades from the directional ``signal``,
+    ``equity_curve``, and ``cumulative_returns`` columns:
+    - A round-trip opens when transitioning from flat (0) to non-zero, using
+      pre-entry equity (``equity_curve[open_idx - 1]`` for ``open_idx > 0`` or
+      pre-cost bar-0 capital for ``open_idx == 0``) so both entry and exit
+      transaction costs are included in trade returns.
+    - A round-trip closes when returning to flat (0), with holding period
+      ``close_idx - open_idx`` bars.
+    - On a direction flip (positive to negative or vice versa), the prior
+      round-trip closes at the flip bar's post-trade ``equity_curve`` and a
+      new round-trip opens immediately at that same post-trade equity.
+    - If bankruptcy occurs (``cumulative_returns <= 0.0`` or
+      ``equity_curve <= 0.0``) while a trade is open, that trade closes on the
+      wipeout bar with return ``-1.0`` and processing stops immediately so
+      post-bankruptcy bars are never counted.
+    - Any open (unclosed) trade still active on the final bar is excluded.
+
+    Args:
+        results: Backtest results DataFrame containing ``signal``,
+            ``equity_curve``, and ``cumulative_returns`` columns.
+        initial_capital: Optional starting capital used to recover bar-0
+            pre-entry equity when a trade opens on the first bar.
+
+    Returns:
+        Dictionary with ``Closed Trades``, ``Win Rate``, ``Profit Factor``,
+        ``Average Win``, ``Average Loss``, and
+        ``Median Holding Period (Bars)``.
+
+    Raises:
+        ValueError: If a non-empty ``results`` DataFrame is missing required
+            columns.
+    """
+    if results.is_empty():
+        return _empty_round_trip_trade_analytics()
+
+    required_columns = {"signal", "equity_curve", "cumulative_returns"}
+    missing_columns = required_columns - set(results.columns)
+    if missing_columns:
+        raise ValueError(
+            "Round-trip trade analytics require backtest result columns: "
+            f"{sorted(missing_columns)}"
+        )
+
+    signals = results["signal"].cast(pl.Float64).to_list()
+    equities = results["equity_curve"].cast(pl.Float64).to_list()
+    cum_returns = results["cumulative_returns"].cast(pl.Float64).to_list()
+    strategy_returns = (
+        results["strategy_returns"].cast(pl.Float64).to_list()
+        if "strategy_returns" in results.columns
+        else None
+    )
+
+    open_idx: int | None = None
+    open_sign = 0
+    entry_equity: float | None = None
+    trade_returns: list[float] = []
+    holding_periods: list[int] = []
+
+    for idx in range(len(signals)):
+        sig_val = _optional_finite_float(signals[idx])
+        curr_sign = (
+            0 if sig_val is None or sig_val == 0.0 else (1 if sig_val > 0.0 else -1)
+        )
+        cum_val = _optional_finite_float(cum_returns[idx])
+        eq_val = _optional_finite_float(equities[idx])
+        is_bankrupt = (cum_val is not None and cum_val <= 0.0) or (
+            eq_val is not None and eq_val <= 0.0
+        )
+
+        if is_bankrupt:
+            if open_idx is not None:
+                trade_returns.append(-1.0)
+                holding_periods.append(idx - open_idx)
+            break
+
+        if open_idx is None:
+            if curr_sign != 0:
+                open_idx = idx
+                open_sign = curr_sign
+                if idx > 0:
+                    prev_eq = _optional_finite_float(equities[idx - 1])
+                    entry_equity = (
+                        prev_eq if prev_eq is not None and prev_eq > 0.0 else eq_val
+                    )
+                else:
+                    entry_equity = _resolve_initial_bar_entry_equity(
+                        equities,
+                        cum_returns,
+                        strategy_returns,
+                        initial_capital,
+                    )
+        elif curr_sign == 0:
+            if entry_equity is not None and entry_equity > 0.0 and eq_val is not None:
+                trade_returns.append(eq_val / entry_equity - 1.0)
+                holding_periods.append(idx - open_idx)
+            open_idx = None
+            open_sign = 0
+            entry_equity = None
+        elif curr_sign != open_sign:
+            if entry_equity is not None and entry_equity > 0.0 and eq_val is not None:
+                trade_returns.append(eq_val / entry_equity - 1.0)
+                holding_periods.append(idx - open_idx)
+            open_idx = idx
+            open_sign = curr_sign
+            entry_equity = eq_val if eq_val is not None and eq_val > 0.0 else None
+
+    n_closed = len(trade_returns)
+    if n_closed == 0:
+        return _empty_round_trip_trade_analytics()
+
+    wins = [ret for ret in trade_returns if ret > 0.0]
+    losses = [ret for ret in trade_returns if ret < 0.0]
+    winning_sum = sum(wins)
+    losing_sum = sum(losses)
+
+    if losing_sum < 0.0:
+        profit_factor = winning_sum / abs(losing_sum)
+    elif winning_sum > 0.0:
+        profit_factor = float("inf")
+    else:
+        profit_factor = float("nan")
+
+    return {
+        "Closed Trades": float(n_closed),
+        "Win Rate": len(wins) / n_closed,
+        "Profit Factor": profit_factor,
+        "Average Win": (winning_sum / len(wins)) if wins else float("nan"),
+        "Average Loss": (losing_sum / len(losses)) if losses else float("nan"),
+        "Median Holding Period (Bars)": float(statistics.median(holding_periods)),
+    }
+
+
 def _classify_trade_action(
     previous_signal: float, signal: float, turnover: float
 ) -> str:
@@ -2060,6 +2245,24 @@ class Backtester:
                 )
 
         return metrics
+
+    def get_trade_analytics(self) -> dict[str, float] | None:
+        """Calculate closed round-trip trade analytics for the completed run.
+
+        Delegates to ``calculate_round_trip_trade_analytics`` using the
+        backtester's ``initial_capital`` so bar-0 entries include entry costs.
+        Open trades active at the final bar are excluded.
+
+        Returns:
+            Dictionary of round-trip trade statistics, or None if the backtest
+            has not been run yet or produced empty results.
+        """
+        if self.results is None or self.results.is_empty():
+            return None
+
+        return calculate_round_trip_trade_analytics(
+            self.results, initial_capital=self.initial_capital
+        )
 
     def get_optimisation_metrics(
         self,
