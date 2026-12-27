@@ -16,6 +16,8 @@ import polars as pl
 from quant_trading_strategy_backtester.backtester import (
     Backtester,
     freeze_post_bankruptcy_results,
+    simulate_pairs_positions,
+    simulate_single_asset_positions,
 )
 from quant_trading_strategy_backtester.cointegration import (
     COINTEGRATION_P_VALUE_THRESHOLD,
@@ -73,13 +75,24 @@ class PortfolioPosition:
 
     Attributes:
         signal: Directional position signal (-1.0, 0.0, or 1.0).
-        leg_1_weight: Optional normalised weight for asset 1 in pairs trading.
-        leg_2_weight: Optional normalised weight for asset 2 in pairs trading.
+        leg_1_weight: Optional entry-locked weight for asset 1 in pairs
+            trading.
+        leg_2_weight: Optional entry-locked weight for asset 2 in pairs
+            trading.
+        effective_weight: Optional drifted end-of-fold weight for single-asset
+            positions. Defaults to ``signal`` when omitted.
+        effective_leg_1_weight: Optional drifted end-of-fold weight for asset 1
+            in pairs trading. Defaults to ``leg_1_weight`` when omitted.
+        effective_leg_2_weight: Optional drifted end-of-fold weight for asset 2
+            in pairs trading. Defaults to ``leg_2_weight`` when omitted.
     """
 
     signal: float
     leg_1_weight: float | None = None
     leg_2_weight: float | None = None
+    effective_weight: float | None = None
+    effective_leg_1_weight: float | None = None
+    effective_leg_2_weight: float | None = None
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.signal):
@@ -93,6 +106,46 @@ class PortfolioPosition:
             raise ValueError("PortfolioPosition leg_1_weight must be finite")
         if self.leg_2_weight is not None and not math.isfinite(self.leg_2_weight):
             raise ValueError("PortfolioPosition leg_2_weight must be finite")
+        if (self.effective_leg_1_weight is None) != (
+            self.effective_leg_2_weight is None
+        ):
+            raise ValueError(
+                "PortfolioPosition effective_leg_1_weight and "
+                "effective_leg_2_weight must both be set or both be None"
+            )
+        if self.effective_weight is not None and not math.isfinite(
+            self.effective_weight
+        ):
+            raise ValueError("PortfolioPosition effective_weight must be finite")
+        if self.effective_leg_1_weight is not None and not math.isfinite(
+            self.effective_leg_1_weight
+        ):
+            raise ValueError("PortfolioPosition effective_leg_1_weight must be finite")
+        if self.effective_leg_2_weight is not None and not math.isfinite(
+            self.effective_leg_2_weight
+        ):
+            raise ValueError("PortfolioPosition effective_leg_2_weight must be finite")
+
+        if self.leg_1_weight is not None and self.leg_2_weight is not None:
+            if self.effective_weight is not None:
+                raise ValueError(
+                    "Pairs PortfolioPosition cannot set single-asset effective_weight"
+                )
+            if self.effective_leg_1_weight is None:
+                object.__setattr__(
+                    self, "effective_leg_1_weight", float(self.leg_1_weight)
+                )
+                object.__setattr__(
+                    self, "effective_leg_2_weight", float(self.leg_2_weight)
+                )
+        else:
+            if self.effective_leg_1_weight is not None:
+                raise ValueError(
+                    "Single-asset PortfolioPosition cannot set "
+                    "effective_leg_1_weight or effective_leg_2_weight"
+                )
+            if self.effective_weight is None:
+                object.__setattr__(self, "effective_weight", float(self.signal))
 
 
 def _split_data(
@@ -659,7 +712,8 @@ def _extract_closing_position(results: pl.DataFrame) -> PortfolioPosition:
         results: Non-empty backtest results DataFrame.
 
     Returns:
-        The closing signal and optional pairs leg weights.
+        The closing signal, optional pairs target leg weights, and drifted
+        effective weights.
 
     Raises:
         ValueError: If results is empty or lacks a signal column.
@@ -671,13 +725,36 @@ def _extract_closing_position(results: pl.DataFrame) -> PortfolioPosition:
 
     signal = _finite_float(results["signal"][-1])
     if "leg_1_weight" in results.columns and "leg_2_weight" in results.columns:
+        leg_1_weight = _finite_float(results["leg_1_weight"][-1])
+        leg_2_weight = _finite_float(results["leg_2_weight"][-1])
+        has_effective_legs = (
+            "effective_leg_1_weight" in results.columns
+            and "effective_leg_2_weight" in results.columns
+        )
+        effective_leg_1_weight = (
+            _finite_float(results["effective_leg_1_weight"][-1])
+            if has_effective_legs
+            else leg_1_weight
+        )
+        effective_leg_2_weight = (
+            _finite_float(results["effective_leg_2_weight"][-1])
+            if has_effective_legs
+            else leg_2_weight
+        )
         return PortfolioPosition(
             signal=signal,
-            leg_1_weight=_finite_float(results["leg_1_weight"][-1]),
-            leg_2_weight=_finite_float(results["leg_2_weight"][-1]),
+            leg_1_weight=leg_1_weight,
+            leg_2_weight=leg_2_weight,
+            effective_leg_1_weight=effective_leg_1_weight,
+            effective_leg_2_weight=effective_leg_2_weight,
         )
 
-    return PortfolioPosition(signal=signal)
+    effective_weight = (
+        _finite_float(results["effective_weight"][-1])
+        if "effective_weight" in results.columns
+        else signal
+    )
+    return PortfolioPosition(signal=signal, effective_weight=effective_weight)
 
 
 def _normalise_transition_column_dtypes(results: pl.DataFrame) -> pl.DataFrame:
@@ -691,6 +768,11 @@ def _normalise_transition_column_dtypes(results: pl.DataFrame) -> pl.DataFrame:
         "pair_turnover",
         "transaction_costs",
         "strategy_returns",
+        "effective_weight",
+        "effective_leg_1_weight",
+        "effective_leg_2_weight",
+        "net_exposure",
+        "gross_exposure",
     )
     casts = [
         pl.col(column).cast(pl.Float64)
@@ -708,11 +790,13 @@ def _reconcile_fold_transition(
     transaction_cost_bps: float,
     slippage_bps: float,
 ) -> pl.DataFrame:
-    """Reconcile row 0 of validation results against the prior fold position.
+    """Reconcile validation results against the prior fold's drifted position.
 
-    Recompute the fold-boundary bar's overnight gross return from the actual
-    closing position of the previous fold, then charge transition turnover and
-    costs to rebalance into row 0's target position.
+    Reconcile row 0's target signal and leg-weight changes against
+    ``prior_position``, then replay fixed-share accounting across the
+    validation slice from the prior fold's drifted effective weights so
+    carried positions continue seamlessly without a phantom boundary rebalance
+    and subsequent exits or flips unwind the true drifted weights.
 
     Args:
         validation_results: Validation-period backtest results.
@@ -721,7 +805,7 @@ def _reconcile_fold_transition(
         slippage_bps: Slippage per trade in basis points.
 
     Returns:
-        Validation results with row 0 reconciled and Float64 dtypes preserved.
+        Validation results reconciled with Float64 dtypes preserved.
 
     Raises:
         ValueError: If required columns or pairs leg weights are missing.
@@ -733,7 +817,12 @@ def _reconcile_fold_transition(
     )
 
     if is_pairs:
-        if prior_position.leg_1_weight is None or prior_position.leg_2_weight is None:
+        if (
+            prior_position.leg_1_weight is None
+            or prior_position.leg_2_weight is None
+            or prior_position.effective_leg_1_weight is None
+            or prior_position.effective_leg_2_weight is None
+        ):
             raise ValueError(
                 "Pairs fold transition requires leg_1_weight and leg_2_weight "
                 "on prior_position"
@@ -759,95 +848,196 @@ def _reconcile_fold_transition(
                 f"transition: {sorted(missing_columns)}"
             )
 
-        a1_ret = _finite_float(validation_results["asset_1_returns"][0])
-        a2_ret = _finite_float(validation_results["asset_2_returns"][0])
-        gross_ret = (
-            prior_position.leg_1_weight * a1_ret + prior_position.leg_2_weight * a2_ret
+        signals_list = validation_results["signal"].cast(pl.Float64).to_list()
+        pos_changes = validation_results["position_change"].cast(pl.Float64).to_list()
+        leg_1_weights = validation_results["leg_1_weight"].cast(pl.Float64).to_list()
+        leg_2_weights = validation_results["leg_2_weight"].cast(pl.Float64).to_list()
+        leg_1_changes = (
+            validation_results["leg_1_weight_change"].cast(pl.Float64).to_list()
         )
-        if not math.isfinite(gross_ret):
-            gross_ret = 0.0
-
-        pos_change = (
-            _finite_float(validation_results["signal"][0]) - prior_position.signal
+        leg_2_changes = (
+            validation_results["leg_2_weight_change"].cast(pl.Float64).to_list()
         )
-        l1_change = (
-            _finite_float(validation_results["leg_1_weight"][0])
-            - prior_position.leg_1_weight
+        asset_1_rets = validation_results["asset_1_returns"].cast(pl.Float64).to_list()
+        asset_2_rets = validation_results["asset_2_returns"].cast(pl.Float64).to_list()
+
+        pos_changes[0] = _finite_float(signals_list[0]) - prior_position.signal
+        leg_1_changes[0] = _finite_float(leg_1_weights[0]) - prior_position.leg_1_weight
+        leg_2_changes[0] = _finite_float(leg_2_weights[0]) - prior_position.leg_2_weight
+
+        pairs_accounting = simulate_pairs_positions(
+            leg_1_weights,
+            leg_2_weights,
+            leg_1_changes,
+            leg_2_changes,
+            asset_1_rets,
+            asset_2_rets,
+            cost_rate,
+            initial_effective_weights=(
+                prior_position.effective_leg_1_weight,
+                prior_position.effective_leg_2_weight,
+            ),
+            freeze_post_bankruptcy=False,
         )
-        l2_change = (
-            _finite_float(validation_results["leg_2_weight"][0])
-            - prior_position.leg_2_weight
-        )
-        turnover = abs(l1_change) + abs(l2_change)
-        tx_cost = turnover * cost_rate
-        net_ret = gross_ret - tx_cost
 
-        row_updates: dict[str, float] = {
-            "gross_strategy_returns": gross_ret,
-            "position_change": pos_change,
-            "leg_1_weight_change": l1_change,
-            "leg_2_weight_change": l2_change,
-            "trade_turnover": turnover,
-            "transaction_costs": tx_cost,
-            "strategy_returns": net_ret,
-        }
-        if "pair_turnover" in validation_results.columns:
-            row_updates["pair_turnover"] = turnover
-    else:
-        if (
-            prior_position.leg_1_weight is not None
-            or prior_position.leg_2_weight is not None
-        ):
-            raise ValueError(
-                "Single-asset fold transition cannot accept leg_1_weight or "
-                "leg_2_weight on prior_position"
-            )
-        required_columns = {
-            "signal",
-            "asset_returns",
-            "gross_strategy_returns",
-            "position_change",
-            "trade_turnover",
-            "transaction_costs",
-            "strategy_returns",
-        }
-        missing_columns = required_columns - set(validation_results.columns)
-        if missing_columns:
-            raise ValueError(
-                "Validation results missing required columns for fold "
-                f"transition: {sorted(missing_columns)}"
-            )
-
-        asset_ret = _finite_float(validation_results["asset_returns"][0])
-        gross_ret = prior_position.signal * asset_ret
-        if not math.isfinite(gross_ret):
-            gross_ret = 0.0
-
-        pos_change = (
-            _finite_float(validation_results["signal"][0]) - prior_position.signal
-        )
-        turnover = abs(pos_change)
-        tx_cost = turnover * cost_rate
-        net_ret = gross_ret - tx_cost
-
-        row_updates = {
-            "gross_strategy_returns": gross_ret,
-            "position_change": pos_change,
-            "trade_turnover": turnover,
-            "transaction_costs": tx_cost,
-            "strategy_returns": net_ret,
-        }
-
-    is_first_row = pl.int_range(pl.len()) == 0
-    return validation_results.with_columns(
-        [
-            pl.when(is_first_row)
-            .then(pl.lit(value, dtype=pl.Float64))
-            .otherwise(pl.col(column).cast(pl.Float64))
-            .alias(column)
-            for column, value in row_updates.items()
+        updates: list[pl.Series] = [
+            pl.Series(
+                "gross_strategy_returns",
+                pairs_accounting.gross_strategy_returns,
+                dtype=pl.Float64,
+            ),
+            pl.Series("position_change", pos_changes, dtype=pl.Float64),
+            pl.Series("leg_1_weight_change", leg_1_changes, dtype=pl.Float64),
+            pl.Series("leg_2_weight_change", leg_2_changes, dtype=pl.Float64),
+            pl.Series(
+                "trade_turnover",
+                pairs_accounting.trade_turnover,
+                dtype=pl.Float64,
+            ),
+            pl.Series(
+                "transaction_costs",
+                pairs_accounting.transaction_costs,
+                dtype=pl.Float64,
+            ),
+            pl.Series(
+                "strategy_returns",
+                pairs_accounting.strategy_returns,
+                dtype=pl.Float64,
+            ),
         ]
+        if "pair_turnover" in validation_results.columns:
+            updates.append(
+                pl.Series(
+                    "pair_turnover",
+                    pairs_accounting.trade_turnover,
+                    dtype=pl.Float64,
+                )
+            )
+        if "effective_leg_1_weight" in validation_results.columns:
+            updates.append(
+                pl.Series(
+                    "effective_leg_1_weight",
+                    pairs_accounting.effective_leg_1_weight,
+                    dtype=pl.Float64,
+                )
+            )
+        if "effective_leg_2_weight" in validation_results.columns:
+            updates.append(
+                pl.Series(
+                    "effective_leg_2_weight",
+                    pairs_accounting.effective_leg_2_weight,
+                    dtype=pl.Float64,
+                )
+            )
+        if "net_exposure" in validation_results.columns:
+            updates.append(
+                pl.Series(
+                    "net_exposure",
+                    pairs_accounting.net_exposure,
+                    dtype=pl.Float64,
+                )
+            )
+        if "gross_exposure" in validation_results.columns:
+            updates.append(
+                pl.Series(
+                    "gross_exposure",
+                    pairs_accounting.gross_exposure,
+                    dtype=pl.Float64,
+                )
+            )
+        return validation_results.with_columns(updates)
+
+    if (
+        prior_position.leg_1_weight is not None
+        or prior_position.leg_2_weight is not None
+    ):
+        raise ValueError(
+            "Single-asset fold transition cannot accept leg_1_weight or "
+            "leg_2_weight on prior_position"
+        )
+    required_columns = {
+        "signal",
+        "asset_returns",
+        "gross_strategy_returns",
+        "position_change",
+        "trade_turnover",
+        "transaction_costs",
+        "strategy_returns",
+    }
+    missing_columns = required_columns - set(validation_results.columns)
+    if missing_columns:
+        raise ValueError(
+            "Validation results missing required columns for fold "
+            f"transition: {sorted(missing_columns)}"
+        )
+
+    signals_list = validation_results["signal"].cast(pl.Float64).to_list()
+    pos_changes = validation_results["position_change"].cast(pl.Float64).to_list()
+    asset_rets = validation_results["asset_returns"].cast(pl.Float64).to_list()
+
+    pos_changes[0] = _finite_float(signals_list[0]) - prior_position.signal
+    prior_effective_weight = (
+        prior_position.effective_weight
+        if prior_position.effective_weight is not None
+        else prior_position.signal
     )
+    single_accounting = simulate_single_asset_positions(
+        signals_list,
+        pos_changes,
+        asset_rets,
+        cost_rate,
+        initial_effective_weight=prior_effective_weight,
+        freeze_post_bankruptcy=False,
+    )
+
+    single_updates: list[pl.Series] = [
+        pl.Series(
+            "gross_strategy_returns",
+            single_accounting.gross_strategy_returns,
+            dtype=pl.Float64,
+        ),
+        pl.Series("position_change", pos_changes, dtype=pl.Float64),
+        pl.Series(
+            "trade_turnover",
+            single_accounting.trade_turnover,
+            dtype=pl.Float64,
+        ),
+        pl.Series(
+            "transaction_costs",
+            single_accounting.transaction_costs,
+            dtype=pl.Float64,
+        ),
+        pl.Series(
+            "strategy_returns",
+            single_accounting.strategy_returns,
+            dtype=pl.Float64,
+        ),
+    ]
+    if "effective_weight" in validation_results.columns:
+        single_updates.append(
+            pl.Series(
+                "effective_weight",
+                single_accounting.effective_weight,
+                dtype=pl.Float64,
+            )
+        )
+    if "net_exposure" in validation_results.columns:
+        single_updates.append(
+            pl.Series(
+                "net_exposure",
+                single_accounting.net_exposure,
+                dtype=pl.Float64,
+            )
+        )
+    if "gross_exposure" in validation_results.columns:
+        single_updates.append(
+            pl.Series(
+                "gross_exposure",
+                single_accounting.gross_exposure,
+                dtype=pl.Float64,
+            )
+        )
+    return validation_results.with_columns(single_updates)
 
 
 def _has_prior_context(

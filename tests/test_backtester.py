@@ -1161,10 +1161,13 @@ def test_pairs_zero_close_does_not_poison_returns_with_nan() -> None:
         math.isfinite(float(val)) for val in results["gross_strategy_returns"].to_list()
     )
     assert all(math.isfinite(float(val)) for val in results["equity_curve"].to_list())
+    # Fixed-share entry (+0.5, -0.5) at Close_1=100 drifts on day 3 (+10% on
+    # leg 1 -> E=1.05, w1=0.55/1.05), so day 4 (+10% on leg 1) earns 0.055/1.05
+    # and cumulative return equals exact 0.5 * (121/100 - 1) = 0.105.
     assert results["gross_strategy_returns"].to_list() == pytest.approx(
-        [0.0, 0.0, 0.0, 0.05, 0.05]
+        [0.0, 0.0, 0.0, 0.05, 0.055 / 1.05]
     )
-    assert metrics["Total Return"] == pytest.approx(1.05 * 1.05 - 1.0)
+    assert metrics["Total Return"] == pytest.approx(0.105)
 
 
 def test_post_bankruptcy_zeroes_zombie_trades_turnover_and_costs_single_asset() -> None:
@@ -1685,5 +1688,304 @@ def test_pairs_post_bankruptcy_zeroes_weighted_asset_returns_keeps_leg_returns()
     ]
     assert post_wipeout["asset_1_returns"].to_list() == pytest.approx(expected_a1)
     assert post_wipeout["asset_2_returns"].to_list() == pytest.approx(expected_a2)
+    assert post_wipeout["effective_leg_1_weight"].to_list() == pytest.approx(
+        [0.0] * post_wipeout.height
+    )
+    assert post_wipeout["effective_leg_2_weight"].to_list() == pytest.approx(
+        [0.0] * post_wipeout.height
+    )
+    assert post_wipeout["net_exposure"].to_list() == pytest.approx(
+        [0.0] * post_wipeout.height
+    )
+    assert post_wipeout["gross_exposure"].to_list() == pytest.approx(
+        [0.0] * post_wipeout.height
+    )
     assert all(abs(ret) > 0.0 for ret in expected_a1)
     assert all(abs(ret) > 0.0 for ret in expected_a2)
+
+
+def test_single_asset_long_only_fixed_share_matches_constant_weight_exactly() -> None:
+    """Verify unlevered long-only positions stay at effective_weight == 1.0."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(6)]
+    closes = [100.0, 100.0, 125.0, 80.0, 140.0, 140.0]
+    data = pl.DataFrame({"Date": dates, "Close": closes})
+    strategy = MockHoldingStrategy({"signals": [0.0, 1.0, 1.0, 1.0, 1.0, 0.0]})
+
+    backtester = Backtester(data, strategy, transaction_cost_bps=10.0, slippage_bps=5.0)
+    results = backtester.run()
+
+    expected_gross = [0.0, 0.0, 0.25, -0.36, 0.75, 0.0]
+    assert results["gross_strategy_returns"].to_list() == pytest.approx(expected_gross)
+    assert results["effective_weight"].to_list() == pytest.approx(
+        [0.0, 1.0, 1.0, 1.0, 1.0, 0.0]
+    )
+    assert results["net_exposure"].to_list() == pytest.approx(
+        [0.0, 1.0, 1.0, 1.0, 1.0, 0.0]
+    )
+    assert results["gross_exposure"].to_list() == pytest.approx(
+        [0.0, 1.0, 1.0, 1.0, 1.0, 0.0]
+    )
+    assert results["trade_turnover"].to_list() == pytest.approx(
+        [0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    )
+
+
+def test_single_asset_short_path_independent_breakeven_and_drifted_turnover() -> None:
+    """Verify short drift gives exact round-trip breakeven and drifted exit costs."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(5)]
+    # Enter short at 100 -> 120 -> 150 -> 100 breaks even at 0% pre-cost.
+    data = pl.DataFrame({"Date": dates, "Close": [100.0, 100.0, 120.0, 150.0, 100.0]})
+    strategy = MockHoldingStrategy({"signals": [0.0, -1.0, -1.0, -1.0, 0.0]})
+
+    bt_zero = Backtester(data, strategy, transaction_cost_bps=0.0, slippage_bps=0.0)
+    res_zero = bt_zero.run()
+    metrics_zero = bt_zero.get_performance_metrics()
+    assert metrics_zero is not None
+
+    assert res_zero["gross_strategy_returns"].to_list() == pytest.approx(
+        [0.0, 0.0, -0.20, -0.375, 1.0]
+    )
+    assert res_zero["effective_weight"].to_list() == pytest.approx(
+        [0.0, -1.0, -1.5, -3.0, 0.0]
+    )
+    assert res_zero["cumulative_returns"].to_list() == pytest.approx(
+        [1.0, 1.0, 0.8, 0.5, 1.0]
+    )
+    assert metrics_zero["Total Return"] == pytest.approx(0.0)
+
+    # Exiting at 150 (after drifting to w_pre = -3.0) charges turnover of 3.0.
+    exit_data = data.head(4)
+    exit_strategy = MockHoldingStrategy({"signals": [0.0, -1.0, -1.0, 0.0]})
+    bt_exit = Backtester(
+        exit_data, exit_strategy, transaction_cost_bps=10.0, slippage_bps=5.0
+    )
+    res_exit = bt_exit.run()
+    cost_rate = 15.0 / 10_000
+    assert res_exit["trade_turnover"].to_list() == pytest.approx([0.0, 1.0, 0.0, 3.0])
+    assert res_exit["transaction_costs"].to_list() == pytest.approx(
+        [0.0, cost_rate, 0.0, 3.0 * cost_rate]
+    )
+
+    # Flipping short -> long at 150 charges drifted flip turnover |1 - (-3)| = 4.
+    flip_strategy = MockHoldingStrategy({"signals": [0.0, -1.0, -1.0, 1.0]})
+    res_flip = Backtester(
+        exit_data, flip_strategy, transaction_cost_bps=10.0, slippage_bps=5.0
+    ).run()
+    assert res_flip["trade_turnover"].to_list() == pytest.approx([0.0, 1.0, 0.0, 4.0])
+    assert res_flip["effective_weight"].to_list() == pytest.approx(
+        [0.0, -1.0, -1.5, 1.0]
+    )
+
+
+@pytest.mark.parametrize(
+    "closes",
+    [
+        [100.0, 100.0, 200.0, 150.0],
+        [100.0, 100.0, 125.0, 160.0, 200.0, 150.0],
+        [100.0, 100.0, 130.0, 170.0, 200.0, 150.0],
+    ],
+)
+def test_single_asset_short_exact_2x_move_hits_bankruptcy(
+    closes: list[float],
+) -> None:
+    """Verify single- and multi-step 2x short moves hit exact -100% wipeout."""
+    dates = [
+        datetime.date(2020, 1, 1) + datetime.timedelta(days=i)
+        for i in range(len(closes))
+    ]
+    data = pl.DataFrame({"Date": dates, "Close": closes})
+    signals = [0.0] + [-1.0] * (len(closes) - 2) + [1.0]
+    backtester = Backtester(
+        data,
+        MockHoldingStrategy({"signals": signals}),
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+
+    results = backtester.run()
+    metrics = backtester.get_performance_metrics()
+    assert metrics is not None
+
+    wipeout_idx = len(closes) - 2
+    assert results["cumulative_returns"][wipeout_idx] == pytest.approx(0.0)
+    assert results["equity_curve"][wipeout_idx] == pytest.approx(0.0)
+    assert results["effective_weight"][wipeout_idx] == pytest.approx(0.0)
+    # Post-bankruptcy bar is completely frozen at zero.
+    assert results["signal"][-1] == 0.0
+    assert results["trade_turnover"][-1] == 0.0
+    assert results["effective_weight"][-1] == 0.0
+    assert results["net_exposure"][-1] == 0.0
+    assert results["gross_exposure"][-1] == 0.0
+    assert metrics["Total Return"] == pytest.approx(-1.0)
+
+
+def test_pairs_fixed_share_path_independent_pnl_and_drifted_exit_turnover() -> None:
+    """Verify held pairs match path-independent PnL and drifted exit turnover."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(5)]
+    # Enter (+0.6, -0.4) at day 1 (P1=100, P2=50), hold through volatile path,
+    # exit at day 4 (P1=130, P2=40).
+    data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close_1": [100.0, 100.0, 120.0, 90.0, 130.0],
+            "Close_2": [50.0, 50.0, 60.0, 45.0, 40.0],
+        }
+    )
+    strategy = MockPairsWeightedStrategy(
+        {
+            "signals": [0.0, 1.0, 1.0, 1.0, 0.0],
+            "leg_1_weights": [0.0, 0.6, 0.6, 0.6, 0.0],
+            "leg_2_weights": [0.0, -0.4, -0.4, -0.4, 0.0],
+        }
+    )
+
+    bt_zero = Backtester(data, strategy, transaction_cost_bps=0.0, slippage_bps=0.0)
+    res_zero = bt_zero.run()
+    metrics_zero = bt_zero.get_performance_metrics()
+    assert metrics_zero is not None
+
+    expected_pnl = 0.6 * (130.0 / 100.0 - 1.0) - 0.4 * (40.0 / 50.0 - 1.0)
+    assert metrics_zero["Total Return"] == pytest.approx(expected_pnl)
+    assert res_zero["effective_leg_1_weight"].to_list() == pytest.approx(
+        [0.0, 0.6, 0.72 / 1.04, 0.54 / 0.98, 0.0]
+    )
+    assert res_zero["effective_leg_2_weight"].to_list() == pytest.approx(
+        [0.0, -0.4, -0.48 / 1.04, -0.36 / 0.98, 0.0]
+    )
+    assert res_zero["net_exposure"].to_list() == pytest.approx(
+        [0.0, 0.2, 0.24 / 1.04, 0.18 / 0.98, 0.0]
+    )
+    assert res_zero["gross_exposure"].to_list() == pytest.approx(
+        [0.0, 1.0, 1.20 / 1.04, 0.90 / 0.98, 0.0]
+    )
+
+    # Pre-exit drifted weights on day 4: w1=0.78/1.26, w2=-0.32/1.26.
+    expected_exit_turnover = (0.78 + 0.32) / 1.26
+    cost_rate = 15.0 / 10_000
+    bt_cost = Backtester(data, strategy, transaction_cost_bps=10.0, slippage_bps=5.0)
+    res_cost = bt_cost.run()
+    assert res_cost["trade_turnover"].to_list() == pytest.approx(
+        [0.0, 1.0, 0.0, 0.0, expected_exit_turnover]
+    )
+    assert res_cost["pair_turnover"].to_list() == pytest.approx(
+        [0.0, 1.0, 0.0, 0.0, expected_exit_turnover]
+    )
+    assert res_cost["transaction_costs"].to_list() == pytest.approx(
+        [0.0, cost_rate, 0.0, 0.0, expected_exit_turnover * cost_rate]
+    )
+
+
+def test_pairs_backtester_reports_net_exposure_metrics_and_dollar_neutral_cap() -> None:
+    """Verify exposure metrics reflect net exposure and shrink under cap."""
+    num_days = 90
+    dates = [
+        datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(num_days)
+    ]
+    # Asymmetric leg notionals: Close_1 ~= 500 + 0.5 * Close_2 (beta=0.5,
+    # Close_2 ~= 100 -> leg_1_notional ~= 550 vs leg_2_notional ~= 50).
+    close_2 = [100.0 + 0.4 * i + 2.0 * math.sin(i * 0.5) for i in range(num_days)]
+    residuals = [0.0] * num_days
+    for idx in range(40, 50):
+        residuals[idx] = 18.0
+    for idx in range(65, 75):
+        residuals[idx] = -18.0
+    close_1 = [500.0 + 0.5 * close_2[i] + residuals[i] for i in range(num_days)]
+    data = pl.DataFrame({"Date": dates, "Close_1": close_1, "Close_2": close_2})
+
+    base_params = {"window": 15, "entry_z_score": 1.5, "exit_z_score": 0.5}
+    uncapped_bt = Backtester(data, PairsTradingStrategy(base_params))
+    uncapped_res = uncapped_bt.run()
+    uncapped_metrics = uncapped_bt.get_performance_metrics()
+    assert uncapped_metrics is not None
+
+    neutral_bt = Backtester(
+        data, PairsTradingStrategy({**base_params, "max_net_exposure": 0.0})
+    )
+    neutral_res = neutral_bt.run()
+    neutral_metrics = neutral_bt.get_performance_metrics()
+    assert neutral_metrics is not None
+
+    assert "Mean Abs Net Exposure" in uncapped_metrics
+    assert "Max Abs Net Exposure" in uncapped_metrics
+    assert uncapped_metrics["Max Abs Net Exposure"] > 0.35
+    assert neutral_metrics["Max Abs Net Exposure"] < 0.05
+    assert (
+        neutral_metrics["Mean Abs Net Exposure"]
+        < uncapped_metrics["Mean Abs Net Exposure"]
+    )
+
+    # Entry/flip bars under max_net_exposure=0.0 have exact zero net exposure.
+    entry_bars = neutral_res.filter(
+        (pl.col("position_change") != 0.0) & (pl.col("signal") != 0.0)
+    )
+    assert entry_bars.height > 0
+    assert entry_bars["net_exposure"].to_list() == pytest.approx(
+        [0.0] * entry_bars.height
+    )
+    assert entry_bars["gross_exposure"].to_list() == pytest.approx(
+        [1.0] * entry_bars.height
+    )
+    assert uncapped_res["net_exposure"].to_list() == pytest.approx(
+        (
+            uncapped_res["effective_leg_1_weight"]
+            + uncapped_res["effective_leg_2_weight"]
+        ).to_list()
+    )
+
+
+def test_fixed_share_non_finite_returns_while_holding_preserve_finite_state() -> None:
+    """Verify non-finite bar returns during open trades do not poison weights."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(6)]
+    # Single-asset short with a NaN price on day 2 while holding.
+    single_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": pl.Series(
+                [100.0, 100.0, float("nan"), 100.0, 120.0, 120.0], dtype=pl.Float64
+            ),
+        }
+    )
+    single_res = Backtester(
+        single_data,
+        MockHoldingStrategy({"signals": [0.0, -1.0, -1.0, -1.0, -1.0, 0.0]}),
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    ).run()
+    assert all(
+        math.isfinite(float(val)) for val in single_res["effective_weight"].to_list()
+    )
+    assert all(
+        math.isfinite(float(val)) for val in single_res["equity_curve"].to_list()
+    )
+    # Day 4 (100 -> 120) still earns -20% from preserved -1.0 short weight.
+    assert single_res["gross_strategy_returns"][4] == pytest.approx(-0.20)
+    assert single_res["effective_weight"][4] == pytest.approx(-1.5)
+
+    # Pairs position with NaN on Close_1 during a holding bar.
+    pairs_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close_1": pl.Series(
+                [100.0, 100.0, float("nan"), 100.0, 110.0, 110.0], dtype=pl.Float64
+            ),
+            "Close_2": [50.0, 50.0, 50.0, 50.0, 50.0, 50.0],
+        }
+    )
+    pairs_res = Backtester(
+        pairs_data,
+        MockPairsWeightedStrategy(
+            {
+                "signals": [0.0, 1.0, 1.0, 1.0, 1.0, 0.0],
+                "leg_1_weights": [0.0, 0.5, 0.5, 0.5, 0.5, 0.0],
+                "leg_2_weights": [0.0, -0.5, -0.5, -0.5, -0.5, 0.0],
+            }
+        ),
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    ).run()
+    assert all(
+        math.isfinite(float(val))
+        for val in pairs_res["effective_leg_1_weight"].to_list()
+    )
+    assert all(math.isfinite(float(val)) for val in pairs_res["equity_curve"].to_list())
+    assert pairs_res["gross_strategy_returns"][4] == pytest.approx(0.05)

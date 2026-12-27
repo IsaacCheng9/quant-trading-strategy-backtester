@@ -1641,6 +1641,8 @@ def test_importing_optimiser_does_not_import_streamlit_or_warn() -> None:
         "stub = types.ModuleType('quant_trading_strategy_backtester.backtester')\n"
         "stub.Backtester = object\n"
         "stub.freeze_post_bankruptcy_results = object\n"
+        "stub.simulate_pairs_positions = object\n"
+        "stub.simulate_single_asset_positions = object\n"
         "sys.modules['quant_trading_strategy_backtester.backtester'] = stub\n"
         "with warnings.catch_warnings(record=True) as caught:\n"
         "    warnings.simplefilter('always')\n"
@@ -2654,7 +2656,9 @@ def test_evaluate_validation_period_reconciles_pairs_fold_transition() -> None:
     flip_gross = 0.6 * a1_ret - 0.4 * a2_ret
     flip_l1_change = fresh_w1 - 0.6
     flip_l2_change = fresh_w2 - (-0.4)
-    flip_turnover = abs(flip_l1_change) + abs(flip_l2_change)
+    drifted_w1 = 0.6 * (1.0 + a1_ret) / (1.0 + flip_gross)
+    drifted_w2 = -0.4 * (1.0 + a2_ret) / (1.0 + flip_gross)
+    flip_turnover = abs(fresh_w1 - drifted_w1) + abs(fresh_w2 - drifted_w2)
     flip_cost = flip_turnover * cost_rate
 
     assert flip_results["signal"][0] == pytest.approx(-1.0)
@@ -2939,10 +2943,12 @@ def test_walk_forward_optimise_threads_pairs_leg_weights_across_folds(
         signal=float(fold_1_oos["signal"][-1]),
         leg_1_weight=float(fold_1_oos["leg_1_weight"][-1]),
         leg_2_weight=float(fold_1_oos["leg_2_weight"][-1]),
+        effective_leg_1_weight=float(fold_1_oos["effective_leg_1_weight"][-1]),
+        effective_leg_2_weight=float(fold_1_oos["effective_leg_2_weight"][-1]),
     )
     assert received_prior_positions == [None, expected_prior]
-    # Fold 2 stays LONG at bar 0 using Fold 1's locked leg weights (no
-    # spurious rebalance to hypothetical training-window weights).
+    # Fold 2 stays LONG at bar 0 using Fold 1's locked leg weights and drifted
+    # effective weights (no spurious rebalance at the fold boundary).
     assert fold_2_oos["signal"][0] == pytest.approx(1.0)
     assert fold_2_oos["leg_1_weight"][0] == pytest.approx(
         float(fold_1_oos["leg_1_weight"][-1])
@@ -2952,11 +2958,16 @@ def test_walk_forward_optimise_threads_pairs_leg_weights_across_folds(
     )
     assert fold_2_oos["trade_turnover"][0] == pytest.approx(0.0)
     assert fold_2_oos["pair_turnover"][0] == pytest.approx(0.0)
-    # When Fold 2 later exits LONG to FLAT on bar 2, turnover unwinds Fold 1's
-    # locked weights.
-    exit_turnover = abs(float(fold_1_oos["leg_1_weight"][-1])) + abs(
-        float(fold_1_oos["leg_2_weight"][-1])
-    )
+    # When Fold 2 later exits LONG to FLAT on bar 2, turnover unwinds the
+    # drifted pre-trade leg weights entering bar 2.
+    w1_bar1 = float(fold_2_oos["effective_leg_1_weight"][1])
+    w2_bar1 = float(fold_2_oos["effective_leg_2_weight"][1])
+    r1_bar2 = float(fold_2_oos["asset_1_returns"][2])
+    r2_bar2 = float(fold_2_oos["asset_2_returns"][2])
+    g_bar2 = w1_bar1 * r1_bar2 + w2_bar1 * r2_bar2
+    w1_pre2 = w1_bar1 * (1.0 + r1_bar2) / (1.0 + g_bar2)
+    w2_pre2 = w2_bar1 * (1.0 + r2_bar2) / (1.0 + g_bar2)
+    exit_turnover = abs(w1_pre2) + abs(w2_pre2)
     assert fold_2_oos["signal"][2] == pytest.approx(0.0)
     assert fold_2_oos["trade_turnover"][2] == pytest.approx(exit_turnover)
 
@@ -3367,7 +3378,10 @@ def test_evaluate_validation_period_duplicate_boundary_date_does_not_freeze() ->
         slippage_bps=0.0,
     )
 
-    expected_return = (1.0 + 40.0 / 300.0) * (1.0 + 20.0 / 260.0) * (
+    # Fixed-share short held from bar 3 (300) -> bar 4 (260) -> bar 5 (240)
+    # earns exact 1 + (300 - 240)/300 = 1.20 before flipping long on bar 5
+    # (240 -> 200 -> 230, multiplying by 230/240 for exact +15% total return).
+    expected_return = (1.0 + 40.0 / 300.0) * (1.0 + 20.0 / 340.0) * (
         1.0 - 40.0 / 240.0
     ) * (1.0 + 30.0 / 200.0) - 1.0
     assert val_results.height == 4
@@ -4558,3 +4572,219 @@ def test_optimise_pairs_batch_matches_sequential_on_split_duplicate_dates() -> N
     assert batch_cutoffs == seq_cutoffs == [expected_cutoff]
     assert batch_params == seq_params == params
     assert batch_metrics == pytest.approx(seq_metrics)
+
+
+def test_portfolio_position_validates_effective_weights() -> None:
+    """Verify PortfolioPosition defaults and validates drifted effective weights."""
+    single_default = PortfolioPosition(signal=-1.0)
+    assert single_default.effective_weight == -1.0
+    assert single_default == PortfolioPosition(signal=-1.0, effective_weight=-1.0)
+
+    pairs_default = PortfolioPosition(signal=1.0, leg_1_weight=0.6, leg_2_weight=-0.4)
+    assert pairs_default.effective_leg_1_weight == 0.6
+    assert pairs_default.effective_leg_2_weight == -0.4
+    assert pairs_default == PortfolioPosition(
+        signal=1.0,
+        leg_1_weight=0.6,
+        leg_2_weight=-0.4,
+        effective_leg_1_weight=0.6,
+        effective_leg_2_weight=-0.4,
+    )
+
+    with pytest.raises(ValueError, match="effective_weight must be finite"):
+        PortfolioPosition(signal=-1.0, effective_weight=float("nan"))
+
+    with pytest.raises(ValueError, match="effective_leg_1_weight and"):
+        PortfolioPosition(
+            signal=1.0,
+            leg_1_weight=0.6,
+            leg_2_weight=-0.4,
+            effective_leg_1_weight=0.65,
+        )
+
+    with pytest.raises(ValueError, match="effective_leg_2_weight must be finite"):
+        PortfolioPosition(
+            signal=1.0,
+            leg_1_weight=0.6,
+            leg_2_weight=-0.4,
+            effective_leg_1_weight=0.65,
+            effective_leg_2_weight=float("inf"),
+        )
+
+    with pytest.raises(ValueError, match="cannot set single-asset effective_weight"):
+        PortfolioPosition(
+            signal=1.0,
+            leg_1_weight=0.6,
+            leg_2_weight=-0.4,
+            effective_weight=1.0,
+        )
+
+    with pytest.raises(ValueError, match="cannot set effective_leg_1_weight"):
+        PortfolioPosition(
+            signal=1.0,
+            effective_leg_1_weight=0.6,
+            effective_leg_2_weight=-0.4,
+        )
+
+
+def test_fold_transition_preserves_drifted_single_asset_short_across_folds() -> None:
+    """Verify a drifted short continues across fold boundaries without rebalance."""
+    # Bars 0..3 warmup at 100, bar 4 enters SHORT at 100 (using spike 90->100),
+    # bar 5 moves to 120 (w_eff=-1.5), bar 6 moves to 150 (w_eff=-3.0).
+    # Fold 2 starts at bar 7 (120, stays short -> w_eff=-1.5) and exits on bar 8
+    # (100, price <= mean -> flat, exact 0% round-trip return!).
+    closes = [100.0, 100.0, 90.0, 100.0, 120.0, 150.0, 120.0, 100.0]
+    dates = [
+        datetime.date(2020, 1, 1) + datetime.timedelta(days=i)
+        for i in range(len(closes))
+    ]
+    data = pl.DataFrame({"Date": dates, "Close": closes})
+
+    # Fold 1: bars 3..5, seeded flat entering bar 3 (enters short at Close=100,
+    # then drifts 100 -> 120 -> 150).
+    fold_1_results, _ = evaluate_validation_period(
+        data[:6],
+        data[3:6],
+        "Mean Reversion",
+        {"window": 3, "std_dev": 0.5},
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        prior_position=PortfolioPosition(signal=0.0),
+    )
+    assert fold_1_results["signal"].to_list() == [-1.0, -1.0, -1.0]
+    assert fold_1_results["effective_weight"].to_list() == pytest.approx(
+        [-1.0, -1.5, -3.0]
+    )
+
+    closing_pos = _extract_closing_position(fold_1_results)
+    assert closing_pos == PortfolioPosition(signal=-1.0, effective_weight=-3.0)
+
+    # Fold 2 uses a different window (window=5, std_dev=1.5) where bar 6
+    # (Close=120 > mean 116) stays short and bar 7 (lower_band < 100 <= mean
+    # 118) exits cleanly to flat.
+    fold_2_results, _ = evaluate_validation_period(
+        data,
+        data[6:],
+        "Mean Reversion",
+        {"window": 5, "std_dev": 1.5},
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        prior_position=closing_pos,
+    )
+    assert fold_2_results["signal"].to_list() == [-1.0, 0.0]
+    assert fold_2_results["trade_turnover"].to_list() == pytest.approx([0.0, 1.0])
+    assert fold_2_results["effective_weight"].to_list() == pytest.approx([-1.5, 0.0])
+
+    # Stitched round-trip (100 -> 120 -> 150 -> 120 -> 100) breaks even at 0%.
+    stitched, stitched_metrics = stitch_walk_forward_oos_results(
+        [
+            {"fold": 1, "oos_results": fold_1_results},
+            {"fold": 2, "oos_results": fold_2_results},
+        ],
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    assert stitched_metrics["Total Return"] == pytest.approx(0.0)
+    assert stitched["effective_weight"].to_list() == pytest.approx(
+        [-1.0, -1.5, -3.0, -1.5, 0.0]
+    )
+
+    # If Fold 2 exits immediately on bar 6 (150 -> 115), verify drifted exit
+    # turnover equals |w_pre| instead of constant-weight 1.0.
+    tx_bps = 20.0
+    cost_rate = tx_bps / 10_000
+    exit_data = data.with_columns(
+        pl.when(pl.int_range(pl.len()) == 6)
+        .then(115.0)
+        .otherwise(pl.col("Close"))
+        .alias("Close")
+    )
+    exit_fold_2, _ = evaluate_validation_period(
+        exit_data,
+        exit_data[6:],
+        "Mean Reversion",
+        {"window": 5, "std_dev": 1.5},
+        "TEST",
+        transaction_cost_bps=tx_bps,
+        slippage_bps=0.0,
+        prior_position=closing_pos,
+    )
+    ret_6 = (115.0 - 150.0) / 150.0
+    gross_6 = -3.0 * ret_6
+    expected_w_pre_6 = -3.0 * (1.0 + ret_6) / (1.0 + gross_6)
+    assert exit_fold_2["signal"][0] == pytest.approx(0.0)
+    assert exit_fold_2["gross_strategy_returns"][0] == pytest.approx(gross_6)
+    assert exit_fold_2["trade_turnover"][0] == pytest.approx(abs(expected_w_pre_6))
+    assert exit_fold_2["transaction_costs"][0] == pytest.approx(
+        abs(expected_w_pre_6) * cost_rate
+    )
+
+
+def test_fold_transition_preserves_drifted_pairs_weights_across_folds() -> None:
+    """Verify carried pairs keep exact drifted weights and path-independent PnL."""
+    data = _make_pairs_transition_data(24)
+
+    # Fold 1 (window=5, bars 12..15) enters LONG on bar 14 and holds on bar 15
+    # so effective weights drift away from entry-locked weights before Fold 2.
+    fold_1_res, _ = evaluate_validation_period(
+        data[:16],
+        data[12:16],
+        "Pairs Trading",
+        {"window": 5, "entry_z_score": 1.0, "exit_z_score": 0.2},
+        ["A", "B"],
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    assert fold_1_res["signal"][2] == pytest.approx(1.0)
+    assert fold_1_res["signal"][3] == pytest.approx(1.0)
+    w1_entry = float(fold_1_res["leg_1_weight"][2])
+    w2_entry = float(fold_1_res["leg_2_weight"][2])
+    eff_w1_end = float(fold_1_res["effective_leg_1_weight"][-1])
+    eff_w2_end = float(fold_1_res["effective_leg_2_weight"][-1])
+    assert not math.isclose(eff_w1_end, w1_entry, rel_tol=1e-9, abs_tol=1e-9)
+
+    prior_pos = _extract_closing_position(fold_1_res)
+    assert prior_pos == PortfolioPosition(
+        signal=1.0,
+        leg_1_weight=w1_entry,
+        leg_2_weight=w2_entry,
+        effective_leg_1_weight=eff_w1_end,
+        effective_leg_2_weight=eff_w2_end,
+    )
+
+    # Fold 2 uses window=8 (bars 16..20), continues holding LONG across bar 16
+    # with zero boundary turnover, and exits to FLAT on bar 18.
+    fold_2_res, _ = evaluate_validation_period(
+        data[:21],
+        data[16:21],
+        "Pairs Trading",
+        {"window": 8, "entry_z_score": 1.0, "exit_z_score": 0.2},
+        ["A", "B"],
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        prior_position=prior_pos,
+    )
+    assert fold_2_res["signal"][0] == pytest.approx(1.0)
+    assert fold_2_res["trade_turnover"][0] == pytest.approx(0.0)
+    assert fold_2_res["signal"][2] == pytest.approx(0.0)
+
+    # Cumulative return from entry bar 14 to exit bar 18 equals exact
+    # path-independent fixed-share PnL across both folds.
+    stitched, _ = stitch_walk_forward_oos_results(
+        [
+            {"fold": 1, "oos_results": fold_1_res},
+            {"fold": 2, "oos_results": fold_2_res},
+        ],
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    # Index 2 in stitched is bar 14 (entry); index 6 in stitched is bar 18 (exit).
+    cum_entry = float(stitched["cumulative_returns"][2])
+    cum_exit = float(stitched["cumulative_returns"][6])
+    observed_trade_return = cum_exit / cum_entry - 1.0
+    expected_trade_return = w1_entry * (
+        float(data["Close_1"][18]) / float(data["Close_1"][14]) - 1.0
+    ) + w2_entry * (float(data["Close_2"][18]) / float(data["Close_2"][14]) - 1.0)
+    assert observed_trade_return == pytest.approx(expected_trade_return)
