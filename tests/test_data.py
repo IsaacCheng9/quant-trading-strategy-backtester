@@ -16,6 +16,7 @@ from quant_trading_strategy_backtester.data import (
     MAX_MARKET_CAP_WORKERS,
     REQUEST_TIMEOUT_SECONDS,
     extract_pair_close_data,
+    extract_ticker_close_data,
     get_full_company_name,
     get_sp500_company_ciks,
     get_ticker_market_cap,
@@ -703,3 +704,250 @@ def test_load_yfinance_data_many_tickers_edge_cases(
         load_yfinance_data_many_tickers(
             ["AAPL", "MSFT"], datetime.date(2020, 1, 1), datetime.date(2020, 1, 4)
         )
+
+
+def test_load_yfinance_data_one_ticker_hardening(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify one-ticker loader normalises tickers, layouts, nulls, dates."""
+    downloaded_tickers: list[str] = []
+
+    # Guard None and empty DataFrame responses.
+    monkeypatch.setattr("yfinance.download", lambda *_a, **_k: None)
+    empty_none = load_yfinance_data_one_ticker(
+        " aapl ", datetime.date(2020, 1, 1), datetime.date(2020, 1, 5)
+    )
+    assert empty_none.is_empty()
+    assert empty_none.columns == ["Date", "Close"]
+
+    monkeypatch.setattr("yfinance.download", lambda *_a, **_k: pd.DataFrame())
+    empty_df = load_yfinance_data_one_ticker(
+        "aapl", datetime.date(2020, 1, 1), datetime.date(2020, 1, 5)
+    )
+    assert empty_df.is_empty()
+
+    with pytest.raises(ValueError, match="must not be empty"):
+        load_yfinance_data_one_ticker(
+            "   ", datetime.date(2020, 1, 1), datetime.date(2020, 1, 5)
+        )
+
+    # Ticker-first MultiIndex with unsorted, duplicated dates and NaN Close.
+    unsorted_dates = pd.to_datetime(
+        ["2020-01-03", "2020-01-01", "2020-01-02", "2020-01-03", "2020-01-04"]
+    )
+
+    def mock_ticker_first(ticker: str, **_kwargs: Any) -> pd.DataFrame:
+        downloaded_tickers.append(ticker)
+        columns = pd.MultiIndex.from_tuples([("AAPL", "Close"), ("AAPL", "Volume")])
+        return pd.DataFrame(
+            [
+                [103.0, 1000.0],
+                [101.0, 1100.0],
+                [float("nan"), 1200.0],
+                [103.5, 1300.0],
+                [104.0, 1400.0],
+            ],
+            index=unsorted_dates,
+            columns=columns,
+        )
+
+    monkeypatch.setattr("yfinance.download", mock_ticker_first)
+    ticker_first = load_yfinance_data_one_ticker(
+        " aapl ", datetime.date(2020, 1, 1), datetime.date(2020, 1, 5)
+    )
+    assert downloaded_tickers == ["AAPL"]
+    assert ticker_first["Date"].dt.date().to_list() == [
+        datetime.date(2020, 1, 1),
+        datetime.date(2020, 1, 3),
+        datetime.date(2020, 1, 4),
+    ]
+    assert ticker_first["Close"].to_list() == [101.0, 103.5, 104.0]
+
+    # Field-first MultiIndex also works cleanly.
+    def mock_field_first(ticker: str, **_kwargs: Any) -> pd.DataFrame:
+        columns = pd.MultiIndex.from_tuples([("Close", "AAPL"), ("Volume", "AAPL")])
+        return pd.DataFrame(
+            [[10.0, 100.0], [11.0, 200.0]],
+            index=pd.to_datetime(["2020-01-02", "2020-01-01"]),
+            columns=columns,
+        )
+
+    monkeypatch.setattr("yfinance.download", mock_field_first)
+    field_first = load_yfinance_data_one_ticker(
+        "aapl", datetime.date(2020, 1, 1), datetime.date(2020, 1, 5)
+    )
+    assert field_first["Date"].dt.date().to_list() == [
+        datetime.date(2020, 1, 1),
+        datetime.date(2020, 1, 2),
+    ]
+    assert field_first["Close"].to_list() == [11.0, 10.0]
+
+
+def test_load_yfinance_data_two_tickers_hardening(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify two-ticker loader guards None, drops NaN Close, sorts, dedups."""
+    monkeypatch.setattr("yfinance.download", lambda *_a, **_k: None)
+    empty_none = load_yfinance_data_two_tickers(
+        "aapl", "msft", datetime.date(2020, 1, 1), datetime.date(2020, 1, 5)
+    )
+    assert empty_none.is_empty()
+    assert empty_none.columns == ["Date", "Close_1", "Close_2"]
+
+    unsorted_dates = pd.to_datetime(
+        ["2020-01-03", "2020-01-01", "2020-01-02", "2020-01-03"]
+    )
+
+    def mock_download(tickers: list[str], **_kwargs: Any) -> pd.DataFrame:
+        assert tickers == ["AAPL", "MSFT"]
+        columns = pd.MultiIndex.from_tuples([("AAPL", "Close"), ("MSFT", "Close")])
+        return pd.DataFrame(
+            [
+                [103.0, 203.0],
+                [101.0, 201.0],
+                [102.0, float("nan")],
+                [103.5, 203.5],
+            ],
+            index=unsorted_dates,
+            columns=columns,
+        )
+
+    monkeypatch.setattr("yfinance.download", mock_download)
+    frame = load_yfinance_data_two_tickers(
+        " aapl ", " msft ", datetime.date(2020, 1, 1), datetime.date(2020, 1, 5)
+    )
+    assert frame["Date"].dt.date().to_list() == [
+        datetime.date(2020, 1, 1),
+        datetime.date(2020, 1, 3),
+    ]
+    assert frame["Close_1"].to_list() == [101.0, 103.5]
+    assert frame["Close_2"].to_list() == [201.0, 203.5]
+
+
+def test_extract_ticker_close_data_drops_nulls_and_deduplicates() -> None:
+    """Verify single-ticker batch extraction cleans nulls, NaNs, and order."""
+    batch = pl.DataFrame(
+        {
+            "Date": [
+                datetime.date(2020, 1, 3),
+                datetime.date(2020, 1, 1),
+                datetime.date(2020, 1, 2),
+                datetime.date(2020, 1, 3),
+            ],
+            "AAPL": [103.0, 101.0, float("nan"), 103.5],
+            "MSFT": [203.0, None, 202.0, 204.0],
+        }
+    )
+
+    aapl = extract_ticker_close_data(batch, " aapl ")
+    assert aapl["Date"].to_list() == [
+        datetime.date(2020, 1, 1),
+        datetime.date(2020, 1, 3),
+    ]
+    assert aapl["Close"].to_list() == [101.0, 103.5]
+
+    missing = extract_ticker_close_data(batch, "NVDA")
+    assert missing.is_empty()
+    assert missing.columns == ["Date", "Close"]
+
+
+def test_get_ticker_market_cap_prefers_fast_info_with_info_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify fast_info is queried first and .info is only a fallback."""
+    info_calls: list[str] = []
+
+    def mock_ticker(symbol: str) -> object:
+        class MockTicker:
+            @property
+            def fast_info(self) -> dict[str, Any]:
+                if symbol == "FAST":
+                    return {"marketCap": 1_500_000_000.0}
+                if symbol == "FALLBACK":
+                    return {}
+                raise RuntimeError("fast_info failed")
+
+            @property
+            def info(self) -> dict[str, Any]:
+                info_calls.append(symbol)
+                if symbol in ("FALLBACK", "ERRFAST"):
+                    return {"marketCap": 750_000_000.0}
+                return {"marketCap": 999.0}
+
+        return MockTicker()
+
+    monkeypatch.setattr("yfinance.Ticker", mock_ticker)
+
+    assert get_ticker_market_cap(" fast ") == ("FAST", 1_500_000_000.0)
+    assert info_calls == []
+
+    assert get_ticker_market_cap("FALLBACK") == ("FALLBACK", 750_000_000.0)
+    assert get_ticker_market_cap("ERRFAST") == ("ERRFAST", 750_000_000.0)
+    assert info_calls == ["FALLBACK", "ERRFAST"]
+
+
+def test_get_top_sp500_companies_selects_symbol_table_and_raises_on_low_coverage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Wikipedia table matching by Symbol and missing-cap errors."""
+    html_with_banner_table = """
+    <table>
+      <tr><th>Notice</th><th>Details</th></tr>
+      <tr><td>Banner</td><td>Not the constituents table</td></tr>
+    </table>
+    <table>
+      <thead>
+        <tr><th>Symbol</th><th>Security</th><th>CIK</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>AAPL</td><td>Apple</td><td>0000320193</td></tr>
+        <tr><td>MSFT</td><td>Microsoft</td><td>0000789019</td></tr>
+        <tr><td>NVDA</td><td>NVIDIA</td><td>0001045810</td></tr>
+        <tr><td>AMZN</td><td>Amazon</td><td>0001018724</td></tr>
+      </tbody>
+    </table>
+    """
+
+    class FakeResponse:
+        def __init__(self, text: str) -> None:
+            self.text = text
+
+        def raise_for_status(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "requests.get", lambda *_a, **_k: FakeResponse(html_with_banner_table)
+    )
+
+    caps = {"AAPL": 3.0, "MSFT": 4.0, "NVDA": 2.0, "AMZN": 1.0}
+
+    class FastCapTicker:
+        def __init__(self, symbol: str) -> None:
+            self.fast_info = {"marketCap": caps.get(symbol)}
+            self.info: dict[str, Any] = {}
+
+    monkeypatch.setattr("yfinance.Ticker", FastCapTicker)
+    top_two = get_top_sp500_companies(2)
+    assert top_two == [("MSFT", 4.0), ("AAPL", 3.0)]
+
+    # Zero market caps retrieved raises RuntimeError.
+    caps.clear()
+    with pytest.raises(RuntimeError, match="Failed to retrieve market cap data"):
+        get_top_sp500_companies(2)
+
+    # Fewer retrieved than requested raises RuntimeError.
+    caps["AAPL"] = 3.0
+    with pytest.raises(RuntimeError, match="fewer than requested"):
+        get_top_sp500_companies(2)
+
+    # Fewer than 50% coverage raises RuntimeError even when >= num_companies.
+    with pytest.raises(RuntimeError, match="insufficient coverage"):
+        get_top_sp500_companies(1)
+
+    # Missing Symbol table raises ValueError.
+    html_without_symbol = "<table><tr><th>Other</th></tr><tr><td>X</td></tr></table>"
+    monkeypatch.setattr(
+        "requests.get", lambda *_a, **_k: FakeResponse(html_without_symbol)
+    )
+    with pytest.raises(ValueError, match="'Symbol' column"):
+        get_top_sp500_companies(1)
