@@ -114,7 +114,7 @@ class MeanReversionStrategy(BaseStrategy):
             )
 
         indicators: pl.DataFrame = (
-            data.select([pl.col("Date"), pl.col("Close")])
+            data.select([pl.col("Date"), pl.col("Close").cast(pl.Float64)])
             .lazy()
             .with_columns(
                 [

@@ -3,6 +3,7 @@ Tests for the Pairs Trading strategy class.
 """
 
 import math
+import random
 from datetime import date, timedelta
 
 import polars as pl
@@ -848,3 +849,61 @@ def test_pairs_trading_indicator_cache_parity_and_causal_slicing() -> None:
         PairsTradingStrategy.precompute_indicators(
             pl.DataFrame({"Close_1": [100.0, 101.0]}), [5]
         )
+
+
+def test_pairs_trading_float32_cache_parity() -> None:
+    """Verify Float32 inputs match exactly between cached and uncached paths."""
+    rng = random.Random(42)
+    start_date = date(2023, 1, 1)
+    n_rows = 120
+    dates = [start_date + timedelta(days=i) for i in range(n_rows)]
+    close_2 = [1_000_000.0 + 0.08 * i + rng.gauss(0.0, 0.5) for i in range(n_rows)]
+    close_1 = [
+        1_000_000.0 + 1.4 * (close_2[i] - 1_000_000.0) + rng.gauss(0.0, 0.5)
+        for i in range(n_rows)
+    ]
+    data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close_1": pl.Series(close_1, dtype=pl.Float32),
+            "Close_2": pl.Series(close_2, dtype=pl.Float32),
+        }
+    )
+
+    cache = PairsTradingStrategy.precompute_indicators(data, [10, 18])
+    for window in (10, 18):
+        for max_net in (None, 0.0):
+            params: dict[str, float | int | None] = {
+                "window": window,
+                "entry_z_score": 1.25,
+                "exit_z_score": 0.25,
+            }
+            if max_net is not None:
+                params["max_net_exposure"] = max_net
+            strategy = PairsTradingStrategy(params)
+
+            uncached = strategy.generate_signals(data)
+            assert uncached["Close_1"].dtype == pl.Float64
+            assert uncached["Close_2"].dtype == pl.Float64
+            assert any(sig != 0.0 for sig in uncached["signal"].to_list())
+            sig, w1, w2, dw1, dw2 = strategy.generate_signals_from_cache(cache)
+            assert sig == uncached["signal"].to_list()
+            assert w1 == pytest.approx(uncached["leg_1_weight"].to_list())
+            assert w2 == pytest.approx(uncached["leg_2_weight"].to_list())
+            assert dw1 == pytest.approx(uncached["leg_1_weight_change"].to_list())
+            assert dw2 == pytest.approx(uncached["leg_2_weight_change"].to_list())
+
+            for prefix_len in (50, 90):
+                prefix_uncached = strategy.generate_signals(data[:prefix_len])
+                p_sig, p_w1, p_w2, p_dw1, p_dw2 = strategy.generate_signals_from_cache(
+                    cache, end=prefix_len
+                )
+                assert p_sig == prefix_uncached["signal"].to_list()
+                assert p_w1 == pytest.approx(prefix_uncached["leg_1_weight"].to_list())
+                assert p_w2 == pytest.approx(prefix_uncached["leg_2_weight"].to_list())
+                assert p_dw1 == pytest.approx(
+                    prefix_uncached["leg_1_weight_change"].to_list()
+                )
+                assert p_dw2 == pytest.approx(
+                    prefix_uncached["leg_2_weight_change"].to_list()
+                )

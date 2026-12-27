@@ -172,8 +172,8 @@ class PairsTradingStrategy(BaseStrategy):
             data.select(
                 [
                     pl.col("Date"),
-                    pl.col("Close_1"),
-                    pl.col("Close_2"),
+                    pl.col("Close_1").cast(pl.Float64),
+                    pl.col("Close_2").cast(pl.Float64),
                 ]
             ).lazy(),
             self.window,

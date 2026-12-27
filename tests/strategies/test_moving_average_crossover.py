@@ -2,6 +2,7 @@
 Tests for the Moving Average Crossover strategy class.
 """
 
+import random
 from datetime import date, timedelta
 
 import polars as pl
@@ -146,6 +147,36 @@ def test_moving_average_crossover_indicator_cache_parity_and_causal_slicing() ->
 
         # Prefix slicing full-series cache must match computing directly on data[:k].
         for prefix_len in (15, 36, 60):
+            prefix_uncached = strategy.generate_signals(data[:prefix_len])
+            prefix_sig, prefix_chg = strategy.generate_signals_from_cache(
+                cache, end=prefix_len
+            )
+            assert prefix_sig.tolist() == prefix_uncached["signal"].to_list()
+            assert prefix_chg.tolist() == prefix_uncached["position_change"].to_list()
+
+
+def test_moving_average_crossover_float32_cache_parity() -> None:
+    """Verify Float32 inputs match exactly between cached and uncached paths."""
+    rng = random.Random(42)
+    start_date = date(2023, 1, 1)
+    n_rows = 120
+    dates = [start_date + timedelta(days=i) for i in range(n_rows)]
+    prices = [1_000_000.0 + rng.gauss(0.0, 0.5) for _ in range(n_rows)]
+    data = pl.DataFrame({"Date": dates, "Close": pl.Series(prices, dtype=pl.Float32)})
+
+    cache = MovingAverageCrossoverStrategy.precompute_indicators(data, [3, 5, 10, 20])
+    for short_w, long_w in [(3, 10), (5, 20)]:
+        strategy = MovingAverageCrossoverStrategy(
+            {"short_window": short_w, "long_window": long_w}
+        )
+        uncached = strategy.generate_signals(data)
+        assert uncached["Close"].dtype == pl.Float64
+        assert float(uncached["signal"].sum()) > 0.0
+        cached_sig, cached_chg = strategy.generate_signals_from_cache(cache)
+        assert cached_sig.tolist() == uncached["signal"].to_list()
+        assert cached_chg.tolist() == uncached["position_change"].to_list()
+
+        for prefix_len in (50, 90):
             prefix_uncached = strategy.generate_signals(data[:prefix_len])
             prefix_sig, prefix_chg = strategy.generate_signals_from_cache(
                 cache, end=prefix_len

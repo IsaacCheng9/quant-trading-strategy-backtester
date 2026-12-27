@@ -1039,30 +1039,32 @@ def score_binary_long_only_signals(
     Returns:
         A dictionary containing ``Total Return`` and ``Sharpe Ratio``.
     """
-    n_rows = signals.size
-    if n_rows == 0:
+    n_rows = signals.size if end is None else min(end, signals.size)
+    if n_rows <= 0:
         return {"Total Return": float("nan"), "Sharpe Ratio": float("nan")}
 
+    sig = signals[:n_rows]
+    pos_chg = position_changes[:n_rows]
     is_solvent = (
-        precomputed.is_long_only_solvent(cost_rate, end=end)
+        precomputed.is_long_only_solvent(cost_rate, end=n_rows)
         if long_only_solvent is None
         else long_only_solvent
     )
     if is_solvent:
         prev_sig = np.empty(n_rows, dtype=np.float64)
         prev_sig[0] = 0.0
-        prev_sig[1:] = signals[:-1]
+        prev_sig[1:] = sig[:-1]
         ret = precomputed.returns_array[:n_rows]
         ret_valid = precomputed.finite_mask[:n_rows]
         gross_ret = np.where((prev_sig != 0.0) & ret_valid, ret, 0.0)
-        turnover = np.where(position_changes != 0.0, np.abs(signals - prev_sig), 0.0)
+        turnover = np.where(pos_chg != 0.0, np.abs(sig - prev_sig), 0.0)
         tx_costs = np.maximum(1.0 + gross_ret, 0.0) * turnover * cost_rate
         net_ret = gross_ret - tx_costs
         return score_optimisation_returns(net_ret)
 
     net_list = _simulate_single_asset_net_returns(
-        signals.tolist(),
-        position_changes.tolist(),
+        sig.tolist(),
+        pos_chg.tolist(),
         precomputed.returns_list,
         cost_rate,
         n_rows,

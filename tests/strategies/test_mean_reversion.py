@@ -2,6 +2,7 @@
 Tests for the Mean Reversion strategy class.
 """
 
+import random
 from datetime import date, timedelta
 
 import polars as pl
@@ -311,6 +312,35 @@ def test_mean_reversion_indicator_cache_parity_and_causal_slicing() -> None:
             assert cached_chg == uncached["position_change"].to_list()
 
             for prefix_len in (10, 18, 25):
+                prefix_uncached = strategy.generate_signals(data[:prefix_len])
+                prefix_sig, prefix_chg = strategy.generate_signals_from_cache(
+                    cache, end=prefix_len
+                )
+                assert prefix_sig == prefix_uncached["signal"].to_list()
+                assert prefix_chg == prefix_uncached["position_change"].to_list()
+
+
+def test_mean_reversion_float32_cache_parity() -> None:
+    """Verify Float32 inputs match exactly between cached and uncached paths."""
+    rng = random.Random(42)
+    start_date = date(2023, 1, 1)
+    n_rows = 120
+    dates = [start_date + timedelta(days=i) for i in range(n_rows)]
+    prices = [1_000_000.0 + rng.gauss(0.0, 0.5) for _ in range(n_rows)]
+    data = pl.DataFrame({"Date": dates, "Close": pl.Series(prices, dtype=pl.Float32)})
+
+    cache = MeanReversionStrategy.precompute_indicators(data, [5, 10])
+    for window in (5, 10):
+        for std_dev in (0.75, 1.25):
+            strategy = MeanReversionStrategy({"window": window, "std_dev": std_dev})
+            uncached = strategy.generate_signals(data)
+            assert uncached["Close"].dtype == pl.Float64
+            assert any(sig != 0.0 for sig in uncached["signal"].to_list())
+            cached_sig, cached_chg = strategy.generate_signals_from_cache(cache)
+            assert cached_sig == uncached["signal"].to_list()
+            assert cached_chg == uncached["position_change"].to_list()
+
+            for prefix_len in (50, 90):
                 prefix_uncached = strategy.generate_signals(data[:prefix_len])
                 prefix_sig, prefix_chg = strategy.generate_signals_from_cache(
                     cache, end=prefix_len
