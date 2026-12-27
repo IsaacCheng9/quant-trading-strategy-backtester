@@ -5268,3 +5268,183 @@ def test_resolve_validation_row_indices_handles_duplicates_partial_and_errors() 
         _resolve_validation_row_indices(context, context.head(0))
     assert _has_prior_context(context, disjoint) is False
     assert _has_prior_context(context, context.head(0)) is False
+
+
+def test_evaluate_validation_period_uses_extra_context_columns_for_duplicates() -> None:
+    """Verify extra context columns like Volume disambiguate duplicate rows."""
+    dates = [datetime.date(2020, 1, day) for day in (1, 2, 3, 3, 4, 5)]
+    context_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": [90.0, 90.0, 100.0, 100.0, 110.0, 121.0],
+            "Volume": [10, 11, 12, 13, 14, 15],
+        }
+    )
+    validation_data = context_data[[2, 5]]
+
+    val_results, val_metrics = evaluate_validation_period(
+        context_data,
+        validation_data,
+        "Buy and Hold",
+        {},
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+
+    assert val_results.height == 2
+    assert val_results["Date"].to_list() == [
+        datetime.date(2020, 1, 3),
+        datetime.date(2020, 1, 5),
+    ]
+    assert val_results["Close"].to_list() == pytest.approx([100.0, 121.0])
+    # Index 2 earns 100/90 - 1 (+1/9) and index 5 earns 121/110 - 1 (+1/10),
+    # compounding to (10/9) * 1.1 - 1 = 2/9 (~22.22%), not 10% from index 3.
+    assert val_metrics["Total Return"] == pytest.approx(2.0 / 9.0)
+
+
+@pytest.mark.parametrize(
+    "prior_position",
+    [
+        None,
+        PortfolioPosition(signal=0.0),
+    ],
+)
+def test_evaluate_validation_period_non_contiguous_omitted_bankruptcy_stays_dead(
+    prior_position: PortfolioPosition | None,
+) -> None:
+    """Verify non-contiguous validation omitting a wipeout bar stays dead."""
+    dates = [datetime.date(2020, 1, day) for day in (1, 2, 3, 4, 5, 6, 7)]
+    data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": [90.0, 90.0, 100.0, 150.0, 200.0, 150.0, 120.0],
+        }
+    )
+    # Bar 2 enters short at 100, bar 3 loses -50% at 150, bar 4 (omitted) hits
+    # exact -100% bankruptcy at 200, and bar 5 (150) would otherwise bounce.
+    val_results, val_metrics = evaluate_validation_period(
+        data[:6],
+        data[[2, 3, 5]],
+        "Mean Reversion",
+        {"window": 3, "std_dev": 0.5},
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        prior_position=prior_position,
+    )
+
+    assert val_results.height == 3
+    assert val_metrics["Total Return"] == pytest.approx(-1.0)
+    assert val_metrics["Gross Total Return"] == pytest.approx(-1.0)
+    assert val_metrics["Max Drawdown"] == pytest.approx(-1.0)
+    assert val_results["equity_curve"].to_list() == pytest.approx(
+        [100_000.0, 50_000.0, 0.0]
+    )
+    assert val_results["signal"][2] == pytest.approx(0.0)
+    assert val_results["effective_weight"][2] == pytest.approx(0.0)
+    assert val_results["trade_turnover"][2] == pytest.approx(0.0)
+    assert val_results["transaction_costs"][2] == pytest.approx(0.0)
+    assert val_metrics["Sharpe Ratio"] < 0.0
+    assert val_metrics["Sortino Ratio"] < 0.0
+
+    # Additional selected bars strictly after the omitted wipeout stay zero.
+    extended_results, extended_metrics = evaluate_validation_period(
+        data,
+        data[[2, 3, 5, 6]],
+        "Mean Reversion",
+        {"window": 3, "std_dev": 0.5},
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        prior_position=prior_position,
+    )
+    assert extended_metrics["Total Return"] == pytest.approx(-1.0)
+    assert extended_results["equity_curve"].to_list() == pytest.approx(
+        [100_000.0, 50_000.0, 0.0, 0.0]
+    )
+    assert extended_results["strategy_returns"][3] == pytest.approx(0.0)
+    assert extended_results["effective_weight"][3] == pytest.approx(0.0)
+
+    # Selecting the wipeout bar itself keeps the bankruptcy bar untouched.
+    included_results, included_metrics = evaluate_validation_period(
+        data[:6],
+        data[[2, 4, 5]],
+        "Mean Reversion",
+        {"window": 3, "std_dev": 0.5},
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        prior_position=prior_position,
+    )
+    assert included_metrics["Total Return"] == pytest.approx(-1.0)
+    assert included_results["equity_curve"].to_list() == pytest.approx(
+        [100_000.0, 0.0, 0.0]
+    )
+    assert included_results["effective_weight"][2] == pytest.approx(0.0)
+
+
+def test_evaluate_validation_period_non_contiguous_excludes_training_bankruptcy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify training wipeouts stay excluded and height fallback works."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(10)]
+    # Training bars 0..3 enter short at bar 2 (110) and wipe out at bar 3
+    # (300); validation selects non-contiguous bars [5, 7, 9] strictly after.
+    data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": [
+                100.0,
+                100.0,
+                110.0,
+                300.0,
+                260.0,
+                240.0,
+                200.0,
+                230.0,
+                210.0,
+                240.0,
+            ],
+        }
+    )
+
+    val_results, val_metrics = evaluate_validation_period(
+        data,
+        data[[5, 7, 9]],
+        "Mean Reversion",
+        {"window": 3, "std_dev": 0.5},
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+
+    assert val_results.height == 3
+    assert val_results["equity_curve"][-1] > 0.0
+    assert val_metrics["Total Return"] > -1.0
+
+    # If a custom run_backtest returns fewer rows than context_data, row
+    # resolution falls back cleanly to context_results.
+    trimmed_results, _ = run_backtest(
+        data[7:],
+        "Buy and Hold",
+        {},
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.run_backtest",
+        lambda *_args, **_kwargs: (trimmed_results, {"Sharpe Ratio": 1.0}),
+    )
+    fallback_results, fallback_metrics = evaluate_validation_period(
+        data,
+        data[7:],
+        "Buy and Hold",
+        {},
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    assert fallback_results.height == 3
+    assert fallback_metrics["Total Return"] == pytest.approx(240.0 / 230.0 - 1.0)

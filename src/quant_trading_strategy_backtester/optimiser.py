@@ -605,7 +605,7 @@ def _resolve_validation_row_indices(
 
 def _run_seeded_stateful_backtest(
     context_data: pl.DataFrame,
-    validation_data: pl.DataFrame,
+    state_start_index: int,
     strategy_type: str,
     strategy_params: dict[str, Any],
     tickers: str | list[str],
@@ -641,9 +641,6 @@ def _run_seeded_stateful_backtest(
         strategy = MeanReversionStrategy(strategy_params)
         initial_state = prior_position.signal
 
-    state_start_index = _resolve_validation_row_indices(context_data, validation_data)[
-        0
-    ]
     seeded_strategy = _SeededStatefulStrategy(
         strategy,
         initial_state=initial_state,
@@ -658,6 +655,54 @@ def _run_seeded_stateful_backtest(
         tickers=tickers,
     )
     return backtester.run(freeze_post_bankruptcy=False)
+
+
+def _gather_non_contiguous_validation_results(
+    contiguous_frozen: pl.DataFrame,
+    relative_indices: list[int],
+    initial_capital: float,
+) -> pl.DataFrame:
+    """Gather non-contiguous validation rows while preserving omitted wipeouts.
+
+    Args:
+        contiguous_frozen: Contiguous validation span already frozen for
+            post-bankruptcy activity.
+        relative_indices: Sorted 0-based indices into ``contiguous_frozen``.
+        initial_capital: Starting capital for cumulative validation metrics.
+
+    Returns:
+        Gathered validation results with recomputed cumulative columns and
+        preserved bankruptcy absorption if an omitted bar hit zero equity.
+    """
+    gathered = contiguous_frozen[relative_indices]
+    updates: list[pl.Series] = []
+
+    for cum_col, ret_col in (
+        ("cumulative_returns", "strategy_returns"),
+        ("gross_cumulative_returns", "gross_strategy_returns"),
+    ):
+        cum_values = gathered[cum_col].cast(pl.Float64).to_list()
+        first_dead_pos = next(
+            (
+                pos
+                for pos, value in enumerate(cum_values)
+                if value is not None and math.isfinite(value) and value <= 0.0
+            ),
+            None,
+        )
+        if first_dead_pos is None:
+            continue
+
+        ret_values = gathered[ret_col].cast(pl.Float64).to_list()
+        ret_at_dead = ret_values[first_dead_pos]
+        if ret_at_dead is None or not math.isfinite(ret_at_dead) or ret_at_dead > -1.0:
+            ret_values[first_dead_pos] = -1.0
+            updates.append(pl.Series(ret_col, ret_values, dtype=pl.Float64))
+
+    if updates:
+        gathered = gathered.with_columns(updates)
+
+    return _reset_cumulative_result_columns(gathered, initial_capital)
 
 
 def evaluate_validation_period(
@@ -704,13 +749,18 @@ def evaluate_validation_period(
     if validation_data.is_empty():
         raise ValueError("Validation data must not be empty")
 
+    # Resolve validation row indices once against context_data so extra columns
+    # such as Volume disambiguate duplicate dates before strategy outputs drop
+    # them.
+    selected_indices = _resolve_validation_row_indices(context_data, validation_data)
+
     if prior_position is not None and strategy_type in (
         "Mean Reversion",
         "Pairs Trading",
     ):
         context_results = _run_seeded_stateful_backtest(
             context_data,
-            validation_data,
+            selected_indices[0],
             strategy_type,
             strategy_params,
             tickers,
@@ -730,42 +780,47 @@ def evaluate_validation_period(
             slippage_bps=slippage_bps,
             freeze_post_bankruptcy=False,
         )
-    selected_indices = _resolve_validation_row_indices(context_results, validation_data)
+
+    if context_results.height != context_data.height:
+        selected_indices = _resolve_validation_row_indices(
+            context_results, validation_data
+        )
+
+    reconcile_start = selected_indices[0]
+    reconcile_end = selected_indices[-1] + 1
+    contiguous_slice = context_results.slice(
+        reconcile_start, reconcile_end - reconcile_start
+    )
     if prior_position is not None:
-        reconcile_start = selected_indices[0]
-        reconcile_end = selected_indices[-1] + 1
         # Replay fixed-share accounting over the contiguous interval from the
         # seeded boundary through the final selected row before gathering
         # validation rows so intervening trades are never dropped.
-        reconciled_results = _reconcile_fold_transition(
-            context_results.slice(reconcile_start, reconcile_end - reconcile_start),
+        contiguous_results = _reconcile_fold_transition(
+            contiguous_slice,
             prior_position,
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
         )
-        relative_indices = [idx - reconcile_start for idx in selected_indices]
-        if relative_indices == list(range(reconciled_results.height)):
-            validation_results = reconciled_results
-        else:
-            validation_results = reconciled_results[relative_indices]
     else:
-        if selected_indices == list(
-            range(selected_indices[0], selected_indices[-1] + 1)
-        ):
-            validation_results = context_results.slice(
-                selected_indices[0], len(selected_indices)
-            )
-        else:
-            validation_results = context_results[selected_indices]
-        validation_results = _normalise_transition_column_dtypes(validation_results)
+        contiguous_results = _normalise_transition_column_dtypes(contiguous_slice)
 
-    if validation_results.is_empty():
-        raise ValueError("Validation dates produced no backtest results")
-
-    validation_results = _reset_cumulative_result_columns(
-        validation_results,
+    # Establish solvency and post-bankruptcy freezes across the full contiguous
+    # validation interval before gathering non-contiguous rows so an omitted
+    # wipeout bar cannot resurrect the portfolio.
+    contiguous_frozen = _reset_cumulative_result_columns(
+        contiguous_results,
         initial_capital,
     )
+    relative_indices = [idx - reconcile_start for idx in selected_indices]
+    if relative_indices == list(range(contiguous_frozen.height)):
+        validation_results = contiguous_frozen
+    else:
+        validation_results = _gather_non_contiguous_validation_results(
+            contiguous_frozen,
+            relative_indices,
+            initial_capital,
+        )
+
     strategy = create_strategy(strategy_type, strategy_params)
     backtester = Backtester(
         validation_data,
@@ -776,7 +831,7 @@ def evaluate_validation_period(
         tickers=tickers,
     )
     backtester.results = validation_results
-    include_initial_period = _has_prior_context(context_data, validation_data)
+    include_initial_period = selected_indices[0] > 0
     metrics = backtester.get_performance_metrics(
         include_initial_period=include_initial_period
     )

@@ -828,6 +828,131 @@ def freeze_post_bankruptcy_results(
     return _with_cumulative_columns(result, initial_capital)
 
 
+def _can_use_vectorised_long_only(
+    signals: pl.DataFrame,
+    asset_returns: pl.Series,
+    cost_rate: float,
+) -> bool:
+    """Return whether single-asset signals qualify for zero-drift fast path.
+
+    Unlevered binary long-only strategies (signals strictly in ``{0.0, 1.0}``)
+    experience zero fixed-share weight drift whenever all finite returns stay
+    strictly solvent and bounded, allowing exact vectorised Polars accounting.
+
+    Args:
+        signals: Strategy output containing ``signal`` and ``position_change``.
+        asset_returns: Simple per-bar asset returns aligned with ``signals``.
+        cost_rate: Combined transaction cost and slippage rate in decimal form.
+
+    Returns:
+        True when vectorised long-only accounting matches
+        ``simulate_single_asset_positions``.
+    """
+    if signals.is_empty() or cost_rate >= 1.0 - 1e-6:
+        return False
+
+    sig = pl.col("sig")
+    pos = pl.col("pos")
+    prev_sig = sig.shift(1)
+    ret = pl.col("ret")
+
+    check_frame = pl.DataFrame(
+        {
+            "sig": signals["signal"].cast(pl.Float64),
+            "pos": signals["position_change"].cast(pl.Float64),
+            "ret": asset_returns.cast(pl.Float64),
+        }
+    )
+    is_eligible = check_frame.select(
+        (
+            (sig.is_not_null() & ((sig == 0.0) | (sig == 1.0))).all()
+            & (
+                pl.when(prev_sig.is_null())
+                .then(pos.is_null() | pos.is_finite())
+                .otherwise(
+                    pos.is_not_null()
+                    & pos.is_finite()
+                    & ((pos != 0.0) == (sig != prev_sig))
+                )
+            ).all()
+            & (
+                ~(ret.is_not_null() & ret.is_finite())
+                | ((ret > -1.0 + 1e-9) & (ret < 1e100))
+            ).all()
+        ).alias("ok")
+    )["ok"][0]
+    return bool(is_eligible)
+
+
+def _calculate_vectorised_long_only_portfolio(
+    signals: pl.DataFrame,
+    asset_returns: pl.Series,
+    cost_rate: float,
+) -> pl.DataFrame:
+    """Compute zero-drift single-asset accounting for binary {0, 1} signals.
+
+    Args:
+        signals: Strategy output containing ``signal`` and ``position_change``.
+        asset_returns: Simple per-bar asset returns aligned with ``signals``.
+        cost_rate: Combined transaction cost and slippage rate in decimal form.
+
+    Returns:
+        Portfolio DataFrame with return, turnover, cost, effective weight, and
+        exposure columns matching ``simulate_single_asset_positions``.
+    """
+    sig = pl.col("signal").cast(pl.Float64)
+    pos = pl.col("position_change").cast(pl.Float64)
+    prev_sig = sig.shift(1).fill_null(0.0)
+    ret = pl.col("asset_returns")
+
+    gross_ret = (
+        pl.when(prev_sig == 0.0)
+        .then(0.0)
+        .when(ret.is_not_null() & ret.is_finite())
+        .then(ret)
+        .otherwise(0.0)
+    )
+    turnover = (
+        pl.when(pos.is_null())
+        .then(pl.lit(None, dtype=pl.Float64))
+        .when(pos != 0.0)
+        .then((sig - prev_sig).abs())
+        .otherwise(0.0)
+    )
+    return (
+        signals.lazy()
+        .with_columns(asset_returns.cast(pl.Float64).alias("asset_returns"))
+        .with_columns(
+            [
+                gross_ret.cast(pl.Float64).alias("gross_strategy_returns"),
+                turnover.cast(pl.Float64).alias("trade_turnover"),
+            ]
+        )
+        .with_columns(
+            [
+                (
+                    (1.0 + pl.col("gross_strategy_returns")).clip(lower_bound=0.0)
+                    * pl.col("trade_turnover")
+                    * cost_rate
+                )
+                .cast(pl.Float64)
+                .alias("transaction_costs"),
+            ]
+        )
+        .with_columns(
+            [
+                (pl.col("gross_strategy_returns") - pl.col("transaction_costs"))
+                .cast(pl.Float64)
+                .alias("strategy_returns"),
+                sig.alias("effective_weight"),
+                sig.alias("net_exposure"),
+                sig.alias("gross_exposure"),
+            ]
+        )
+        .collect()
+    )
+
+
 class Backtester:
     """
     Backtests trading strategies.
@@ -949,6 +1074,14 @@ class Backtester:
         prev_close = close.shift(1)
         asset_returns = (close - prev_close) / prev_close
         cost_rate = (self.transaction_cost_bps + self.slippage_bps) / 10_000
+
+        if _can_use_vectorised_long_only(signals, asset_returns, cost_rate):
+            portfolio = _calculate_vectorised_long_only_portfolio(
+                signals, asset_returns, cost_rate
+            )
+            return self._add_cumulative_returns(
+                portfolio, freeze_post_bankruptcy=freeze_post_bankruptcy
+            )
 
         accounting = simulate_single_asset_positions(
             signals["signal"].to_list(),
@@ -1171,7 +1304,8 @@ class Backtester:
         prior_alive = self.results.select(_prior_alive_expr().alias("_prior_alive"))[
             "_prior_alive"
         ]
-        alive_results = self.results.filter(prior_alive)
+        all_alive = prior_alive.all()
+        alive_results = self.results if all_alive else self.results.filter(prior_alive)
         total_costs = float(alive_results["transaction_costs"].cast(pl.Float64).sum())
         total_turnover = float(alive_results["trade_turnover"].cast(pl.Float64).sum())
         trade_events = float(alive_results.filter(pl.col("trade_turnover") > 0).height)
@@ -1232,20 +1366,18 @@ class Backtester:
             "Total Turnover": total_turnover,
         }
         if "net_exposure" in self.results.columns:
-            abs_net_exposures = [
-                abs(value)
-                for value in _finite_values(
-                    alive_results["net_exposure"].cast(pl.Float64)
+            abs_net = alive_results["net_exposure"].cast(pl.Float64).abs()
+            finite_abs_net = abs_net.filter(abs_net.is_not_null() & abs_net.is_finite())
+            if finite_abs_net.is_empty():
+                metrics["Mean Abs Net Exposure"] = 0.0
+                metrics["Max Abs Net Exposure"] = 0.0
+            else:
+                metrics["Mean Abs Net Exposure"] = float(
+                    cast(float, finite_abs_net.mean())
                 )
-            ]
-            metrics["Mean Abs Net Exposure"] = (
-                sum(abs_net_exposures) / len(abs_net_exposures)
-                if abs_net_exposures
-                else 0.0
-            )
-            metrics["Max Abs Net Exposure"] = (
-                max(abs_net_exposures) if abs_net_exposures else 0.0
-            )
+                metrics["Max Abs Net Exposure"] = float(
+                    cast(float, finite_abs_net.max())
+                )
 
         return metrics
 
