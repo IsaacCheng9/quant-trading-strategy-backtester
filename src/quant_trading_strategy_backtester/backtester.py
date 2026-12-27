@@ -35,6 +35,41 @@ _BANKRUPTCY_EPS = 1e-12
 _RENORMALISE_MIN_EQUITY = 1e-100
 _RENORMALISE_MAX_EQUITY = 1e100
 
+OPTIMISATION_METRICS: tuple[str, ...] = (
+    "Sharpe Ratio",
+    "Sortino Ratio",
+    "Calmar Ratio",
+    "Total Return",
+)
+DEFAULT_OPTIMISATION_METRIC = "Sharpe Ratio"
+
+
+def validate_optimisation_options(
+    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
+    min_trades: int = 0,
+) -> None:
+    """Validate optimisation objective metric name and minimum trade filter.
+
+    Args:
+        optimisation_metric: Name of the metric used to rank candidates.
+        min_trades: Minimum number of trade events required per candidate.
+
+    Raises:
+        ValueError: If ``optimisation_metric`` is unsupported or
+            ``min_trades`` is negative or not an integer.
+    """
+    if optimisation_metric not in OPTIMISATION_METRICS:
+        raise ValueError(
+            f"Unsupported optimisation_metric '{optimisation_metric}'. "
+            f"Expected one of: {', '.join(OPTIMISATION_METRICS)}"
+        )
+    if (
+        isinstance(min_trades, bool)
+        or not isinstance(min_trades, int)
+        or min_trades < 0
+    ):
+        raise ValueError("min_trades must be a non-negative integer")
+
 
 @dataclass(frozen=True)
 class SingleAssetAccountingResult:
@@ -659,12 +694,15 @@ def score_optimisation_returns(
     cumulative_returns: np.ndarray | None = None,
     risk_free_return_rate_annual: float = 0.0,
     include_initial_period: bool = False,
+    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
+    trade_events: float | None = None,
 ) -> dict[str, float]:
-    """Score strategy returns for candidate ranking (Total Return and Sharpe).
+    """Score strategy returns for candidate ranking across supported objectives.
 
-    Matches ``Backtester.get_performance_metrics`` on ``Total Return`` and
-    ``Sharpe Ratio``, including post-bankruptcy zeroing, wipeout-bar -100%
-    clipping, and invalidation of non-negative Sharpe ratios on bankrupt runs.
+    Matches ``Backtester.get_performance_metrics`` on ``Total Return``,
+    ``Sharpe Ratio``, ``Sortino Ratio``, and ``Calmar Ratio``, including
+    post-bankruptcy zeroing, wipeout-bar -100% clipping, and invalidation of
+    non-negative Sharpe and Sortino ratios on bankrupt runs.
 
     Args:
         strategy_returns: Float64 array of per-bar net strategy returns (with
@@ -672,15 +710,33 @@ def score_optimisation_returns(
         cumulative_returns: Optional precomputed cumulative growth array. When
             omitted, computed from ``strategy_returns``.
         risk_free_return_rate_annual: Annualised risk-free rate.
-        include_initial_period: Whether row 0 is included in Sharpe risk
-            statistics.
+        include_initial_period: Whether row 0 is included in risk and Calmar
+            period statistics.
+        optimisation_metric: Primary objective metric name to ensure is
+            computed and returned.
+        trade_events: Optional precomputed count of alive bars with positive
+            trade turnover. Included as ``Trade Events`` when provided.
 
     Returns:
-        A dictionary containing ``Total Return`` and ``Sharpe Ratio``.
+        A dictionary containing ``Total Return``, ``Sharpe Ratio``, the
+        requested ``optimisation_metric`` when distinct, and ``Trade Events``
+        when ``trade_events`` is provided.
+
+    Raises:
+        ValueError: If ``optimisation_metric`` is not supported.
     """
+    validate_optimisation_options(optimisation_metric)
     n_rows = strategy_returns.size
     if n_rows == 0:
-        return {"Total Return": float("nan"), "Sharpe Ratio": float("nan")}
+        empty_metrics: dict[str, float] = {
+            "Total Return": float("nan"),
+            "Sharpe Ratio": float("nan"),
+        }
+        if optimisation_metric not in empty_metrics:
+            empty_metrics[optimisation_metric] = float("nan")
+        if trade_events is not None:
+            empty_metrics["Trade Events"] = float(trade_events)
+        return empty_metrics
 
     if cumulative_returns is None:
         null_mask = np.isnan(strategy_returns)
@@ -689,6 +745,7 @@ def score_optimisation_returns(
             cum_arr = np.cumprod(growth)
             total_return = float(cum_arr[-1]) - 1.0
             dead_now = cum_arr <= 0.0
+            valid_cum = cum_arr
         else:
             cum_arr = np.cumprod(np.where(null_mask, 1.0, growth))
             dead_now = (cum_arr <= 0.0) & ~null_mask
@@ -698,10 +755,12 @@ def score_optimisation_returns(
                 total_return = float("nan")
             else:
                 total_return = float(cum_arr[-1]) - 1.0
+            valid_cum = cum_arr[~null_mask]
     else:
         cum_arr = cumulative_returns
         total_return = float(cum_arr[-1]) - 1.0
         dead_now = cum_arr <= 0.0
+        valid_cum = cum_arr[~np.isnan(cum_arr)]
 
     eff = np.maximum(strategy_returns, -1.0)
     if dead_now.any():
@@ -717,12 +776,17 @@ def score_optimisation_returns(
     excess = risk_returns - rf_daily if rf_daily != 0.0 else risk_returns
     finite_mask = np.isfinite(excess)
     finite_excess = excess if finite_mask.all() else excess[finite_mask]
+    is_bankrupt = math.isfinite(total_return) and total_return <= -1.0
+
+    returns_mean = float("nan")
+    if finite_excess.size >= 1:
+        with np.errstate(over="ignore", invalid="ignore"):
+            returns_mean = float(np.mean(finite_excess))
 
     if finite_excess.size < 2:
         sharpe_ratio = float("nan")
     else:
         with np.errstate(over="ignore", invalid="ignore"):
-            returns_mean = float(np.mean(finite_excess))
             returns_std = float(np.std(finite_excess, ddof=1))
         if not math.isfinite(returns_std) or math.isclose(
             returns_std, 0.0, abs_tol=1e-12
@@ -733,15 +797,51 @@ def score_optimisation_returns(
                 (TRADING_DAYS_PER_YEAR**0.5) * returns_mean / returns_std
             )
 
-    if (
-        math.isfinite(total_return)
-        and total_return <= -1.0
-        and math.isfinite(sharpe_ratio)
-        and sharpe_ratio >= 0.0
-    ):
+    if is_bankrupt and math.isfinite(sharpe_ratio) and sharpe_ratio >= 0.0:
         sharpe_ratio = float("nan")
 
-    return {"Total Return": total_return, "Sharpe Ratio": sharpe_ratio}
+    metrics: dict[str, float] = {
+        "Total Return": total_return,
+        "Sharpe Ratio": sharpe_ratio,
+    }
+
+    if optimisation_metric == "Sortino Ratio":
+        if finite_excess.size == 0:
+            sortino_ratio = float("nan")
+        else:
+            downside = np.minimum(finite_excess, 0.0)
+            with np.errstate(over="ignore", invalid="ignore"):
+                downside_dev = float(np.sqrt(np.mean(downside * downside)))
+            if not downside_dev or not math.isfinite(downside_dev):
+                sortino_ratio = float("nan")
+            else:
+                sortino_ratio = float(
+                    (TRADING_DAYS_PER_YEAR**0.5) * returns_mean / downside_dev
+                )
+        if is_bankrupt and math.isfinite(sortino_ratio) and sortino_ratio >= 0.0:
+            sortino_ratio = float("nan")
+        metrics["Sortino Ratio"] = sortino_ratio
+    elif optimisation_metric == "Calmar Ratio":
+        if valid_cum.size == 0 or is_bankrupt or not math.isfinite(total_return):
+            calmar_ratio = float("nan")
+        else:
+            running_peak = np.maximum(np.maximum.accumulate(valid_cum), 1.0)
+            with np.errstate(over="ignore", invalid="ignore"):
+                drawdowns = valid_cum / running_peak - 1.0
+                finite_dd = drawdowns[np.isfinite(drawdowns)]
+                max_drawdown = (
+                    float(np.min(finite_dd)) if finite_dd.size > 0 else float("nan")
+                )
+            calmar_periods = n_rows if include_initial_period else max(n_rows - 1, 1)
+            calmar_ratio = _calculate_calmar_ratio(
+                total_return, max_drawdown, calmar_periods
+            )
+        metrics["Calmar Ratio"] = calmar_ratio
+
+    if trade_events is not None:
+        metrics["Trade Events"] = float(trade_events)
+
+    return metrics
 
 
 def _simulate_single_asset_net_returns(
@@ -750,9 +850,10 @@ def _simulate_single_asset_net_returns(
     asset_returns: Sequence[float | None],
     cost_rate: float,
     n_rows: int,
-) -> list[float]:
-    """Simulate fixed-share single-asset net returns for grid-search scoring."""
+) -> tuple[list[float], int]:
+    """Simulate fixed-share single-asset net returns and trade count."""
     net_returns: list[float] = [0.0] * n_rows
+    trade_events = 0
     isfinite = math.isfinite
     bankruptcy_eps = _BANKRUPTCY_EPS
     renorm_max = _RENORMALISE_MAX_EQUITY
@@ -833,6 +934,8 @@ def _simulate_single_asset_net_returns(
             if pos_change_val != 0.0:
                 is_trade = True
                 turnover = abs(target_weight - pre_weight)
+                if isfinite(turnover) and turnover > 0.0:
+                    trade_events += 1
                 tx_cost = max(1.0 + gross_ret, 0.0) * turnover * cost_rate
                 net_ret = gross_ret - tx_cost
                 post_equity = equity * (1.0 + net_ret)
@@ -863,7 +966,7 @@ def _simulate_single_asset_net_returns(
 
         net_returns[idx] = net_ret
 
-    return net_returns
+    return net_returns, trade_events
 
 
 def _simulate_pairs_net_returns(
@@ -875,9 +978,10 @@ def _simulate_pairs_net_returns(
     asset_2_returns: Sequence[float | None],
     cost_rate: float,
     n_rows: int,
-) -> list[float]:
-    """Simulate fixed-share pairs net returns for grid-search scoring."""
+) -> tuple[list[float], int]:
+    """Simulate fixed-share pairs net returns and trade count."""
     net_returns: list[float] = [0.0] * n_rows
+    trade_events = 0
     isfinite = math.isfinite
     bankruptcy_eps = _BANKRUPTCY_EPS
     renorm_max = _RENORMALISE_MAX_EQUITY
@@ -991,6 +1095,8 @@ def _simulate_pairs_net_returns(
             if chg_1 != 0.0 or chg_2 != 0.0:
                 is_trade = True
                 turnover = abs(target_w1 - pre_w1) + abs(target_w2 - pre_w2)
+                if isfinite(turnover) and turnover > 0.0:
+                    trade_events += 1
                 tx_cost = max(1.0 + gross_ret, 0.0) * turnover * cost_rate
                 net_ret = gross_ret - tx_cost
                 post_equity = equity * (1.0 + net_ret)
@@ -1025,7 +1131,7 @@ def _simulate_pairs_net_returns(
 
         net_returns[idx] = net_ret
 
-    return net_returns
+    return net_returns, trade_events
 
 
 def score_binary_long_only_signals(
@@ -1036,6 +1142,7 @@ def score_binary_long_only_signals(
     *,
     end: int | None = None,
     long_only_solvent: bool | None = None,
+    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
 ) -> dict[str, float]:
     """Score binary {0, 1} long-only signals without building a DataFrame.
 
@@ -1047,13 +1154,21 @@ def score_binary_long_only_signals(
         end: Optional prefix length to evaluate.
         long_only_solvent: Optional pre-checked result of
             ``precomputed.is_long_only_solvent(cost_rate, end=end)``.
+        optimisation_metric: Objective metric name to compute alongside
+            ``Total Return``, ``Sharpe Ratio``, and ``Trade Events``.
 
     Returns:
-        A dictionary containing ``Total Return`` and ``Sharpe Ratio``.
+        A dictionary containing ``Total Return``, ``Sharpe Ratio``,
+        ``Trade Events``, and the requested ``optimisation_metric``.
     """
+    validate_optimisation_options(optimisation_metric)
     n_rows = signals.size if end is None else min(end, signals.size)
     if n_rows <= 0:
-        return {"Total Return": float("nan"), "Sharpe Ratio": float("nan")}
+        return score_optimisation_returns(
+            np.empty(0, dtype=np.float64),
+            optimisation_metric=optimisation_metric,
+            trade_events=0.0,
+        )
 
     sig = signals[:n_rows]
     pos_chg = position_changes[:n_rows]
@@ -1069,19 +1184,29 @@ def score_binary_long_only_signals(
         ret = precomputed.returns_array[:n_rows]
         ret_valid = precomputed.finite_mask[:n_rows]
         gross_ret = np.where((prev_sig != 0.0) & ret_valid, ret, 0.0)
-        turnover = np.where(pos_chg != 0.0, np.abs(sig - prev_sig), 0.0)
+        valid_trade = np.isfinite(pos_chg) & (pos_chg != 0.0)
+        turnover = np.where(valid_trade, np.abs(sig - prev_sig), 0.0)
+        trade_events = float(np.count_nonzero(np.isfinite(turnover) & (turnover > 0.0)))
         tx_costs = np.maximum(1.0 + gross_ret, 0.0) * turnover * cost_rate
         net_ret = gross_ret - tx_costs
-        return score_optimisation_returns(net_ret)
+        return score_optimisation_returns(
+            net_ret,
+            optimisation_metric=optimisation_metric,
+            trade_events=trade_events,
+        )
 
-    net_list = _simulate_single_asset_net_returns(
+    net_list, trade_count = _simulate_single_asset_net_returns(
         sig.tolist(),
         pos_chg.tolist(),
         precomputed.returns_list,
         cost_rate,
         n_rows,
     )
-    return score_optimisation_returns(np.asarray(net_list, dtype=np.float64))
+    return score_optimisation_returns(
+        np.asarray(net_list, dtype=np.float64),
+        optimisation_metric=optimisation_metric,
+        trade_events=float(trade_count),
+    )
 
 
 def score_single_asset_signals(
@@ -1091,6 +1216,7 @@ def score_single_asset_signals(
     cost_rate: float,
     *,
     end: int | None = None,
+    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
 ) -> dict[str, float]:
     """Score general single-asset signals using fixed-share accounting.
 
@@ -1100,21 +1226,33 @@ def score_single_asset_signals(
         precomputed: Precomputed single-asset return bundle.
         cost_rate: Combined transaction cost and slippage rate in decimal form.
         end: Optional prefix length to evaluate.
+        optimisation_metric: Objective metric name to compute alongside
+            ``Total Return``, ``Sharpe Ratio``, and ``Trade Events``.
 
     Returns:
-        A dictionary containing ``Total Return`` and ``Sharpe Ratio``.
+        A dictionary containing ``Total Return``, ``Sharpe Ratio``,
+        ``Trade Events``, and the requested ``optimisation_metric``.
     """
+    validate_optimisation_options(optimisation_metric)
     n_rows = len(signals) if end is None else min(end, len(signals))
     if n_rows <= 0:
-        return {"Total Return": float("nan"), "Sharpe Ratio": float("nan")}
-    net_list = _simulate_single_asset_net_returns(
+        return score_optimisation_returns(
+            np.empty(0, dtype=np.float64),
+            optimisation_metric=optimisation_metric,
+            trade_events=0.0,
+        )
+    net_list, trade_count = _simulate_single_asset_net_returns(
         signals,
         position_changes,
         precomputed.returns_list,
         cost_rate,
         n_rows,
     )
-    return score_optimisation_returns(np.asarray(net_list, dtype=np.float64))
+    return score_optimisation_returns(
+        np.asarray(net_list, dtype=np.float64),
+        optimisation_metric=optimisation_metric,
+        trade_events=float(trade_count),
+    )
 
 
 def score_pairs_signals(
@@ -1126,6 +1264,7 @@ def score_pairs_signals(
     cost_rate: float,
     *,
     end: int | None = None,
+    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
 ) -> dict[str, float]:
     """Score pairs trading leg weights using fixed-share accounting.
 
@@ -1137,14 +1276,22 @@ def score_pairs_signals(
         precomputed: Precomputed pair asset returns bundle.
         cost_rate: Combined transaction cost and slippage rate in decimal form.
         end: Optional prefix length to evaluate.
+        optimisation_metric: Objective metric name to compute alongside
+            ``Total Return``, ``Sharpe Ratio``, and ``Trade Events``.
 
     Returns:
-        A dictionary containing ``Total Return`` and ``Sharpe Ratio``.
+        A dictionary containing ``Total Return``, ``Sharpe Ratio``,
+        ``Trade Events``, and the requested ``optimisation_metric``.
     """
+    validate_optimisation_options(optimisation_metric)
     n_rows = len(leg_1_weights) if end is None else min(end, len(leg_1_weights))
     if n_rows <= 0:
-        return {"Total Return": float("nan"), "Sharpe Ratio": float("nan")}
-    net_list = _simulate_pairs_net_returns(
+        return score_optimisation_returns(
+            np.empty(0, dtype=np.float64),
+            optimisation_metric=optimisation_metric,
+            trade_events=0.0,
+        )
+    net_list, trade_count = _simulate_pairs_net_returns(
         leg_1_weights,
         leg_2_weights,
         leg_1_weight_changes,
@@ -1154,7 +1301,11 @@ def score_pairs_signals(
         cost_rate,
         n_rows,
     )
-    return score_optimisation_returns(np.asarray(net_list, dtype=np.float64))
+    return score_optimisation_returns(
+        np.asarray(net_list, dtype=np.float64),
+        optimisation_metric=optimisation_metric,
+        trade_events=float(trade_count),
+    )
 
 
 TRADE_LEDGER_SCHEMA = {
@@ -2277,23 +2428,32 @@ class Backtester:
         self,
         risk_free_return_rate_annual: float = 0.0,
         include_initial_period: bool = False,
+        *,
+        optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
+        include_trade_events: bool = False,
     ) -> dict[str, float] | None:
-        """Calculate lightweight ranking metrics (Total Return and Sharpe Ratio).
+        """Calculate lightweight ranking metrics for candidate optimisation.
 
-        Skips drawdown duration, Sortino, Calmar, turnover, and exposure
-        aggregations so grid-search candidate scoring matches
-        ``get_performance_metrics`` on ``Total Return`` and ``Sharpe Ratio``
-        (including bankruptcy invalidation) with minimal overhead.
+        Matches ``get_performance_metrics`` on ``Total Return``,
+        ``Sharpe Ratio``, ``Sortino Ratio``, ``Calmar Ratio``, and optionally
+        ``Trade Events`` (including bankruptcy invalidation) with minimal
+        overhead.
 
         Args:
             risk_free_return_rate_annual: Annualised risk-free return rate.
             include_initial_period: Whether row 0 represents a full return
                 period rather than a cold-start row.
+            optimisation_metric: Primary objective metric name to compute.
+            include_trade_events: Whether to compute and include
+                ``Trade Events`` over alive bars.
 
         Returns:
-            A dictionary with ``Total Return`` and ``Sharpe Ratio``, or None
-            if the backtest has not been run yet or produced empty results.
+            A dictionary with ``Total Return``, ``Sharpe Ratio``, the
+            requested ``optimisation_metric`` when distinct, and
+            ``Trade Events`` when requested, or None if the backtest has not
+            been run yet or produced empty results.
         """
+        validate_optimisation_options(optimisation_metric)
         if self.results is None or self.results.is_empty():
             return None
 
@@ -2311,11 +2471,24 @@ class Backtester:
             .to_numpy()
             .astype(np.float64, copy=False)
         )
+        trade_events: float | None = None
+        if include_trade_events:
+            prior_alive = self.results.select(
+                _prior_alive_expr().alias("_prior_alive")
+            )["_prior_alive"]
+            alive_results = (
+                self.results if prior_alive.all() else self.results.filter(prior_alive)
+            )
+            trade_events = float(
+                alive_results.filter(pl.col("trade_turnover") > 0).height
+            )
         return score_optimisation_returns(
             strategy_returns,
             cumulative_returns=cumulative_returns,
             risk_free_return_rate_annual=risk_free_return_rate_annual,
             include_initial_period=include_initial_period,
+            optimisation_metric=optimisation_metric,
+            trade_events=trade_events,
         )
 
     def build_strategy_record(

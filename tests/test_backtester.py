@@ -13,6 +13,8 @@ import pytest
 from conftest import MockHoldingStrategy
 
 from quant_trading_strategy_backtester.backtester import (
+    DEFAULT_OPTIMISATION_METRIC,
+    OPTIMISATION_METRICS,
     TRADING_DAYS_PER_YEAR,
     Backtester,
     _calculate_calmar_ratio,
@@ -28,6 +30,7 @@ from quant_trading_strategy_backtester.backtester import (
     score_single_asset_signals,
     simulate_pairs_positions,
     simulate_single_asset_positions,
+    validate_optimisation_options,
 )
 from quant_trading_strategy_backtester.models import StrategyModel
 from quant_trading_strategy_backtester.storage import InMemoryStrategyStore
@@ -4115,3 +4118,191 @@ def test_round_trip_trade_analytics_partial_position_reduction() -> None:
     # Entry on bar 1, partial reduction on bar 2, exit on bar 3 -> 2 holding
     # intervals across the 3 active/closing bars (close_idx - open_idx == 2).
     assert stats["Median Holding Period (Bars)"] == pytest.approx(2.0)
+
+
+def test_validate_optimisation_options_rejects_invalid_inputs() -> None:
+    """Verify validate_optimisation_options checks metric names and min_trades."""
+    assert DEFAULT_OPTIMISATION_METRIC == "Sharpe Ratio"
+    for metric in OPTIMISATION_METRICS:
+        validate_optimisation_options(metric, 0)
+        validate_optimisation_options(metric, 5)
+
+    with pytest.raises(ValueError, match="Unsupported optimisation_metric"):
+        validate_optimisation_options("Invalid Metric", 0)
+    with pytest.raises(ValueError, match="min_trades must be a non-negative integer"):
+        validate_optimisation_options("Sharpe Ratio", -1)
+    with pytest.raises(ValueError, match="min_trades must be a non-negative integer"):
+        validate_optimisation_options("Sharpe Ratio", True)
+    with pytest.raises(ValueError, match="min_trades must be a non-negative integer"):
+        validate_optimisation_options("Sharpe Ratio", 1.5)  # type: ignore[arg-type]
+
+
+def test_fast_scorers_and_optimisation_metrics_match_all_objectives_and_trades() -> (
+    None
+):
+    """Verify fast scorers match get_performance_metrics on all 4 objectives."""
+    dates = [datetime.date(2021, 1, 1) + datetime.timedelta(days=i) for i in range(60)]
+    closes = [100.0 + 10.0 * math.sin(i / 4.0) + 0.3 * i for i in range(len(dates))]
+    single_data = pl.DataFrame({"Date": dates, "Close": closes})
+    cost_bps = 12.0
+    slip_bps = 4.0
+    cost_rate = (cost_bps + slip_bps) / 10_000
+    pre_single = precompute_single_asset_returns(single_data)
+
+    ma_strategy = MovingAverageCrossoverStrategy({"short_window": 4, "long_window": 12})
+    ma_bt = Backtester(
+        single_data,
+        ma_strategy,
+        transaction_cost_bps=cost_bps,
+        slippage_bps=slip_bps,
+    )
+    ma_bt.run()
+    ma_full = ma_bt.get_performance_metrics()
+    ma_cache = MovingAverageCrossoverStrategy.precompute_indicators(
+        single_data, [4, 12]
+    )
+    ma_sig, ma_chg = ma_strategy.generate_signals_from_cache(ma_cache)
+
+    mr_strategy = MeanReversionStrategy({"window": 8, "std_dev": 1.0})
+    mr_bt = Backtester(
+        single_data,
+        mr_strategy,
+        transaction_cost_bps=cost_bps,
+        slippage_bps=slip_bps,
+    )
+    mr_bt.run()
+    mr_full = mr_bt.get_performance_metrics()
+    mr_cache = MeanReversionStrategy.precompute_indicators(single_data, [8])
+    mr_sig, mr_chg = mr_strategy.generate_signals_from_cache(mr_cache)
+
+    close_2 = [80.0 + 0.5 * i for i in range(len(dates))]
+    close_1 = [
+        15.0 + 1.5 * close_2[i] + 8.0 * math.sin(i / 3.0) for i in range(len(dates))
+    ]
+    pair_data = pl.DataFrame({"Date": dates, "Close_1": close_1, "Close_2": close_2})
+    pre_pairs = precompute_pairs_asset_returns(pair_data)
+    pair_strategy = PairsTradingStrategy(
+        {"window": 10, "entry_z_score": 1.2, "exit_z_score": 0.3}
+    )
+    pair_bt = Backtester(
+        pair_data,
+        pair_strategy,
+        transaction_cost_bps=cost_bps,
+        slippage_bps=slip_bps,
+    )
+    pair_bt.run()
+    pair_full = pair_bt.get_performance_metrics()
+    pair_cache = PairsTradingStrategy.precompute_indicators(pair_data, [10])
+    _, w1, w2, dw1, dw2 = pair_strategy.generate_signals_from_cache(pair_cache)
+
+    assert ma_full is not None and mr_full is not None and pair_full is not None
+
+    for metric in OPTIMISATION_METRICS:
+        ma_fast = score_binary_long_only_signals(
+            ma_sig, ma_chg, pre_single, cost_rate, optimisation_metric=metric
+        )
+        ma_opt = ma_bt.get_optimisation_metrics(
+            optimisation_metric=metric, include_trade_events=True
+        )
+        assert ma_opt is not None
+        for actual in (ma_fast, ma_opt):
+            assert actual["Total Return"] == pytest.approx(
+                ma_full["Total Return"], nan_ok=True
+            )
+            assert actual["Sharpe Ratio"] == pytest.approx(
+                ma_full["Sharpe Ratio"], nan_ok=True
+            )
+            assert actual[metric] == pytest.approx(ma_full[metric], nan_ok=True)
+            assert actual["Trade Events"] == pytest.approx(ma_full["Trade Events"])
+
+        mr_fast = score_single_asset_signals(
+            mr_sig, mr_chg, pre_single, cost_rate, optimisation_metric=metric
+        )
+        mr_opt = mr_bt.get_optimisation_metrics(
+            optimisation_metric=metric, include_trade_events=True
+        )
+        assert mr_opt is not None
+        for actual in (mr_fast, mr_opt):
+            assert actual[metric] == pytest.approx(mr_full[metric], nan_ok=True)
+            assert actual["Trade Events"] == pytest.approx(mr_full["Trade Events"])
+
+        pair_fast = score_pairs_signals(
+            w1, w2, dw1, dw2, pre_pairs, cost_rate, optimisation_metric=metric
+        )
+        pair_opt = pair_bt.get_optimisation_metrics(
+            optimisation_metric=metric, include_trade_events=True
+        )
+        assert pair_opt is not None
+        for actual in (pair_fast, pair_opt):
+            assert actual[metric] == pytest.approx(pair_full[metric], nan_ok=True)
+            assert actual["Trade Events"] == pytest.approx(pair_full["Trade Events"])
+
+        # Empty prefix returns NaN objective and 0.0 Trade Events.
+        empty_ma = score_binary_long_only_signals(
+            ma_sig, ma_chg, pre_single, cost_rate, end=0, optimisation_metric=metric
+        )
+        assert math.isnan(empty_ma[metric])
+        assert empty_ma["Trade Events"] == 0.0
+
+    # Bankrupt runs invalidate non-negative Sharpe and Sortino and set Calmar NaN.
+    windfall_closes = [
+        90.0,
+        90.0,
+        90.0,
+        100.0,
+        199.0,
+        180.0,
+        200.0,
+        190.0,
+        180.0,
+        160.0,
+    ]
+    windfall_dates = [
+        datetime.date(2020, 1, 1) + datetime.timedelta(days=i)
+        for i in range(len(windfall_closes))
+    ]
+    windfall_df = pl.DataFrame({"Date": windfall_dates, "Close": windfall_closes})
+    wf_strat = MeanReversionStrategy({"window": 4, "std_dev": 0.5})
+    wf_bt = Backtester(windfall_df, wf_strat)
+    wf_bt.run()
+    wf_full = wf_bt.get_performance_metrics()
+    assert wf_full is not None
+    wf_cache = MeanReversionStrategy.precompute_indicators(windfall_df, [4])
+    wf_sig, wf_chg = wf_strat.generate_signals_from_cache(wf_cache)
+    wf_pre = precompute_single_asset_returns(windfall_df)
+    for metric in OPTIMISATION_METRICS:
+        wf_fast = score_single_asset_signals(
+            wf_sig, wf_chg, wf_pre, 0.0, optimisation_metric=metric
+        )
+        assert wf_fast["Total Return"] == pytest.approx(-1.0)
+        assert wf_fast["Trade Events"] == pytest.approx(wf_full["Trade Events"])
+        if metric in ("Sharpe Ratio", "Sortino Ratio", "Calmar Ratio"):
+            assert math.isnan(wf_full[metric])
+            assert math.isnan(wf_fast[metric])
+
+    # Bankrupt run with negative Sortino preserves the negative finite Sortino.
+    crash_dates = [
+        datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(6)
+    ]
+    crash_df = pl.DataFrame(
+        {"Date": crash_dates, "Close": [100.0, 100.0, 110.0, 250.0, 240.0, 230.0]}
+    )
+    crash_bt = Backtester(
+        crash_df,
+        MockHoldingStrategy({"signals": [0.0, -1.0, -1.0, -1.0, -1.0, -1.0]}),
+    )
+    crash_bt.run()
+    crash_full = crash_bt.get_performance_metrics()
+    assert crash_full is not None
+    for metric in ("Sharpe Ratio", "Sortino Ratio", "Calmar Ratio"):
+        crash_opt = crash_bt.get_optimisation_metrics(
+            optimisation_metric=metric, include_trade_events=True
+        )
+        assert crash_opt is not None
+        assert crash_opt["Trade Events"] == pytest.approx(crash_full["Trade Events"])
+        if metric == "Calmar Ratio":
+            assert math.isnan(crash_opt[metric])
+            assert math.isnan(crash_full[metric])
+        else:
+            assert crash_opt[metric] < 0.0
+            assert crash_opt[metric] == pytest.approx(crash_full[metric])

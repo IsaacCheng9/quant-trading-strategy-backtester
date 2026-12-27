@@ -74,6 +74,76 @@ MIN_CANDIDATE_TRAIN_ROWS = 2
 MIN_CANDIDATE_VALIDATION_ROWS = 1
 MIN_CANDIDATE_HISTORY_FRACTION = 0.5
 
+OPTIMISATION_METRICS: tuple[str, ...] = getattr(
+    _backtester,
+    "OPTIMISATION_METRICS",
+    ("Sharpe Ratio", "Sortino Ratio", "Calmar Ratio", "Total Return"),
+)
+DEFAULT_OPTIMISATION_METRIC: str = getattr(
+    _backtester,
+    "DEFAULT_OPTIMISATION_METRIC",
+    "Sharpe Ratio",
+)
+
+
+def validate_optimisation_options(
+    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
+    min_trades: int = 0,
+) -> None:
+    """Validate optimisation objective metric name and minimum trade filter.
+
+    Args:
+        optimisation_metric: Name of the metric used to rank candidates.
+        min_trades: Minimum number of trade events required per candidate.
+
+    Raises:
+        ValueError: If ``optimisation_metric`` is unsupported or
+            ``min_trades`` is negative or not an integer.
+    """
+    validator = getattr(_backtester, "validate_optimisation_options", None)
+    if callable(validator):
+        validator(optimisation_metric, min_trades)
+        return
+    if optimisation_metric not in OPTIMISATION_METRICS:
+        raise ValueError(
+            f"Unsupported optimisation_metric '{optimisation_metric}'. "
+            f"Expected one of: {', '.join(OPTIMISATION_METRICS)}"
+        )
+    if (
+        isinstance(min_trades, bool)
+        or not isinstance(min_trades, int)
+        or min_trades < 0
+    ):
+        raise ValueError("min_trades must be a non-negative integer")
+
+
+def _meets_min_trades(metrics: Mapping[str, float], min_trades: int) -> bool:
+    """Return True when candidate metrics satisfy the minimum trade count."""
+    if min_trades <= 0:
+        return True
+    trade_events = metrics.get("Trade Events")
+    if trade_events is None or not math.isfinite(trade_events):
+        return False
+    return trade_events >= min_trades
+
+
+def _build_grid_result_row(
+    params: Mapping[str, Any],
+    metrics: Mapping[str, float],
+    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
+) -> dict[str, Any]:
+    """Build one grid-search record with parameters and ranking metrics."""
+    row: dict[str, Any] = {
+        **params,
+        "Total Return": float(metrics.get("Total Return", float("nan"))),
+        "Sharpe Ratio": float(metrics.get("Sharpe Ratio", float("nan"))),
+        "Trade Events": float(metrics.get("Trade Events", 0.0)),
+    }
+    if optimisation_metric not in row:
+        row[optimisation_metric] = float(metrics.get(optimisation_metric, float("nan")))
+    return row
+
+
 ProgressCallback = Callable[[int, int, str], None]
 StatusCallback = Callable[[str], None]
 CutoffCallback = Callable[[datetime.date], None]
@@ -1570,8 +1640,9 @@ class _CachedGridEvaluator:
         *,
         end: int | None = None,
         long_only_solvent: bool | None = None,
+        optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
     ) -> dict[str, float]:
-        """Score one parameter combination returning Total Return and Sharpe."""
+        """Score one parameter combination for the requested objective."""
         if (
             self.strategy_type == "Moving Average Crossover"
             and self.ma_cache is not None
@@ -1588,6 +1659,7 @@ class _CachedGridEvaluator:
                 self.cost_rate,
                 end=end,
                 long_only_solvent=long_only_solvent,
+                optimisation_metric=optimisation_metric,
             )
 
         if (
@@ -1605,6 +1677,7 @@ class _CachedGridEvaluator:
                 self.single_returns,
                 self.cost_rate,
                 end=end,
+                optimisation_metric=optimisation_metric,
             )
 
         if (
@@ -1624,6 +1697,7 @@ class _CachedGridEvaluator:
                 self.pairs_returns,
                 self.cost_rate,
                 end=end,
+                optimisation_metric=optimisation_metric,
             )
 
         raise ValueError(f"Unsupported cached strategy type: {self.strategy_type}")
@@ -1638,20 +1712,20 @@ def _optimise_strategy_params_for_ranking(
     transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
     grid_results_callback: GridResultsCallback | None = None,
+    *,
+    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
+    min_trades: int = 0,
 ) -> tuple[dict[str, int | float], dict[str, float]]:
     """Run grid search returning winning params and lightweight ranking metrics."""
+    validate_optimisation_options(optimisation_metric, min_trades)
     if optimise_strategy_params is not _DEFAULT_OPTIMISE_STRATEGY_PARAMS:
+        extra_kwargs: dict[str, Any] = {}
         if grid_results_callback is not None:
-            return optimise_strategy_params(
-                data,
-                strategy_type,
-                parameter_ranges,
-                tickers,
-                initial_capital=initial_capital,
-                transaction_cost_bps=transaction_cost_bps,
-                slippage_bps=slippage_bps,
-                grid_results_callback=grid_results_callback,
-            )
+            extra_kwargs["grid_results_callback"] = grid_results_callback
+        if optimisation_metric != DEFAULT_OPTIMISATION_METRIC:
+            extra_kwargs["optimisation_metric"] = optimisation_metric
+        if min_trades != 0:
+            extra_kwargs["min_trades"] = min_trades
         return optimise_strategy_params(
             data,
             strategy_type,
@@ -1660,6 +1734,7 @@ def _optimise_strategy_params_for_ranking(
             initial_capital=initial_capital,
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
+            **extra_kwargs,
         )
 
     param_combinations = _valid_parameter_combinations(strategy_type, parameter_ranges)
@@ -1684,32 +1759,43 @@ def _optimise_strategy_params_for_ranking(
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
             grid_results_callback=grid_results_callback,
+            optimisation_metric=optimisation_metric,
+            min_trades=min_trades,
         )
 
     long_only_solvent = evaluator.is_long_only_solvent()
     best_params: dict[str, int | float] | None = None
     best_metrics: dict[str, float] | None = None
     best_rank: tuple[int, float] | None = None
+    qualified_candidates = 0
     grid_results: list[dict[str, Any]] | None = (
         [] if grid_results_callback is not None else None
     )
 
     for current_params in param_combinations:
-        metrics = evaluator.score(current_params, long_only_solvent=long_only_solvent)
+        metrics = evaluator.score(
+            current_params,
+            long_only_solvent=long_only_solvent,
+            optimisation_metric=optimisation_metric,
+        )
         if grid_results is not None:
             grid_results.append(
-                {
-                    **current_params,
-                    "Total Return": float(metrics.get("Total Return", float("nan"))),
-                    "Sharpe Ratio": float(metrics.get("Sharpe Ratio", float("nan"))),
-                }
+                _build_grid_result_row(current_params, metrics, optimisation_metric)
             )
-        rank = _optimisation_rank_key(metrics)
+        if not _meets_min_trades(metrics, min_trades):
+            continue
+        qualified_candidates += 1
+        rank = _optimisation_rank_key(metrics, optimisation_metric)
         if rank is not None and (best_rank is None or rank > best_rank):
             best_rank = rank
             best_params = current_params
             best_metrics = metrics
 
+    if min_trades > 0 and qualified_candidates == 0:
+        raise ValueError(
+            "No valid parameter combinations met the minimum trade "
+            f"requirement ({min_trades})"
+        )
     if best_params is None or best_metrics is None:
         raise ValueError("Parameter optimisation failed")
 
@@ -1727,8 +1813,12 @@ def _score_single_candidate_for_ranking(
     initial_capital: float = DEFAULT_INITIAL_CAPITAL,
     transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+    *,
+    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
+    include_trade_events: bool = False,
 ) -> dict[str, float]:
     """Score a single fixed-parameter candidate using lightweight metrics."""
+    validate_optimisation_options(optimisation_metric)
     if not _can_use_cached_grid_search(strategy_type, data):
         _, train_metrics = run_backtest(
             data,
@@ -1751,7 +1841,10 @@ def _score_single_candidate_for_ranking(
         tickers=tickers,
     )
     backtester.run()
-    metrics = backtester.get_optimisation_metrics()
+    metrics = backtester.get_optimisation_metrics(
+        optimisation_metric=optimisation_metric,
+        include_trade_events=include_trade_events,
+    )
     if metrics is None:
         raise ValueError("No results available for the selected ticker and date range")
     return metrics
@@ -1794,6 +1887,8 @@ def run_walk_forward_optimisation(
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
     *,
     grid_results_callback: GridResultsCallback | None = None,
+    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
+    min_trades: int = 0,
 ) -> tuple[dict[str, int | float], pl.DataFrame, dict[str, float]]:
     """Run walk-forward optimisation and return stitched OOS results.
 
@@ -1814,11 +1909,14 @@ def run_walk_forward_optimisation(
         slippage_bps: Slippage per trade in basis points.
         grid_results_callback: Optional callback invoked with the final fold's
             strictly in-sample grid evaluation records.
+        optimisation_metric: Metric used to rank candidate combinations.
+        min_trades: Minimum number of trade events required per candidate.
 
     Returns:
         A tuple containing the final-fold optimal parameters, stitched
         out-of-sample results DataFrame, and stitched performance metrics.
     """
+    validate_optimisation_options(optimisation_metric, min_trades)
     best_params, _, fold_results = walk_forward_optimise(
         data,
         strategy_type,
@@ -1831,6 +1929,8 @@ def run_walk_forward_optimisation(
         transaction_cost_bps=transaction_cost_bps,
         slippage_bps=slippage_bps,
         grid_results_callback=grid_results_callback,
+        optimisation_metric=optimisation_metric,
+        min_trades=min_trades,
     )
     stitched_results, stitched_metrics = stitch_walk_forward_oos_results(
         fold_results,
@@ -1869,6 +1969,8 @@ def run_optimisation(
     cutoff_date: datetime.date | None = None,
     cutoff_callback: CutoffCallback | None = None,
     grid_results_callback: GridResultsCallback | None = None,
+    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
+    min_trades: int = 0,
 ) -> tuple[dict[str, Any], dict[str, float]]:
     """Run optimisation for strategy parameters or ticker selection.
 
@@ -1900,12 +2002,15 @@ def run_optimisation(
             selection to capture its shared calendar cutoff date.
         grid_results_callback: Optional callback invoked once with the
             in-sample parameter grid evaluation records.
+        optimisation_metric: Metric used to rank candidates.
+        min_trades: Minimum number of trade events required per candidate.
 
     Returns:
         A tuple containing:
             - Optimised strategy parameters or selected ticker parameters.
             - Performance metrics for the optimised strategy.
     """
+    validate_optimisation_options(optimisation_metric, min_trades)
     if strategy_type == "Buy and Hold":
         top_companies_loader = (
             get_top_companies
@@ -1925,6 +2030,8 @@ def run_optimisation(
             slippage_bps=slippage_bps,
             load_many_tickers=load_many_tickers,
             cutoff_callback=cutoff_callback,
+            optimisation_metric=optimisation_metric,
+            min_trades=min_trades,
         )
         if status_callback is not None:
             status_callback(f"Best ticker for Buy and Hold: {best_ticker}")
@@ -1940,6 +2047,8 @@ def run_optimisation(
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
             grid_results_callback=grid_results_callback,
+            optimisation_metric=optimisation_metric,
+            min_trades=min_trades,
         )
         if fold_results_callback is not None:
             fold_results_callback(fold_results)
@@ -1965,6 +2074,8 @@ def run_optimisation(
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
             grid_results_callback=grid_results_callback,
+            optimisation_metric=optimisation_metric,
+            min_trades=min_trades,
         )
 
     return strategy_params, metrics
@@ -2043,13 +2154,16 @@ def optimise_buy_and_hold_ticker(
     | None = None,
     *,
     cutoff_callback: CutoffCallback | None = None,
+    optimisation_metric: str = "Total Return",
+    min_trades: int = 0,
 ) -> tuple[str, dict[str, Any], dict[str, float]]:
     """Optimise ticker selection for the Buy and Hold strategy.
 
     Split all candidate tickers using one shared 70/30 calendar cutoff date
     and require each candidate to cover at least half of the shared training
-    and validation calendars. Rank eligible candidates by total return on
-    training data, then re-evaluate the winner on test data.
+    and validation calendars. Rank eligible candidates by
+    ``optimisation_metric`` (default ``Total Return``) on training data, then
+    re-evaluate the winner on test data.
 
     Args:
         top_companies: List of tuples containing ticker symbols and market
@@ -2069,15 +2183,20 @@ def optimise_buy_and_hold_ticker(
         cutoff_callback: Optional keyword-only callback invoked with the
             shared calendar cutoff date (first validation date, inclusive)
             once computed.
+        optimisation_metric: Metric used to rank candidates (defaults to
+            ``Total Return``).
+        min_trades: Minimum number of trade events required per candidate.
 
     Returns:
         A tuple containing the best ticker, strategy parameters, and
         out-of-sample performance metrics.
     """
+    validate_optimisation_options(optimisation_metric, min_trades)
     best_ticker = None
     best_test_data = None
     best_rank: tuple[int, float] | None = None
     evaluated_tickers = 0
+    qualified_tickers = 0
     total_tickers = len(top_companies)
 
     candidate_data, calendar_split = _load_single_ticker_candidates(
@@ -2120,7 +2239,10 @@ def optimise_buy_and_hold_ticker(
             )
             backtester.run()
             train_metrics = (
-                backtester.get_optimisation_metrics()
+                backtester.get_optimisation_metrics(
+                    optimisation_metric=optimisation_metric,
+                    include_trade_events=min_trades > 0,
+                )
                 if Backtester is _DEFAULT_BACKTESTER
                 else backtester.get_performance_metrics()
             )
@@ -2129,8 +2251,11 @@ def optimise_buy_and_hold_ticker(
 
         if train_metrics is None:
             continue
+        if not _meets_min_trades(train_metrics, min_trades):
+            continue
+        qualified_tickers += 1
 
-        rank = _optimisation_rank_key(train_metrics, "Total Return")
+        rank = _optimisation_rank_key(train_metrics, optimisation_metric)
         if rank is not None and (best_rank is None or rank > best_rank):
             best_rank = rank
             best_ticker = ticker
@@ -2143,6 +2268,11 @@ def optimise_buy_and_hold_ticker(
             "the held-out test split."
         )
 
+    if min_trades > 0 and evaluated_tickers > 0 and qualified_tickers == 0:
+        raise ValueError(
+            "No valid parameter combinations met the minimum trade "
+            f"requirement ({min_trades})"
+        )
     if not best_ticker or best_test_data is None:
         raise ValueError("Buy and Hold optimisation failed")
 
@@ -2182,16 +2312,19 @@ def optimise_single_ticker_strategy_ticker(
     optimise: bool | None = None,
     *,
     cutoff_callback: CutoffCallback | None = None,
+    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
+    min_trades: int = 0,
 ) -> str:
     """Optimise ticker selection for single-ticker strategies.
 
     Split all candidate tickers using one shared 70/30 calendar cutoff date
     and require each candidate to cover at least half of the shared training
-    and validation calendars. Rank eligible candidates by Sharpe ratio on
-    training data. When ``optimise`` is True (or omitted with a
-    multi-combination parameter grid), fit parameters on each candidate's
-    training split; when scalar parameters are supplied or ``optimise`` is
-    False, evaluate the first valid parameter combination directly.
+    and validation calendars. Rank eligible candidates by
+    ``optimisation_metric`` on training data. When ``optimise`` is True (or
+    omitted with a multi-combination parameter grid), fit parameters on each
+    candidate's training split; when scalar parameters are supplied or
+    ``optimise`` is False, evaluate the first valid parameter combination
+    directly.
 
     Args:
         top_companies: List of tuples containing ticker symbols and market
@@ -2217,14 +2350,17 @@ def optimise_single_ticker_strategy_ticker(
         cutoff_callback: Optional keyword-only callback invoked with the
             shared calendar cutoff date (first validation date, inclusive)
             once computed.
+        optimisation_metric: Metric used to rank candidates.
+        min_trades: Minimum number of trade events required per candidate.
 
     Returns:
         The best ticker.
 
     Raises:
-        ValueError: If strategy_params yields no valid parameter combination
-            or no candidate produces a finite Sharpe ratio.
+        ValueError: If strategy_params yields no valid parameter combination,
+            options are invalid, or no candidate qualifies.
     """
+    validate_optimisation_options(optimisation_metric, min_trades)
     valid_combinations = _valid_parameter_combinations(strategy_type, strategy_params)
     if not valid_combinations:
         raise ValueError(f"No valid parameter combinations for {strategy_type}")
@@ -2241,6 +2377,7 @@ def optimise_single_ticker_strategy_ticker(
     best_ticker = None
     best_rank: tuple[int, float] | None = None
     evaluated_tickers = 0
+    qualified_tickers = 0
     total_tickers = len(top_companies)
 
     candidate_data, calendar_split = _load_single_ticker_candidates(
@@ -2285,6 +2422,8 @@ def optimise_single_ticker_strategy_ticker(
                     initial_capital=initial_capital,
                     transaction_cost_bps=transaction_cost_bps,
                     slippage_bps=slippage_bps,
+                    optimisation_metric=optimisation_metric,
+                    min_trades=min_trades,
                 )
             else:
                 train_metrics = _score_single_candidate_for_ranking(
@@ -2295,11 +2434,17 @@ def optimise_single_ticker_strategy_ticker(
                     initial_capital=initial_capital,
                     transaction_cost_bps=transaction_cost_bps,
                     slippage_bps=slippage_bps,
+                    optimisation_metric=optimisation_metric,
+                    include_trade_events=min_trades > 0,
                 )
         except ValueError:
             continue
 
-        rank = _optimisation_rank_key(train_metrics)
+        if not _meets_min_trades(train_metrics, min_trades):
+            continue
+        qualified_tickers += 1
+
+        rank = _optimisation_rank_key(train_metrics, optimisation_metric)
         if rank is not None and (best_rank is None or rank > best_rank):
             best_rank = rank
             best_ticker = ticker
@@ -2311,6 +2456,11 @@ def optimise_single_ticker_strategy_ticker(
             "the validation split."
         )
 
+    if min_trades > 0 and evaluated_tickers > 0 and qualified_tickers == 0:
+        raise ValueError(
+            "No valid parameter combinations met the minimum trade "
+            f"requirement ({min_trades})"
+        )
     if not best_ticker:
         raise ValueError("Single ticker strategy ticker optimisation failed")
 
@@ -2329,6 +2479,9 @@ def optimise_strategy_params(
     transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
     grid_results_callback: GridResultsCallback | None = None,
+    *,
+    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
+    min_trades: int = 0,
 ) -> tuple[dict[str, int | float], dict[str, float]]:
     """Optimise strategy parameters across all valid grid combinations.
 
@@ -2351,15 +2504,19 @@ def optimise_strategy_params(
         transaction_cost_bps: Transaction cost per trade in basis points.
         slippage_bps: Slippage per trade in basis points.
         grid_results_callback: Optional callback invoked once after grid
-            evaluation with ``{**params, "Total Return": ..., "Sharpe Ratio":
-            ...}`` records for every evaluated in-sample combination.
+            evaluation with parameter and metric records for every evaluated
+            in-sample combination.
+        optimisation_metric: Metric used to rank candidate combinations.
+        min_trades: Minimum number of trade events required per candidate.
 
     Returns:
         A tuple containing the best parameters and their performance metrics.
     """
+    validate_optimisation_options(optimisation_metric, min_trades)
     best_params = None
     best_metrics = None
     best_rank: tuple[int, float] | None = None
+    qualified_candidates = 0
     grid_results: list[dict[str, Any]] | None = (
         [] if grid_results_callback is not None else None
     )
@@ -2403,25 +2560,29 @@ def optimise_strategy_params(
                 )
 
             score_metrics = evaluator.score(
-                current_params, long_only_solvent=long_only_solvent
+                current_params,
+                long_only_solvent=long_only_solvent,
+                optimisation_metric=optimisation_metric,
             )
             if grid_results is not None:
                 grid_results.append(
-                    {
-                        **current_params,
-                        "Total Return": float(
-                            score_metrics.get("Total Return", float("nan"))
-                        ),
-                        "Sharpe Ratio": float(
-                            score_metrics.get("Sharpe Ratio", float("nan"))
-                        ),
-                    }
+                    _build_grid_result_row(
+                        current_params, score_metrics, optimisation_metric
+                    )
                 )
-            rank = _optimisation_rank_key(score_metrics)
+            if not _meets_min_trades(score_metrics, min_trades):
+                continue
+            qualified_candidates += 1
+            rank = _optimisation_rank_key(score_metrics, optimisation_metric)
             if rank is not None and (best_rank is None or rank > best_rank):
                 best_rank = rank
                 best_params = current_params
 
+        if min_trades > 0 and qualified_candidates == 0:
+            raise ValueError(
+                "No valid parameter combinations met the minimum trade "
+                f"requirement ({min_trades})"
+            )
         if best_params is None:
             raise ValueError("Parameter optimisation failed")
 
@@ -2473,19 +2634,23 @@ def optimise_strategy_params(
         )
         if grid_results is not None:
             grid_results.append(
-                {
-                    **current_params,
-                    "Total Return": float(metrics.get("Total Return", float("nan"))),
-                    "Sharpe Ratio": float(metrics.get("Sharpe Ratio", float("nan"))),
-                }
+                _build_grid_result_row(current_params, metrics, optimisation_metric)
             )
+        if not _meets_min_trades(metrics, min_trades):
+            continue
+        qualified_candidates += 1
 
-        rank = _optimisation_rank_key(metrics)
+        rank = _optimisation_rank_key(metrics, optimisation_metric)
         if rank is not None and (best_rank is None or rank > best_rank):
             best_rank = rank
             best_params = current_params
             best_metrics = metrics
 
+    if min_trades > 0 and qualified_candidates == 0:
+        raise ValueError(
+            "No valid parameter combinations met the minimum trade "
+            f"requirement ({min_trades})"
+        )
     if best_params is None or best_metrics is None:
         raise ValueError("Parameter optimisation failed")
 
@@ -2535,14 +2700,16 @@ def optimise_pairs_trading_tickers(
     *,
     cutoff_callback: CutoffCallback | None = None,
     grid_results_callback: GridResultsCallback | None = None,
+    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
+    min_trades: int = 0,
 ) -> tuple[tuple[str, str], dict[str, Any], dict[str, float]]:
     """Optimise ticker pair selection and parameters for pairs trading.
 
     Split all candidate pairs using one shared 70/30 calendar cutoff date and
     require each pair to cover at least half of the shared training and
-    validation calendars. Rank eligible cointegrated pairs by Sharpe ratio on
-    training data. When ``optimise`` is True, fit parameters on training data
-    and evaluate the winning pair on test data.
+    validation calendars. Rank eligible cointegrated pairs by
+    ``optimisation_metric`` on training data. When ``optimise`` is True, fit
+    parameters on training data and evaluate the winning pair on test data.
 
     Args:
         top_companies: List of tuples containing ticker symbols and market
@@ -2573,11 +2740,15 @@ def optimise_pairs_trading_tickers(
         grid_results_callback: Optional keyword-only callback invoked once
             with the winning pair's strictly in-sample parameter grid
             evaluation records when ``optimise=True``.
+        optimisation_metric: Metric used to rank candidate pairs and parameter
+            combinations.
+        min_trades: Minimum number of trade events required per candidate.
 
     Returns:
         A tuple containing the best ticker pair, best parameters, and best
         metrics.
     """
+    validate_optimisation_options(optimisation_metric, min_trades)
     best_pair = None
     best_params = None
     best_context_data = None
@@ -2585,6 +2756,7 @@ def optimise_pairs_trading_tickers(
     best_rank: tuple[int, float] | None = None
     best_grid_results: list[dict[str, Any]] | None = None
     evaluated_pairs = 0
+    qualified_pairs = 0
 
     parameter_combinations = 0
     optimisation_parameter_ranges = None
@@ -2710,6 +2882,8 @@ def optimise_pairs_trading_tickers(
                         if grid_results_callback is not None
                         else None
                     ),
+                    optimisation_metric=optimisation_metric,
+                    min_trades=min_trades,
                 )
             except ValueError:
                 end_time = time.time()
@@ -2727,6 +2901,8 @@ def optimise_pairs_trading_tickers(
                     initial_capital=initial_capital,
                     transaction_cost_bps=transaction_cost_bps,
                     slippage_bps=slippage_bps,
+                    optimisation_metric=optimisation_metric,
+                    include_trade_events=min_trades > 0,
                 )
             except ValueError:
                 end_time = time.time()
@@ -2734,7 +2910,13 @@ def optimise_pairs_trading_tickers(
                 continue
             current_params = strategy_params
 
-        rank = _optimisation_rank_key(train_metrics)
+        if not _meets_min_trades(train_metrics, min_trades):
+            end_time = time.time()
+            prev_pair_processing_time = end_time - start_time
+            continue
+        qualified_pairs += 1
+
+        rank = _optimisation_rank_key(train_metrics, optimisation_metric)
         if rank is not None and (best_rank is None or rank > best_rank):
             best_rank = rank
             best_pair = (ticker1, ticker2)
@@ -2746,6 +2928,12 @@ def optimise_pairs_trading_tickers(
         end_time = time.time()
         prev_pair_processing_time = end_time - start_time
 
+    cointegrated_pairs = evaluated_pairs - rejected_pairs
+    if min_trades > 0 and cointegrated_pairs > 0 and qualified_pairs == 0:
+        raise ValueError(
+            "No valid parameter combinations met the minimum trade "
+            f"requirement ({min_trades})"
+        )
     if (
         best_pair is None
         or best_params is None
@@ -2754,11 +2942,10 @@ def optimise_pairs_trading_tickers(
     ):
         raise ValueError(
             "Pairs trading optimisation failed: no cointegrated pair produced "
-            f"a finite Sharpe ratio ({rejected_pairs} pairs rejected by "
+            f"a finite {optimisation_metric} ({rejected_pairs} pairs rejected by "
             "cointegration filter)"
         )
 
-    cointegrated_pairs = evaluated_pairs - rejected_pairs
     if status_callback is not None:
         status_callback(
             f"Pair selection evaluated {evaluated_pairs} of {total_combinations} "
@@ -2880,6 +3067,8 @@ def walk_forward_optimise(
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
     *,
     grid_results_callback: GridResultsCallback | None = None,
+    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
+    min_trades: int = 0,
 ) -> tuple[dict[str, int | float], dict[str, float], list[dict[str, Any]]]:
     """Optimise strategy parameters using walk-forward validation.
 
@@ -2910,6 +3099,8 @@ def walk_forward_optimise(
         grid_results_callback: Optional keyword-only callback invoked once
             with the final fold's strictly in-sample parameter grid
             evaluation records.
+        optimisation_metric: Metric used to rank candidate combinations.
+        min_trades: Minimum number of trade events required per candidate.
 
     Returns:
         A tuple containing:
@@ -2917,6 +3108,7 @@ def walk_forward_optimise(
             - Stitched out-of-sample metrics across all folds.
             - Per-fold results with params, oos_metrics, and oos_results.
     """
+    validate_optimisation_options(optimisation_metric, min_trades)
     n_rows = len(data)
     segment_size = n_rows // (n_folds + 1)
     if segment_size < 2:
@@ -2967,6 +3159,7 @@ def walk_forward_optimise(
         best_rank: tuple[int, float] | None = None
         best_sharpe = float("nan")
         best_params: dict[str, int | float] | None = None
+        qualified_candidates = 0
         long_only_solvent = (
             evaluator.is_long_only_solvent(end=train_end)
             if evaluator is not None
@@ -2989,6 +3182,7 @@ def walk_forward_optimise(
                     current_params,
                     end=train_end,
                     long_only_solvent=long_only_solvent,
+                    optimisation_metric=optimisation_metric,
                 )
             else:
                 _, metrics = run_backtest(
@@ -3002,22 +3196,22 @@ def walk_forward_optimise(
                 )
             if fold_grid_results is not None:
                 fold_grid_results.append(
-                    {
-                        **current_params,
-                        "Total Return": float(
-                            metrics.get("Total Return", float("nan"))
-                        ),
-                        "Sharpe Ratio": float(
-                            metrics.get("Sharpe Ratio", float("nan"))
-                        ),
-                    }
+                    _build_grid_result_row(current_params, metrics, optimisation_metric)
                 )
-            rank = _optimisation_rank_key(metrics)
+            if not _meets_min_trades(metrics, min_trades):
+                continue
+            qualified_candidates += 1
+            rank = _optimisation_rank_key(metrics, optimisation_metric)
             if rank is not None and (best_rank is None or rank > best_rank):
                 best_rank = rank
                 best_sharpe = float(metrics.get("Sharpe Ratio", float("nan")))
                 best_params = current_params
 
+        if min_trades > 0 and qualified_candidates == 0:
+            raise ValueError(
+                "No valid parameter combinations met the minimum trade "
+                f"requirement ({min_trades}) on fold {fold + 1}"
+            )
         if best_params is None:
             raise ValueError(f"Walk-forward optimisation failed on fold {fold + 1}")
         if fold_grid_results is not None:
