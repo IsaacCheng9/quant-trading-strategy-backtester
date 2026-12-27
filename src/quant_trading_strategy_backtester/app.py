@@ -1070,6 +1070,10 @@ def prepare_pairs_trading_strategy_without_optimisation(
               otherwise the initial strategy parameters.
             - Stitched walk-forward (results, metrics) when optimise and
               walk_forward are True, otherwise None.
+
+    Raises:
+        ValueError: If walk-forward optimisation does not have enough data for
+            the configured folds.
     """
     ticker1, ticker2 = ticker
     data = _cached_load_yfinance_data_two_tickers(
@@ -1081,11 +1085,12 @@ def prepare_pairs_trading_strategy_without_optimisation(
 
     if optimise and walk_forward:
         segment_size = len(data) // (WALK_FORWARD_FOLDS + 1)
-        cointegration_data = (
-            data[:segment_size]
-            if segment_size >= 2
-            else get_training_data(data, walk_forward=False)
-        )
+        if segment_size < 2:
+            raise ValueError(
+                f"Not enough data for {WALK_FORWARD_FOLDS} folds: "
+                f"{len(data)} rows, need at least {2 * (WALK_FORWARD_FOLDS + 1)}"
+            )
+        cointegration_data = data[:segment_size]
         cointegration_context = "initial walk-forward training window"
     elif optimise:
         cointegration_data = get_training_data(data, walk_forward=False)

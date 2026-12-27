@@ -3458,3 +3458,64 @@ def test_main_rejects_missing_sidebar_dates_with_clean_error(
     assert "start date" in errors[0].lower()
     assert "end date" in errors[0].lower()
     assert "cached_backtest_bundle" not in fake_session_state
+
+
+def test_main_pairs_walk_forward_short_history_skips_cointegration_and_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify short-history walk-forward pairs fails before cointegration."""
+    n_rows = 10
+    dates = [
+        datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(n_rows)
+    ]
+    pair_data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close_1": [100.0 + i for i in range(n_rows)],
+            "Close_2": [200.0 + i * 1.5 for i in range(n_rows)],
+        }
+    )
+    config = BacktestConfig(
+        ticker=("AAPL", "MSFT"),
+        start_date=dates[0],
+        end_date=dates[-1],
+        strategy_type="Pairs Trading",
+        auto_select_tickers=False,
+        optimise=True,
+        walk_forward=True,
+        strategy_params={
+            "window": [5],
+            "entry_z_score": [2.0],
+            "exit_z_score": [0.5],
+        },
+    )
+    fake_session_state: dict[str, Any] = {}
+    errors: list[str] = []
+    warnings: list[str] = []
+    successes: list[str] = []
+    coint_calls = 0
+    saved_store = InMemoryStrategyStore()
+
+    def spy_cointegration(_df: pl.DataFrame) -> cointegration.CointegrationResult:
+        nonlocal coint_calls
+        coint_calls += 1
+        return cointegration.evaluate_cointegration(_df)
+
+    monkeypatch.setattr(app.st, "session_state", fake_session_state)
+    monkeypatch.setattr(app.st, "error", errors.append)
+    monkeypatch.setattr(app.st, "warning", warnings.append)
+    monkeypatch.setattr(app.st, "success", successes.append)
+    monkeypatch.setattr(app, "get_sidebar_inputs", lambda: (config, True))
+    monkeypatch.setattr(app, "load_yfinance_data_two_tickers", lambda *_a: pair_data)
+    monkeypatch.setattr(app, "evaluate_cointegration", spy_cointegration)
+    monkeypatch.setattr(app, "_get_strategy_store", lambda: saved_store)
+
+    app.main()
+
+    assert coint_calls == 0
+    assert warnings == []
+    assert successes == []
+    assert len(errors) == 1
+    assert f"Not enough data for {WALK_FORWARD_FOLDS} folds" in errors[0]
+    assert "cached_backtest_bundle" not in fake_session_state
+    assert saved_store.list_recent() == []
