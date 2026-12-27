@@ -85,7 +85,9 @@ def _validate_date_range(start_date: datetime.date, end_date: datetime.date) -> 
         raise ValueError("start_date must be earlier than end_date")
 
 
-def _normalise_single_ticker_columns(data: pd.DataFrame, ticker: str) -> pd.DataFrame:
+def _normalise_single_ticker_columns(
+    data: pd.DataFrame, ticker: str, *, include_open: bool = False
+) -> pd.DataFrame:
     """Flatten flat or MultiIndex yfinance columns for a single ticker."""
     frame = data.copy()
     if isinstance(frame.columns, pd.MultiIndex):
@@ -116,21 +118,37 @@ def _normalise_single_ticker_columns(data: pd.DataFrame, ticker: str) -> pd.Data
             f"Expected exactly one Close column for {ticker}, found {close_count}"
         )
 
+    if include_open:
+        open_count = sum(1 for col in frame.columns if col == "Open")
+        if open_count != 1:
+            raise ValueError(
+                f"Expected exactly one Open column for {ticker}, found {open_count}"
+            )
+
     return frame
 
 
-def _empty_one_ticker_data() -> pl.DataFrame:
+def _empty_one_ticker_data(*, include_open: bool = False) -> pl.DataFrame:
     """Return the empty schema expected by single-ticker callers."""
-    return pl.DataFrame(
-        schema={
+    schema: dict[str, pl.DataType | type[pl.DataType]] = {
+        "Date": pl.Datetime,
+        "Close": pl.Float64,
+    }
+    if include_open:
+        schema = {
             "Date": pl.Datetime,
+            "Open": pl.Float64,
             "Close": pl.Float64,
         }
-    )
+    return pl.DataFrame(schema=schema)
 
 
 def load_yfinance_data_one_ticker(
-    ticker: str, start_date: datetime.date, end_date: datetime.date
+    ticker: str,
+    start_date: datetime.date,
+    end_date: datetime.date,
+    *,
+    include_open: bool = False,
 ) -> pl.DataFrame:
     """Fetch adjusted historical stock data for one ticker from Yahoo Finance.
 
@@ -141,14 +159,17 @@ def load_yfinance_data_one_ticker(
         ticker: The stock ticker symbol.
         start_date: Inclusive start date for the data.
         end_date: Inclusive end date for the data.
+        include_open: If True, require and validate a non-null, non-NaN
+            Float64 ``Open`` column alongside ``Close``.
 
     Returns:
         A chronologically sorted, date-deduplicated Polars DataFrame
-        containing adjusted historical stock data with valid Close values.
+        containing adjusted historical stock data with valid Close (and
+        optionally Open) values.
 
     Raises:
         ValueError: If start_date is on or after end_date, ticker is empty,
-            or yfinance returns malformed columns.
+            or yfinance returns malformed or missing required columns.
     """
     _validate_date_range(start_date, end_date)
     normalised_ticker = ticker.strip().upper()
@@ -164,26 +185,40 @@ def load_yfinance_data_one_ticker(
     )
     data = cast(pd.DataFrame | None, raw_data)
     if data is None or data.empty:
-        return _empty_one_ticker_data()
+        return _empty_one_ticker_data(include_open=include_open)
 
-    frame = _normalise_single_ticker_columns(data, normalised_ticker)
+    frame = _normalise_single_ticker_columns(
+        data, normalised_ticker, include_open=include_open
+    )
     if "Date" not in frame.columns:
         frame.index.name = "Date"
         frame = frame.reset_index()
 
     result = pl.from_pandas(frame)
-    result = result.with_columns(pl.col("Close").cast(pl.Float64)).filter(
+    cast_exprs = [pl.col("Close").cast(pl.Float64)]
+    valid_mask = (
         pl.col("Date").is_not_null()
         & pl.col("Close").is_not_null()
         & pl.col("Close").is_not_nan()
     )
+    if include_open:
+        cast_exprs.append(pl.col("Open").cast(pl.Float64))
+        valid_mask = (
+            valid_mask & pl.col("Open").is_not_null() & pl.col("Open").is_not_nan()
+        )
+    result = result.with_columns(cast_exprs).filter(valid_mask)
     return result.sort("Date", maintain_order=True).unique(
         subset=["Date"], keep="last", maintain_order=True
     )
 
 
 def load_yfinance_data_two_tickers(
-    ticker1: str, ticker2: str, start_date: datetime.date, end_date: datetime.date
+    ticker1: str,
+    ticker2: str,
+    start_date: datetime.date,
+    end_date: datetime.date,
+    *,
+    include_open: bool = False,
 ) -> pl.DataFrame:
     """Fetch adjusted historical stock data for two tickers from Yahoo Finance.
 
@@ -195,15 +230,18 @@ def load_yfinance_data_two_tickers(
         ticker2: The second stock ticker symbol.
         start_date: Inclusive start date for the data.
         end_date: Inclusive end date for the data.
+        include_open: If True, also include validated Float64 ``Open_1`` and
+            ``Open_2`` columns alongside ``Close_1`` and ``Close_2``.
 
     Returns:
         A chronologically sorted, date-deduplicated Polars DataFrame
-        containing adjusted historical close prices for both tickers.
+        containing adjusted historical close (and optionally open) prices for
+        both tickers.
 
     Raises:
         ValueError: If start_date is on or after end_date, if either ticker is
             empty, if both tickers are identical, or if yfinance returns
-            malformed columns.
+            malformed or missing required columns.
     """
     _validate_date_range(start_date, end_date)
     ticker1 = ticker1.strip().upper()
@@ -220,7 +258,7 @@ def load_yfinance_data_two_tickers(
     )
     data = cast(pd.DataFrame | None, raw_data)
     if data is None or data.empty:
-        return _empty_two_ticker_data()
+        return _empty_two_ticker_data(include_open=include_open)
 
     if not isinstance(data.columns, pd.MultiIndex):
         # Treat malformed provider data as an invalid response value.
@@ -228,32 +266,52 @@ def load_yfinance_data_two_tickers(
             "Expected MultiIndex columns for two-ticker yfinance data"
         )
 
-    close_1 = _select_close_series(data, ticker1)
-    close_2 = _select_close_series(data, ticker2)
-    close_data = pd.DataFrame(
-        {
+    close_1 = _select_price_series(data, ticker1, "Close")
+    close_2 = _select_price_series(data, ticker2, "Close")
+    frame_columns: dict[str, Any] = {
+        "Date": data.index,
+        "Close_1": close_1.to_numpy(),
+        "Close_2": close_2.to_numpy(),
+    }
+    cast_exprs = [
+        pl.col("Close_1").cast(pl.Float64),
+        pl.col("Close_2").cast(pl.Float64),
+    ]
+    valid_mask = (
+        pl.col("Date").is_not_null()
+        & pl.col("Close_1").is_not_null()
+        & pl.col("Close_2").is_not_null()
+        & pl.col("Close_1").is_not_nan()
+        & pl.col("Close_2").is_not_nan()
+    )
+    if include_open:
+        open_1 = _select_price_series(data, ticker1, "Open")
+        open_2 = _select_price_series(data, ticker2, "Open")
+        frame_columns = {
             "Date": data.index,
+            "Open_1": open_1.to_numpy(),
+            "Open_2": open_2.to_numpy(),
             "Close_1": close_1.to_numpy(),
             "Close_2": close_2.to_numpy(),
         }
-    )
+        cast_exprs = [
+            pl.col("Open_1").cast(pl.Float64),
+            pl.col("Open_2").cast(pl.Float64),
+            *cast_exprs,
+        ]
+        valid_mask = (
+            valid_mask
+            & pl.col("Open_1").is_not_null()
+            & pl.col("Open_2").is_not_null()
+            & pl.col("Open_1").is_not_nan()
+            & pl.col("Open_2").is_not_nan()
+        )
 
-    # Convert to Polars and remove rows with null or NaN close prices.
+    price_data = pd.DataFrame(frame_columns)
+
+    # Convert to Polars and remove rows with null or NaN required prices.
     combined_data = (
-        pl.from_pandas(close_data)
-        .with_columns(
-            [
-                pl.col("Close_1").cast(pl.Float64),
-                pl.col("Close_2").cast(pl.Float64),
-            ]
-        )
-        .filter(
-            pl.col("Date").is_not_null()
-            & pl.col("Close_1").is_not_null()
-            & pl.col("Close_2").is_not_null()
-            & pl.col("Close_1").is_not_nan()
-            & pl.col("Close_2").is_not_nan()
-        )
+        pl.from_pandas(price_data).with_columns(cast_exprs).filter(valid_mask)
     )
 
     return combined_data.sort("Date", maintain_order=True).unique(
@@ -261,35 +319,53 @@ def load_yfinance_data_two_tickers(
     )
 
 
-def _select_close_series(data: pd.DataFrame, ticker: str) -> pd.Series:
-    """
-    Select a ticker's close series from either yfinance MultiIndex layout.
+def _select_price_series(
+    data: pd.DataFrame, ticker: str, field: str = "Close"
+) -> pd.Series:
+    """Select a ticker's price series from either yfinance MultiIndex layout.
 
     Args:
         data: The yfinance response for multiple tickers.
-        ticker: The ticker whose close prices should be selected.
+        ticker: The ticker whose price series should be selected.
+        field: OHLC field name to match (e.g. ``Close`` or ``Open``).
 
     Returns:
-        The ticker's close-price series.
+        The ticker's requested price series.
 
     Raises:
-        ValueError: If the response does not contain exactly one close column.
+        ValueError: If the response does not contain exactly one matching
+            column for the ticker and field.
     """
     matches = [
         column
         for column in data.columns
-        if isinstance(column, tuple) and "Close" in column and ticker in column
+        if isinstance(column, tuple) and field in column and ticker in column
     ]
     if len(matches) != 1:
         raise ValueError(
-            f"Expected exactly one Close column for {ticker}, found {len(matches)}"
+            f"Expected exactly one {field} column for {ticker}, found {len(matches)}"
         )
 
     return data[matches[0]]
 
 
-def _empty_two_ticker_data() -> pl.DataFrame:
+def _select_close_series(data: pd.DataFrame, ticker: str) -> pd.Series:
+    """Select a ticker's close series from either yfinance MultiIndex layout."""
+    return _select_price_series(data, ticker, "Close")
+
+
+def _empty_two_ticker_data(*, include_open: bool = False) -> pl.DataFrame:
     """Return the empty schema expected by pairs-trading callers."""
+    if include_open:
+        return pl.DataFrame(
+            schema={
+                "Date": pl.Datetime,
+                "Open_1": pl.Float64,
+                "Open_2": pl.Float64,
+                "Close_1": pl.Float64,
+                "Close_2": pl.Float64,
+            }
+        )
     return pl.DataFrame(
         schema={
             "Date": pl.Datetime,
