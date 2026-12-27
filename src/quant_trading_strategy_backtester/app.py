@@ -10,19 +10,21 @@ For instructions on how to run the application, refer to the README.md.
 """
 
 import datetime
+import ipaddress
 import json
 import math
 import os
 import time
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypedDict, cast
+from urllib.parse import urlparse
 
 import polars as pl
 import streamlit as st
 
-from quant_trading_strategy_backtester.backtester import Backtester
 from quant_trading_strategy_backtester.benchmark import (
     BENCHMARK_TICKER,
     calculate_benchmark_relative_metrics,
@@ -57,6 +59,7 @@ from quant_trading_strategy_backtester.optimiser import (
 from quant_trading_strategy_backtester.storage import (
     InMemoryStrategyStore,
     SQLiteStrategyStore,
+    StrategyRecord,
     StrategyStore,
 )
 from quant_trading_strategy_backtester.strategy_params import (
@@ -83,6 +86,162 @@ from quant_trading_strategy_backtester.visualisation import (
     plot_pairs_spread,
     plot_strategy_returns,
 )
+
+HISTORICAL_RESULTS_LIMIT = 25
+_STREAMLIT_CLOUD_MOUNT_DIR = Path("/mount/src")
+_STREAMLIT_CLOUD_HOME_DIRS = frozenset({"/home/appuser", "/home/adminuser"})
+_LOCALHOST_HOSTNAMES = frozenset({"localhost", "localhost."})
+
+_ACTIVE_UI_LOG: ContextVar[list[tuple[str, Any]] | None] = ContextVar(
+    "_ACTIVE_UI_LOG", default=None
+)
+
+
+class _BacktestRunBundle(TypedDict):
+    """Cached outputs from executing an active backtest configuration."""
+
+    config_key: str
+    data: pl.DataFrame
+    backtest_data: pl.DataFrame
+    ticker_display: str
+    tickers: str | list[str]
+    strategy_params: dict[str, Any]
+    results: pl.DataFrame
+    metrics: dict[str, float]
+    company_display: str
+    benchmark_metrics: dict[str, float] | None
+    benchmark_warning: str | None
+    ui_events: tuple[tuple[str, Any], ...]
+
+
+def _record_ui_event(kind: str, payload: Any) -> None:
+    """Append a UI event to the active run-bundle capture buffer if enabled."""
+    log = _ACTIVE_UI_LOG.get()
+    if log is not None:
+        log.append((kind, payload))
+
+
+def _emit_info(message: str) -> None:
+    """Display an info banner and capture it for session-state replay."""
+    st.info(message)
+    _record_ui_event("info", message)
+
+
+def _emit_warning(message: str) -> None:
+    """Display a warning banner and capture it for session-state replay."""
+    st.warning(message)
+    _record_ui_event("warning", message)
+
+
+def _emit_success(message: str) -> None:
+    """Display a success banner and capture it for session-state replay."""
+    st.success(message)
+    _record_ui_event("success", message)
+
+
+def _emit_header(title: str) -> None:
+    """Display a section header and capture it for session-state replay."""
+    st.header(title)
+    _record_ui_event("header", title)
+
+
+def _emit_write(payload: Any) -> None:
+    """Display structured content and capture it for session-state replay."""
+    st.write(payload)
+    _record_ui_event("write", payload)
+
+
+def _emit_walk_forward_results(fold_results: list[dict[str, Any]]) -> None:
+    """Display walk-forward fold details and capture them for replay."""
+    display_walk_forward_results(fold_results)
+    _record_ui_event("walk_forward_folds", fold_results)
+
+
+def _replay_ui_events(events: Sequence[tuple[str, Any]]) -> None:
+    """Replay captured diagnostic banners and optimisation summaries."""
+    for kind, payload in events:
+        if kind == "info":
+            st.info(payload)
+        elif kind == "warning":
+            st.warning(payload)
+        elif kind == "success":
+            st.success(payload)
+        elif kind == "header":
+            st.header(payload)
+        elif kind == "write":
+            st.write(payload)
+        elif kind == "walk_forward_folds":
+            display_walk_forward_results(payload)
+
+
+def _valid_close_expr(df: pl.DataFrame, col: str) -> pl.Expr | None:
+    """Return a boolean expression matching finite positive close values."""
+    if col not in df.columns:
+        return None
+    dtype = df[col].dtype
+    if dtype.is_float():
+        return pl.col(col).is_not_null() & pl.col(col).is_finite() & (pl.col(col) > 0.0)
+    if dtype.is_numeric():
+        return pl.col(col).is_not_null() & (pl.col(col) > 0)
+    return None
+
+
+def _has_valid_date_column(df: pl.DataFrame) -> bool:
+    """Return True if df has a non-null Date or Datetime column."""
+    if "Date" not in df.columns:
+        return False
+    date_col = df["Date"]
+    dtype = date_col.dtype
+    if dtype != pl.Date and not isinstance(dtype, pl.Datetime):
+        return False
+    return date_col.null_count() == 0
+
+
+def _has_valid_one_ticker_frame(df: pl.DataFrame) -> bool:
+    """Return True if df has valid temporal Date and finite positive Close."""
+    if df.is_empty() or not _has_valid_date_column(df):
+        return False
+    expr = _valid_close_expr(df, "Close")
+    if expr is None:
+        return False
+    return bool(df.select(expr.all()).item())
+
+
+def _has_valid_two_ticker_frame(df: pl.DataFrame) -> bool:
+    """Return True if df has valid temporal Date and finite positive closes."""
+    if df.is_empty() or not _has_valid_date_column(df):
+        return False
+    expr_1 = _valid_close_expr(df, "Close_1")
+    expr_2 = _valid_close_expr(df, "Close_2")
+    if expr_1 is None or expr_2 is None:
+        return False
+    return bool(df.select((expr_1 & expr_2).all()).item())
+
+
+def _has_held_out_validation_rows(
+    data: pl.DataFrame,
+    cutoff_date: datetime.date | None,
+) -> bool:
+    """Return True if data contains at least one held-out validation row."""
+    return not get_validation_data(
+        data, walk_forward=False, cutoff_date=cutoff_date
+    ).is_empty()
+
+
+def _clear_ticker_download_cache(
+    strategy_type: str,
+    tickers: str | Sequence[str],
+    start_date: datetime.date,
+    end_date: datetime.date,
+) -> None:
+    """Evict the cached Yahoo Finance entry for the rejected request."""
+    if strategy_type == "Pairs Trading":
+        if not isinstance(tickers, str) and len(tickers) == 2:
+            _cached_load_yfinance_data_two_tickers.clear(
+                tickers[0], tickers[1], start_date, end_date
+            )
+    elif isinstance(tickers, str):
+        _cached_load_yfinance_data_one_ticker.clear(tickers, start_date, end_date)
 
 
 @st.cache_data
@@ -169,7 +328,7 @@ def _streamlit_progress() -> Generator[ProgressCallback]:
 
 def _display_status_message(message: str) -> None:
     """Display an informational optimisation status message in Streamlit."""
-    st.info(message)
+    _emit_info(message)
 
 
 def _run_optimisation_with_ui(
@@ -201,7 +360,7 @@ def _run_optimisation_with_ui(
             walk_forward=walk_forward,
             progress_callback=progress_callback,
             status_callback=_display_status_message,
-            fold_results_callback=display_walk_forward_results,
+            fold_results_callback=_emit_walk_forward_results,
             load_many_tickers=_cached_load_yfinance_data_many_tickers,
             get_top_companies=_cached_get_top_sp500_companies,
             initial_capital=initial_capital,
@@ -211,9 +370,9 @@ def _run_optimisation_with_ui(
         )
 
     duration = time.time() - start_time
-    st.success(f"Optimisation complete! Time taken: {duration:.4f} seconds")
-    st.header("Optimal Parameters")
-    st.write(optimised_params)
+    _emit_success(f"Optimisation complete! Time taken: {duration:.4f} seconds")
+    _emit_header("Optimal Parameters")
+    _emit_write(optimised_params)
     return optimised_params, metrics
 
 
@@ -240,16 +399,16 @@ def _run_walk_forward_optimisation_with_ui(
             n_folds=n_folds,
             progress_callback=progress_callback,
             status_callback=_display_status_message,
-            fold_results_callback=display_walk_forward_results,
+            fold_results_callback=_emit_walk_forward_results,
             initial_capital=initial_capital,
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
         )
 
     duration = time.time() - start_time
-    st.success(f"Optimisation complete! Time taken: {duration:.4f} seconds")
-    st.header("Optimal Parameters")
-    st.write(best_params)
+    _emit_success(f"Optimisation complete! Time taken: {duration:.4f} seconds")
+    _emit_header("Optimal Parameters")
+    _emit_write(best_params)
     return best_params, stitched_results, stitched_metrics
 
 
@@ -326,7 +485,7 @@ def _get_final_backtest_data(
         optimised backtests.
     """
     if not use_validation_data:
-        st.info(
+        _emit_info(
             f"Displaying full-period backtest results over {len(data)} rows. "
             "No ticker-selection or parameter-optimisation split was applied."
         )
@@ -346,7 +505,7 @@ def _get_final_backtest_data(
         else:
             oos_data = get_walk_forward_oos_data(data)
         initial_train_rows = len(data) - len(oos_data)
-        st.info(
+        _emit_info(
             "Displaying stitched walk-forward out-of-sample backtest results "
             f"over {len(oos_data)} rows across {WALK_FORWARD_FOLDS} expanding "
             f"folds (initial training window: {initial_train_rows} rows)."
@@ -359,11 +518,12 @@ def _get_final_backtest_data(
     training_data = get_training_data(
         data, walk_forward=False, cutoff_date=selection_cutoff_date
     )
-    st.info(
-        "Displaying held-out test-period backtest results over "
-        f"{len(validation_data)} rows after selection or optimisation "
-        f"on {len(training_data)} training rows."
-    )
+    if not validation_data.is_empty():
+        _emit_info(
+            "Displaying held-out test-period backtest results over "
+            f"{len(validation_data)} rows after selection or optimisation "
+            f"on {len(training_data)} training rows."
+        )
     return validation_data
 
 
@@ -377,14 +537,14 @@ def _display_cointegration_result(data: pl.DataFrame, context: str) -> None:
     """
     result = evaluate_cointegration(data)
     if result.is_cointegrated:
-        st.success(
+        _emit_success(
             "Cointegration filter passed "
             f"({context}; Engle-Granger p-value: {result.p_value:.4f})."
         )
         return
 
     reason = f" {result.reason}." if result.reason else ""
-    st.warning(
+    _emit_warning(
         "Cointegration filter failed "
         f"({context}; Engle-Granger p-value: {_format_p_value(result.p_value)})."
         f"{reason} Manual pairs are still allowed, but the relationship may "
@@ -474,6 +634,72 @@ def _to_date(value: Any) -> datetime.date:
     raise TypeError(f"Expected date-like value, got {type(value).__name__}")
 
 
+def _compute_benchmark_comparison(
+    results: pl.DataFrame,
+    backtest_data: pl.DataFrame,
+    full_data: pl.DataFrame | None = None,
+) -> tuple[dict[str, float] | None, str | None]:
+    """Compute strategy metrics relative to the default benchmark.
+
+    Args:
+        results: Backtest results for the displayed period.
+        backtest_data: Price data for the displayed period.
+        full_data: Optional full historical price data used to locate the
+            trading date immediately before a validation slice.
+
+    Returns:
+        A tuple of (benchmark_metrics, benchmark_warning) where at most one
+        entry is populated.
+    """
+    prior_date = (
+        _get_prior_date(full_data, backtest_data) if full_data is not None else None
+    )
+    try:
+        benchmark_start_date, benchmark_end_date = _get_benchmark_date_range(
+            backtest_data, prior_date=prior_date
+        )
+        if benchmark_start_date >= benchmark_end_date:
+            return (
+                None,
+                "Benchmark comparison unavailable: requires at least two trading days.",
+            )
+        benchmark_data = _cached_load_yfinance_data_one_ticker(
+            BENCHMARK_TICKER, benchmark_start_date, benchmark_end_date
+        )
+        if not _has_valid_one_ticker_frame(benchmark_data):
+            return (
+                None,
+                "Benchmark comparison unavailable: no benchmark data "
+                f"for {BENCHMARK_TICKER}.",
+            )
+        benchmark_metrics = calculate_benchmark_relative_metrics(
+            results, benchmark_data, prior_date=prior_date
+        )
+    except Exception as exc:  # noqa: BLE001
+        return None, f"Benchmark comparison unavailable: {exc}"
+
+    if benchmark_metrics["Benchmark Observations"] == 0:
+        return (
+            None,
+            "Benchmark comparison unavailable: no overlapping benchmark data "
+            f"for {BENCHMARK_TICKER}.",
+        )
+
+    return benchmark_metrics, None
+
+
+def _render_benchmark_comparison(
+    benchmark_metrics: dict[str, float] | None,
+    benchmark_warning: str | None,
+) -> None:
+    """Render precomputed benchmark metrics or warning without recalculating."""
+    if benchmark_warning is not None:
+        st.warning(benchmark_warning)
+        return
+    if benchmark_metrics is not None:
+        display_benchmark_metrics(benchmark_metrics, BENCHMARK_TICKER)
+
+
 def _display_benchmark_comparison(
     results: pl.DataFrame,
     backtest_data: pl.DataFrame,
@@ -487,36 +713,10 @@ def _display_benchmark_comparison(
         full_data: Optional full historical price data used to locate the
             trading date immediately before a validation slice.
     """
-    prior_date = (
-        _get_prior_date(full_data, backtest_data) if full_data is not None else None
+    benchmark_metrics, benchmark_warning = _compute_benchmark_comparison(
+        results, backtest_data, full_data=full_data
     )
-    try:
-        benchmark_start_date, benchmark_end_date = _get_benchmark_date_range(
-            backtest_data, prior_date=prior_date
-        )
-        if benchmark_start_date >= benchmark_end_date:
-            st.warning(
-                "Benchmark comparison unavailable: requires at least two trading days."
-            )
-            return
-        benchmark_data = _cached_load_yfinance_data_one_ticker(
-            BENCHMARK_TICKER, benchmark_start_date, benchmark_end_date
-        )
-    except Exception as exc:  # noqa: BLE001
-        st.warning(f"Benchmark comparison unavailable: {exc}")
-        return
-
-    benchmark_metrics = calculate_benchmark_relative_metrics(
-        results, benchmark_data, prior_date=prior_date
-    )
-    if benchmark_metrics["Benchmark Observations"] == 0:
-        st.warning(
-            "Benchmark comparison unavailable: no overlapping benchmark data "
-            f"for {BENCHMARK_TICKER}."
-        )
-        return
-
-    display_benchmark_metrics(benchmark_metrics, BENCHMARK_TICKER)
+    _render_benchmark_comparison(benchmark_metrics, benchmark_warning)
 
 
 # Trading strategy preparation functions
@@ -533,7 +733,7 @@ def _validate_automatic_selection_mode(walk_forward: bool) -> None:
 
 def _display_current_universe_warning() -> None:
     """Warn that automatic selection does not use point-in-time universes."""
-    st.warning(
+    _emit_warning(
         "Exploratory selection only: candidates use today's S&P 500 "
         "constituents and current market caps. Historical results therefore "
         "contain survivorship and future-information bias and are not "
@@ -582,6 +782,14 @@ def prepare_buy_and_hold_strategy_with_optimisation(
     with st.spinner("Fetching top S&P 500 companies..."):
         top_companies = _cached_get_top_sp500_companies(NUM_TOP_COMPANIES_ONE_TICKER)
 
+    selection_cutoff_date: datetime.date | None = None
+
+    def _capture_cutoff(cutoff_date: datetime.date) -> None:
+        nonlocal selection_cutoff_date
+        selection_cutoff_date = cutoff_date
+        if cutoff_callback is not None:
+            cutoff_callback(cutoff_date)
+
     # Optimise ticker selection.
     with _streamlit_progress() as progress_callback:
         best_ticker, _, _ = optimise_buy_and_hold_ticker(
@@ -594,19 +802,23 @@ def prepare_buy_and_hold_strategy_with_optimisation(
             initial_capital=initial_capital,
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
-            cutoff_callback=cutoff_callback,
+            cutoff_callback=_capture_cutoff,
         )
+
+    # Load historical data for the selected ticker.
+    data = _cached_load_yfinance_data_one_ticker(best_ticker, start_date, end_date)
+    if not _has_valid_one_ticker_frame(data) or not _has_held_out_validation_rows(
+        data, selection_cutoff_date
+    ):
+        return data, best_ticker, {}
 
     # Calculate and display the time taken for optimisation.
     end_time = time.time()
     duration = end_time - start_time
-    st.success(f"Optimisation complete! Time taken: {duration:.4f} seconds")
+    _emit_success(f"Optimisation complete! Time taken: {duration:.4f} seconds")
 
-    st.header("Exploratory Current-Universe Result")
-    st.write(f"Selected ticker: {best_ticker}")
-
-    # Load historical data for the selected ticker.
-    data = _cached_load_yfinance_data_one_ticker(best_ticker, start_date, end_date)
+    _emit_header("Exploratory Current-Universe Result")
+    _emit_write(f"Selected ticker: {best_ticker}")
 
     return data, best_ticker, {}
 
@@ -690,10 +902,18 @@ def prepare_single_ticker_strategy_with_optimisation(
 
     # Load historical data for the selected ticker.
     data = _cached_load_yfinance_data_one_ticker(best_ticker, start_date, end_date)
+    if not _has_valid_one_ticker_frame(data) or not _has_held_out_validation_rows(
+        data, selection_cutoff_date
+    ):
+        return (
+            data,
+            best_ticker,
+            _first_valid_parameter_combination(strategy_type, strategy_params),
+        )
 
     # Optimise strategy parameters if requested.
     if optimise and strategy_type != "Buy and Hold":
-        st.warning(
+        _emit_warning(
             "Parameter optimisation without walk-forward validation "
             "uses a single 70/30 train/test split. Results may still "
             "be partially in-sample. Enable walk-forward validation "
@@ -718,9 +938,9 @@ def prepare_single_ticker_strategy_with_optimisation(
     # Calculate and display the time taken for optimisation.
     end_time = time.time()
     duration = end_time - start_time
-    st.success(f"Optimisation complete! Time taken: {duration:.4f} seconds")
+    _emit_success(f"Optimisation complete! Time taken: {duration:.4f} seconds")
 
-    st.header("Exploratory Current-Universe Result")
+    _emit_header("Exploratory Current-Universe Result")
     if optimise:
         result = {
             "ticker": best_ticker,
@@ -730,7 +950,7 @@ def prepare_single_ticker_strategy_with_optimisation(
         result = {
             "ticker": best_ticker,
         }
-    st.write(result)
+    _emit_write(result)
 
     return data, best_ticker, best_params
 
@@ -817,31 +1037,36 @@ def prepare_pairs_trading_strategy_with_optimisation(
         ticker1, ticker2, start_date, end_date
     )
     ticker_display = f"{ticker1} vs. {ticker2}"
+    strategy_params = selected_strategy_params
+    if not _has_valid_two_ticker_frame(data) or not _has_held_out_validation_rows(
+        data, selection_cutoff_date
+    ):
+        return data, ticker_display, strategy_params
+
     _display_cointegration_result(
         get_training_data(data, walk_forward=False, cutoff_date=selection_cutoff_date),
         "training split used for pair selection",
     )
 
     if optimise:
-        st.warning(
+        _emit_warning(
             "Parameter optimisation without walk-forward validation "
             "uses a single 70/30 train/test split. Results may still "
             "be partially in-sample. Enable walk-forward validation "
             "for more robust out-of-sample evaluation."
         )
-    strategy_params = selected_strategy_params
 
     # Calculate and display the time taken for optimisation.
     end_time = time.time()
     duration = end_time - start_time
-    st.success(f"Optimisation complete! Time taken: {duration:.4f} seconds")
+    _emit_success(f"Optimisation complete! Time taken: {duration:.4f} seconds")
 
-    st.header("Exploratory Current-Universe Result")
+    _emit_header("Exploratory Current-Universe Result")
     tickers_and_strategy_params = {
         "ticker1": ticker1,
         "ticker2": ticker2,
     } | strategy_params
-    st.write(tickers_and_strategy_params)
+    _emit_write(tickers_and_strategy_params)
 
     return data, ticker_display, strategy_params
 
@@ -886,13 +1111,35 @@ def prepare_pairs_trading_strategy_without_optimisation(
               otherwise the initial strategy parameters.
             - Stitched walk-forward (results, metrics) when optimise and
               walk_forward are True, otherwise None.
+
+    Raises:
+        ValueError: If walk-forward optimisation does not have enough data for
+            the configured folds.
     """
     ticker1, ticker2 = ticker
     data = _cached_load_yfinance_data_two_tickers(
         ticker1, ticker2, start_date, end_date
     )
     ticker_display = f"{ticker1} vs. {ticker2}"
-    _display_cointegration_result(data, "selected date range")
+    if not _has_valid_two_ticker_frame(data):
+        return data, ticker_display, strategy_params, None
+
+    if optimise and walk_forward:
+        segment_size = len(data) // (WALK_FORWARD_FOLDS + 1)
+        if segment_size < 2:
+            raise ValueError(
+                f"Not enough data for {WALK_FORWARD_FOLDS} folds: "
+                f"{len(data)} rows, need at least {2 * (WALK_FORWARD_FOLDS + 1)}"
+            )
+        cointegration_data = data[:segment_size]
+        cointegration_context = "initial walk-forward training window"
+    elif optimise:
+        cointegration_data = get_training_data(data, walk_forward=False)
+        cointegration_context = "training split"
+    else:
+        cointegration_data = data
+        cointegration_context = "selected date range"
+    _display_cointegration_result(cointegration_data, cointegration_context)
 
     walk_forward_oos: tuple[pl.DataFrame, dict[str, float]] | None = None
     if optimise and walk_forward:
@@ -971,6 +1218,8 @@ def prepare_single_ticker_strategy(
     data = _cached_load_yfinance_data_one_ticker(ticker, start_date, end_date)
     ticker_display = ticker
     walk_forward_oos: tuple[pl.DataFrame, dict[str, float]] | None = None
+    if not _has_valid_one_ticker_frame(data):
+        return data, ticker_display, strategy_params, None
 
     if optimise and strategy_type != "Buy and Hold":
         if walk_forward:
@@ -1003,11 +1252,48 @@ def prepare_single_ticker_strategy(
     return data, ticker_display, strategy_params, walk_forward_oos
 
 
+def _has_non_local_streamlit_url() -> bool:
+    """Return True when Streamlit reports a non-loopback request URL."""
+    try:
+        context = getattr(st, "context", None)
+        url = getattr(context, "url", None) if context is not None else None
+    except Exception:  # noqa: BLE001
+        return False
+
+    if not isinstance(url, str) or not url.strip():
+        return False
+
+    try:
+        hostname = urlparse(url).hostname
+    except ValueError:
+        return False
+    if not hostname:
+        return False
+    normalised_host = hostname.strip().lower()
+    if normalised_host in _LOCALHOST_HOSTNAMES:
+        return False
+    try:
+        return not ipaddress.ip_address(normalised_host).is_loopback
+    except ValueError:
+        return True
+
+
 def _is_streamlit_cloud() -> bool:
-    """Return True when running on Streamlit Cloud or a read-only directory."""
+    """Return True when running on Streamlit Cloud or remote multi-user host."""
     if os.environ.get("STREAMLIT_SHARING_MODE") or os.environ.get("STREAMLIT_CLOUD"):
         return True
-    return not os.access(Path.cwd(), os.W_OK)
+
+    cwd = Path.cwd()
+    if (
+        cwd.is_relative_to(_STREAMLIT_CLOUD_MOUNT_DIR)
+        or _STREAMLIT_CLOUD_MOUNT_DIR.exists()
+    ):
+        return True
+    if os.environ.get("HOME") in _STREAMLIT_CLOUD_HOME_DIRS:
+        return True
+    if _has_non_local_streamlit_url():
+        return True
+    return not os.access(cwd, os.W_OK)
 
 
 def _get_strategy_store() -> StrategyStore:
@@ -1033,6 +1319,7 @@ def _build_save_key(
     initial_capital: float = DEFAULT_INITIAL_CAPITAL,
     transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
     slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+    training_start_date: datetime.date | None = None,
 ) -> str:
     """Build a canonical deduplication key for Streamlit session reruns."""
     payload = {
@@ -1041,6 +1328,9 @@ def _build_save_key(
         "tickers": tickers,
         "start_date": start_date.isoformat(),
         "end_date": end_date.isoformat(),
+        "training_start_date": (
+            training_start_date.isoformat() if training_start_date is not None else None
+        ),
         "optimise": optimise,
         "walk_forward": walk_forward,
         "auto_select_tickers": auto_select_tickers,
@@ -1051,6 +1341,155 @@ def _build_save_key(
     return json.dumps(payload, sort_keys=True, default=str)
 
 
+def _build_config_key(config: BacktestConfig) -> str:
+    """Build a canonical JSON key for caching a BacktestConfig run bundle."""
+    serialised_params = {
+        key: list(value) if isinstance(value, range) else value
+        for key, value in sorted(config.strategy_params.items())
+    }
+    payload = {
+        "ticker": (
+            list(config.ticker) if isinstance(config.ticker, tuple) else config.ticker
+        ),
+        "start_date": config.start_date.isoformat(),
+        "end_date": config.end_date.isoformat(),
+        "strategy_type": config.strategy_type,
+        "auto_select_tickers": config.auto_select_tickers,
+        "optimise": config.optimise,
+        "walk_forward": config.walk_forward,
+        "strategy_params": serialised_params,
+        "initial_capital": config.initial_capital,
+        "transaction_cost_bps": config.transaction_cost_bps,
+        "slippage_bps": config.slippage_bps,
+    }
+    return json.dumps(payload, sort_keys=True, default=str)
+
+
+def _resolve_company_name(ticker: str) -> str:
+    """Return the full company name for ticker, falling back to the ticker."""
+    company_name = _cached_get_full_company_name(ticker)
+    if company_name and company_name.strip():
+        return company_name.strip()
+    return ticker
+
+
+def _validate_and_normalise_manual_tickers(
+    strategy_type: str,
+    ticker: str | tuple[str, str] | None,
+) -> str | tuple[str, str]:
+    """Validate and normalise user-entered ticker inputs.
+
+    Args:
+        strategy_type: Selected strategy name.
+        ticker: Raw ticker string or pair tuple from sidebar config.
+
+    Returns:
+        Normalised uppercase ticker string or pair of distinct tickers.
+
+    Raises:
+        ValueError: If any required ticker is blank or a pair is identical.
+    """
+    if strategy_type == "Pairs Trading":
+        if not isinstance(ticker, tuple) or len(ticker) != 2:
+            raise ValueError("Please enter both ticker symbols.")
+        ticker1 = ticker[0].strip().upper()
+        ticker2 = ticker[1].strip().upper()
+        if not ticker1 or not ticker2:
+            raise ValueError("Please enter both ticker symbols.")
+        if ticker1 == ticker2:
+            raise ValueError("Ticker symbols must be different for Pairs Trading.")
+        return (ticker1, ticker2)
+
+    normalised = str(ticker or "").strip().upper()
+    if not normalised:
+        raise ValueError("Please enter a ticker symbol.")
+    return normalised
+
+
+def _build_app_strategy_record(
+    strategy_type: str,
+    strategy_params: dict[str, Any],
+    metrics: dict[str, float],
+    tickers: str | list[str],
+    backtest_data: pl.DataFrame,
+    *,
+    optimise: bool,
+    walk_forward: bool,
+    auto_select_tickers: bool,
+    full_data: pl.DataFrame | None = None,
+    initial_capital: float = DEFAULT_INITIAL_CAPITAL,
+    transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
+    slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+) -> StrategyRecord:
+    """Build a StrategyRecord directly from the exact displayed metrics.
+
+    Preserve non-default trading assumptions and evaluation-mode metadata in
+    parameters so Historical Strategy Results accurately labels held-out and
+    walk-forward runs and SQLite deduplication keeps distinct modes separate.
+
+    Args:
+        strategy_type: Display name of the strategy.
+        strategy_params: Resolved strategy parameters.
+        metrics: Exact performance metrics displayed to the user.
+        tickers: Ticker symbol or list of pair ticker symbols.
+        backtest_data: Displayed price data slice with a Date column.
+        optimise: Whether parameter optimisation was enabled.
+        walk_forward: Whether walk-forward validation was used.
+        auto_select_tickers: Whether automatic S&P 500 selection was used.
+        full_data: Optional full historical price data used to record the
+            training window start date for split evaluations.
+        initial_capital: Starting capital for the backtest.
+        transaction_cost_bps: Transaction cost per trade in basis points.
+        slippage_bps: Slippage per trade in basis points.
+
+    Returns:
+        A StrategyRecord matching the displayed metrics and run metadata.
+    """
+    strategy_name = create_strategy(strategy_type, strategy_params).__class__.__name__
+    persisted_params = dict(strategy_params)
+    if initial_capital != DEFAULT_INITIAL_CAPITAL:
+        persisted_params["initial_capital"] = initial_capital
+    if transaction_cost_bps != DEFAULT_TRANSACTION_COST_BPS:
+        persisted_params["transaction_cost_bps"] = transaction_cost_bps
+    if slippage_bps != DEFAULT_SLIPPAGE_BPS:
+        persisted_params["slippage_bps"] = slippage_bps
+
+    if walk_forward and optimise:
+        persisted_params["evaluation_mode"] = "walk_forward"
+        persisted_params["walk_forward_folds"] = WALK_FORWARD_FOLDS
+    elif optimise or auto_select_tickers:
+        persisted_params["evaluation_mode"] = "held_out_validation"
+
+    if (
+        "evaluation_mode" in persisted_params
+        and full_data is not None
+        and not full_data.is_empty()
+        and "Date" in full_data.columns
+    ):
+        persisted_params["training_start_date"] = _to_date(
+            full_data["Date"][0]
+        ).isoformat()
+
+    if auto_select_tickers:
+        persisted_params["auto_selected"] = True
+
+    start_date = _to_date(backtest_data["Date"][0])
+    end_date = _to_date(backtest_data["Date"][-1])
+    sharpe_ratio = float(metrics["Sharpe Ratio"])
+    normalised_sharpe = sharpe_ratio if math.isfinite(sharpe_ratio) else None
+
+    return StrategyRecord(
+        name=strategy_name,
+        parameters=persisted_params,
+        total_return=float(metrics["Total Return"]),
+        sharpe_ratio=normalised_sharpe,
+        max_drawdown=float(metrics["Max Drawdown"]),
+        tickers=tickers,
+        start_date=start_date,
+        end_date=end_date,
+    )
+
+
 def _format_historical_sharpe(sharpe_ratio: float | None) -> str:
     """Format a historical Sharpe ratio for display in the results list."""
     if sharpe_ratio is not None and math.isfinite(sharpe_ratio):
@@ -1058,14 +1497,19 @@ def _format_historical_sharpe(sharpe_ratio: float | None) -> str:
     return "N/A"
 
 
-def display_historical_results(store: StrategyStore | None = None) -> None:
+def display_historical_results(
+    store: StrategyStore | None = None,
+    limit: int | None = HISTORICAL_RESULTS_LIMIT,
+) -> None:
     """Display historical strategy results from the active strategy store.
 
     Args:
         store: Strategy store to read from. Defaults to the environment store.
+        limit: Maximum number of recent records to render. Defaults to
+            HISTORICAL_RESULTS_LIMIT.
     """
     target_store = store if store is not None else _get_strategy_store()
-    strategies = target_store.list_recent()
+    strategies = target_store.list_recent(limit=limit)
 
     if not strategies:
         st.info("No historical strategy results available.")
@@ -1082,6 +1526,8 @@ def display_historical_results(store: StrategyStore | None = None) -> None:
         )
 
     st.header("Historical Strategy Results")
+    if limit is not None and len(strategies) == limit:
+        st.caption(f"Showing up to the {limit} most recent saved runs.")
 
     # Display stored strategy records newest first.
     for strategy in strategies:
@@ -1119,26 +1565,12 @@ def display_historical_results(store: StrategyStore | None = None) -> None:
             st.write("---")
 
 
-def main() -> None:
-    """Orchestrate the Streamlit backtesting application flow.
-
-    Collect sidebar inputs, run the active configuration when submitted or on
-    first load, and display performance metrics, charts, and historical runs.
-    """
-    st.title("Quant Trading Strategy Backtester")
-
-    # Collect sidebar inputs and persist the active submitted configuration.
-    current_config, submitted = get_sidebar_inputs()
-    active_config = cast(
-        BacktestConfig | None, st.session_state.get("active_backtest_config")
-    )
-    if submitted or active_config is None:
-        active_config = current_config
-        st.session_state["active_backtest_config"] = active_config
-    elif current_config != active_config:
-        st.sidebar.info("Click 'Run Backtest' to apply your updated settings.")
-
-    ticker = active_config.ticker
+def _execute_active_config(
+    active_config: BacktestConfig,
+    config_key: str,
+    normalised_ticker: str | tuple[str, str] | None,
+) -> _BacktestRunBundle | None:
+    """Prepare data, run optimisation/backtest, and return a cacheable bundle."""
     start_date = active_config.start_date
     end_date = active_config.end_date
     strategy_type = active_config.strategy_type
@@ -1150,182 +1582,331 @@ def main() -> None:
     transaction_cost_bps = active_config.transaction_cost_bps
     slippage_bps = active_config.slippage_bps
 
+    ui_events: list[tuple[str, Any]] = []
+    log_token = _ACTIVE_UI_LOG.set(ui_events)
+    try:
+        walk_forward_oos: tuple[pl.DataFrame, dict[str, float]] | None = None
+        selection_cutoff_date: datetime.date | None = None
+
+        def _capture_selection_cutoff(cutoff_date: datetime.date) -> None:
+            nonlocal selection_cutoff_date
+            selection_cutoff_date = cutoff_date
+
+        if strategy_type == "Pairs Trading" and auto_select_tickers:
+            data, ticker_display, strategy_params = (
+                prepare_pairs_trading_strategy_with_optimisation(
+                    start_date,
+                    end_date,
+                    strategy_params,
+                    optimise,
+                    walk_forward,
+                    initial_capital=initial_capital,
+                    transaction_cost_bps=transaction_cost_bps,
+                    slippage_bps=slippage_bps,
+                    cutoff_callback=_capture_selection_cutoff,
+                )
+            )
+        elif strategy_type == "Pairs Trading":
+            pair_tickers = cast(tuple[str, str], normalised_ticker)
+            data, ticker_display, strategy_params, walk_forward_oos = (
+                prepare_pairs_trading_strategy_without_optimisation(
+                    pair_tickers,
+                    start_date,
+                    end_date,
+                    strategy_params,
+                    optimise,
+                    walk_forward,
+                    initial_capital=initial_capital,
+                    transaction_cost_bps=transaction_cost_bps,
+                    slippage_bps=slippage_bps,
+                )
+            )
+        elif strategy_type == "Buy and Hold" and auto_select_tickers:
+            _validate_automatic_selection_mode(walk_forward)
+            data, ticker_display, strategy_params = (
+                prepare_buy_and_hold_strategy_with_optimisation(
+                    start_date,
+                    end_date,
+                    initial_capital=initial_capital,
+                    transaction_cost_bps=transaction_cost_bps,
+                    slippage_bps=slippage_bps,
+                    cutoff_callback=_capture_selection_cutoff,
+                )
+            )
+        elif (
+            strategy_type in ["Mean Reversion", "Moving Average Crossover"]
+            and auto_select_tickers
+        ):
+            data, ticker_display, strategy_params = (
+                prepare_single_ticker_strategy_with_optimisation(
+                    start_date,
+                    end_date,
+                    strategy_type,
+                    strategy_params,
+                    optimise,
+                    walk_forward,
+                    initial_capital=initial_capital,
+                    transaction_cost_bps=transaction_cost_bps,
+                    slippage_bps=slippage_bps,
+                    cutoff_callback=_capture_selection_cutoff,
+                )
+            )
+        else:
+            data, ticker_display, strategy_params, walk_forward_oos = (
+                prepare_single_ticker_strategy(
+                    cast(str, normalised_ticker),
+                    start_date,
+                    end_date,
+                    strategy_type,
+                    strategy_params,
+                    optimise,
+                    walk_forward,
+                    initial_capital=initial_capital,
+                    transaction_cost_bps=transaction_cost_bps,
+                    slippage_bps=slippage_bps,
+                )
+            )
+
+        tickers: str | list[str] = (
+            ticker_display.split(" vs. ")
+            if strategy_type == "Pairs Trading"
+            else ticker_display
+        )
+
+        if data is None or data.is_empty():
+            _clear_ticker_download_cache(strategy_type, tickers, start_date, end_date)
+            st.write("No data available for the selected ticker and date range")
+            return None
+
+        is_valid_data = (
+            _has_valid_two_ticker_frame(data)
+            if strategy_type == "Pairs Trading"
+            else _has_valid_one_ticker_frame(data)
+        )
+        if not is_valid_data:
+            _clear_ticker_download_cache(strategy_type, tickers, start_date, end_date)
+            st.error(
+                "Downloaded price data contains missing or invalid dates or "
+                "prices. Please try again."
+            )
+            return None
+
+        use_validation_data = auto_select_tickers or optimise
+        walk_forward_results = (
+            walk_forward_oos[0] if walk_forward_oos is not None else None
+        )
+        backtest_data = _get_final_backtest_data(
+            data,
+            use_validation_data,
+            walk_forward=walk_forward,
+            walk_forward_results=walk_forward_results,
+            selection_cutoff_date=selection_cutoff_date,
+        )
+        if backtest_data.is_empty():
+            _clear_ticker_download_cache(strategy_type, tickers, start_date, end_date)
+            st.error(
+                "No validation data available for the selected ticker and date range."
+            )
+            return None
+
+        if strategy_type == "Pairs Trading":
+            ticker1, ticker2 = cast(list[str], tickers)
+            company_display = (
+                f"{_resolve_company_name(ticker1)} vs. {_resolve_company_name(ticker2)}"
+            )
+        else:
+            company_display = _resolve_company_name(ticker_display)
+
+        if walk_forward_oos is not None:
+            results, metrics = walk_forward_oos
+        elif use_validation_data and strategy_type != "Buy and Hold":
+            results, metrics = _cached_evaluate_validation_period(
+                data,
+                backtest_data,
+                strategy_type,
+                strategy_params,
+                tickers,
+                initial_capital=initial_capital,
+                transaction_cost_bps=transaction_cost_bps,
+                slippage_bps=slippage_bps,
+            )
+        else:
+            # Evaluate Buy and Hold validation directly on the held-out slice
+            # so entry cost is charged once on day 0 rather than inheriting an
+            # open training position with zero validation trades.
+            results, metrics = _cached_run_backtest(
+                backtest_data,
+                strategy_type,
+                strategy_params,
+                tickers,
+                initial_capital=initial_capital,
+                transaction_cost_bps=transaction_cost_bps,
+                slippage_bps=slippage_bps,
+            )
+
+        benchmark_full_data = (
+            data
+            if walk_forward_oos is not None
+            or (use_validation_data and strategy_type != "Buy and Hold")
+            else None
+        )
+        benchmark_metrics, benchmark_warning = _compute_benchmark_comparison(
+            results, backtest_data, full_data=benchmark_full_data
+        )
+
+        return {
+            "config_key": config_key,
+            "data": data,
+            "backtest_data": backtest_data,
+            "ticker_display": ticker_display,
+            "tickers": tickers,
+            "strategy_params": strategy_params,
+            "results": results,
+            "metrics": metrics,
+            "company_display": company_display,
+            "benchmark_metrics": benchmark_metrics,
+            "benchmark_warning": benchmark_warning,
+            "ui_events": tuple(ui_events),
+        }
+    finally:
+        _ACTIVE_UI_LOG.reset(log_token)
+
+
+def main() -> None:
+    """Orchestrate the Streamlit backtesting application flow.
+
+    Collect sidebar inputs, run the active configuration when submitted or on
+    first load, reuse cached session-state outputs across unrelated sidebar
+    toggles, and display performance metrics, charts, and historical runs.
+    """
+    st.title("Quant Trading Strategy Backtester")
+
+    # Collect sidebar inputs and persist the active submitted configuration.
+    current_config, submitted = get_sidebar_inputs()
+    active_config = cast(
+        BacktestConfig | None, st.session_state.get("active_backtest_config")
+    )
+    if submitted or active_config is None:
+        active_config = current_config
+        st.session_state["active_backtest_config"] = active_config
+        if submitted:
+            st.session_state.pop("cached_backtest_bundle", None)
+    elif current_config != active_config:
+        st.sidebar.info("Click 'Run Backtest' to apply your updated settings.")
+
+    start_date = active_config.start_date
+    end_date = active_config.end_date
+    strategy_type = active_config.strategy_type
+    auto_select_tickers = active_config.auto_select_tickers
+    optimise = active_config.optimise
+    walk_forward = active_config.walk_forward
+    initial_capital = active_config.initial_capital
+    transaction_cost_bps = active_config.transaction_cost_bps
+    slippage_bps = active_config.slippage_bps
+
+    if start_date is None or end_date is None:
+        st.error("Please select both a start date and an end date.")
+        return
+
     if start_date >= end_date:
         st.error("Start date must be earlier than end date.")
         return
 
-    if not optimise:
+    normalised_ticker: str | tuple[str, str] | None = None
+    if not auto_select_tickers:
         try:
-            validate_strategy_params(strategy_type, strategy_params)
+            normalised_ticker = _validate_and_normalise_manual_tickers(
+                strategy_type, active_config.ticker
+            )
         except ValueError as exc:
             st.error(str(exc))
             return
 
-    # Initialise company names and optional stitched walk-forward outputs.
-    company_name1 = None
-    company_name2 = None
-    walk_forward_oos: tuple[pl.DataFrame, dict[str, float]] | None = None
-    selection_cutoff_date: datetime.date | None = None
+    if not optimise:
+        try:
+            validate_strategy_params(strategy_type, active_config.strategy_params)
+        except ValueError as exc:
+            st.error(str(exc))
+            return
 
-    def _capture_selection_cutoff(cutoff_date: datetime.date) -> None:
-        nonlocal selection_cutoff_date
-        selection_cutoff_date = cutoff_date
-
-    # Prepare the trading strategy based on user inputs.
-    if strategy_type == "Pairs Trading" and auto_select_tickers:
-        data, ticker_display, strategy_params = (
-            prepare_pairs_trading_strategy_with_optimisation(
-                start_date,
-                end_date,
-                strategy_params,
-                optimise,
-                walk_forward,
-                initial_capital=initial_capital,
-                transaction_cost_bps=transaction_cost_bps,
-                slippage_bps=slippage_bps,
-                cutoff_callback=_capture_selection_cutoff,
-            )
-        )
-        # Update company names with the selected pair.
-        ticker1, ticker2 = ticker_display.split(" vs. ")
-        company_name1 = _cached_get_full_company_name(ticker1)
-        company_name2 = _cached_get_full_company_name(ticker2)
-    elif strategy_type == "Pairs Trading":
-        data, ticker_display, strategy_params, walk_forward_oos = (
-            prepare_pairs_trading_strategy_without_optimisation(
-                cast(tuple[str, str], ticker),
-                start_date,
-                end_date,
-                strategy_params,
-                optimise,
-                walk_forward,
-                initial_capital=initial_capital,
-                transaction_cost_bps=transaction_cost_bps,
-                slippage_bps=slippage_bps,
-            )
-        )
-        ticker1, ticker2 = cast(tuple[str, str], ticker)
-        company_name1 = _cached_get_full_company_name(ticker1)
-        company_name2 = _cached_get_full_company_name(ticker2)
-    # Optimise the ticker for single ticker strategies if option is selected.
-    elif (
-        strategy_type in ["Buy and Hold", "Mean Reversion", "Moving Average Crossover"]
-        and auto_select_tickers
+    active_config_key = _build_config_key(active_config)
+    cached_bundle = st.session_state.get("cached_backtest_bundle")
+    replayed = False
+    if (
+        not submitted
+        and isinstance(cached_bundle, dict)
+        and cached_bundle.get("config_key") == active_config_key
     ):
-        data, ticker_display, strategy_params = (
-            prepare_single_ticker_strategy_with_optimisation(
-                start_date,
-                end_date,
-                strategy_type,
-                strategy_params,
-                optimise,
-                walk_forward,
-                initial_capital=initial_capital,
-                transaction_cost_bps=transaction_cost_bps,
-                slippage_bps=slippage_bps,
-                cutoff_callback=_capture_selection_cutoff,
-            )
-        )
-        company_name1 = _cached_get_full_company_name(ticker_display)
+        bundle = cast(_BacktestRunBundle, cached_bundle)
+        _replay_ui_events(bundle["ui_events"])
+        replayed = True
     else:
-        data, ticker_display, strategy_params, walk_forward_oos = (
-            prepare_single_ticker_strategy(
-                cast(str, ticker),
-                start_date,
-                end_date,
-                strategy_type,
-                strategy_params,
-                optimise,
-                walk_forward,
-                initial_capital=initial_capital,
-                transaction_cost_bps=transaction_cost_bps,
-                slippage_bps=slippage_bps,
+        try:
+            computed_bundle = _execute_active_config(
+                active_config, active_config_key, normalised_ticker
             )
-        )
-        company_name1 = _cached_get_full_company_name(ticker_display)
+        except ValueError as exc:
+            st.error(str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001
+            st.error(f"Failed to run backtest: {exc}")
+            return
 
-    if data is None or data.is_empty():
-        st.write("No data available for the selected ticker and date range")
-        return
+        if computed_bundle is None:
+            return
+        bundle = computed_bundle
+        st.session_state["cached_backtest_bundle"] = bundle
 
-    # Create a display name for the company or companies.
-    if company_name2:
-        company_display = f"{company_name1} vs. {company_name2}"
-    else:
-        company_display = company_name1
-
-    # Run the backtest and display the results.
-    tickers = (
-        ticker_display.split(" vs. ")
-        if strategy_type == "Pairs Trading"
-        else ticker_display
-    )
+    data = bundle["data"]
+    backtest_data = bundle["backtest_data"]
+    ticker_display = bundle["ticker_display"]
+    tickers = bundle["tickers"]
+    strategy_params = bundle["strategy_params"]
+    results = bundle["results"]
+    metrics = bundle["metrics"]
+    company_display = bundle["company_display"]
     use_validation_data = auto_select_tickers or optimise
-    walk_forward_results = walk_forward_oos[0] if walk_forward_oos is not None else None
-    backtest_data = _get_final_backtest_data(
-        data,
-        use_validation_data,
-        walk_forward=walk_forward,
-        walk_forward_results=walk_forward_results,
-        selection_cutoff_date=selection_cutoff_date,
-    )
-    if backtest_data.is_empty():
-        st.write("No validation data available for the selected ticker and date range")
-        return
 
-    if walk_forward_oos is not None:
-        results, metrics = walk_forward_oos
-    elif use_validation_data:
-        results, metrics = _cached_evaluate_validation_period(
-            data,
-            backtest_data,
-            strategy_type,
-            strategy_params,
-            tickers,
-            initial_capital=initial_capital,
-            transaction_cost_bps=transaction_cost_bps,
-            slippage_bps=slippage_bps,
-        )
-    else:
-        results, metrics = _cached_run_backtest(
-            backtest_data,
-            strategy_type,
-            strategy_params,
-            tickers,
-            initial_capital=initial_capital,
-            transaction_cost_bps=transaction_cost_bps,
-            slippage_bps=slippage_bps,
-        )
-
-    # Save only the final backtest result, and only once per unique
-    # combination of inputs (not on every Streamlit rerun).
+    # Persist fresh executions and skip redundant writes when replaying an
+    # unchanged cached bundle across Streamlit reruns.
     strategy_store = _get_strategy_store()
+    actual_start_date = _to_date(backtest_data["Date"][0])
+    actual_end_date = _to_date(backtest_data["Date"][-1])
+    training_start_date = _to_date(data["Date"][0]) if use_validation_data else None
     _save_key = _build_save_key(
         strategy_type,
         strategy_params,
         tickers,
-        start_date,
-        end_date,
+        actual_start_date,
+        actual_end_date,
         optimise,
         walk_forward,
         auto_select_tickers,
         initial_capital=initial_capital,
         transaction_cost_bps=transaction_cost_bps,
         slippage_bps=slippage_bps,
+        training_start_date=training_start_date,
     )
-    if st.session_state.get("_last_saved_key") != _save_key:
-        strategy = create_strategy(strategy_type, strategy_params)
-        backtester = Backtester(
+    if not replayed or st.session_state.get("_last_saved_key") != _save_key:
+        record = _build_app_strategy_record(
+            strategy_type,
+            strategy_params,
+            metrics,
+            tickers,
             backtest_data,
-            strategy,
+            optimise=optimise,
+            walk_forward=walk_forward,
+            auto_select_tickers=auto_select_tickers,
+            full_data=data,
             initial_capital=initial_capital,
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
-            tickers=tickers,
         )
-        backtester.results = results
-        backtester.save_results(store=strategy_store)
-        st.session_state["_last_saved_key"] = _save_key
+        try:
+            strategy_store.save(record)
+            st.session_state["_last_saved_key"] = _save_key
+        except ValueError as exc:
+            st.warning(f"Unable to save strategy result: {exc}")
 
     if use_validation_data and metrics.get("Trade Events", 1.0) == 0:
         st.warning(
@@ -1334,7 +1915,10 @@ def main() -> None:
         )
 
     display_performance_metrics(metrics, company_display)
-    _display_benchmark_comparison(results, backtest_data, full_data=data)
+    _render_benchmark_comparison(
+        bundle["benchmark_metrics"],
+        bundle["benchmark_warning"],
+    )
     plot_equity_curve(
         results,
         ticker_display,

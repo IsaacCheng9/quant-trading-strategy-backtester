@@ -24,6 +24,7 @@ WALK_FORWARD_HELP_ENABLED = (
     "then evaluate out-of-sample. Shows parameter stability over time. "
     "Without this, optimisation uses a single 70/30 train/test split."
 )
+MIN_BACKTEST_DATE = datetime.date(1990, 1, 1)
 
 
 @dataclass(frozen=True)
@@ -72,11 +73,15 @@ def _render_ticker_inputs(
         return None
 
     if strategy_type == "Pairs Trading":
-        ticker1: str = target.text_input("Ticker Symbol 1", value="AAPL").upper()
-        ticker2: str = target.text_input("Ticker Symbol 2", value="GOOGL").upper()
+        ticker1: str = (
+            target.text_input("Ticker Symbol 1", value="AAPL").strip().upper()
+        )
+        ticker2: str = (
+            target.text_input("Ticker Symbol 2", value="GOOGL").strip().upper()
+        )
         return (ticker1, ticker2)
 
-    return str(target.text_input("Ticker Symbol", value="AAPL").upper())
+    return str(target.text_input("Ticker Symbol", value="AAPL").strip().upper())
 
 
 def get_trading_assumptions(container: Any = None) -> tuple[float, float, float]:
@@ -148,8 +153,21 @@ def get_sidebar_inputs() -> tuple[BacktestConfig, bool]:
             auto_select_tickers,
             container=st,
         )
-        start_date = st.date_input("Start Date", value=datetime.date(2020, 1, 1))
-        end_date = st.date_input("End Date", value=datetime.date(2023, 12, 31))
+        today = datetime.datetime.now(datetime.UTC).date()
+        start_date = st.date_input(
+            "Start Date",
+            value=datetime.date(2020, 1, 1),
+            min_value=MIN_BACKTEST_DATE,
+            max_value=today,
+            key="start_date",
+        )
+        end_date = st.date_input(
+            "End Date",
+            value=datetime.date(2023, 12, 31),
+            min_value=MIN_BACKTEST_DATE,
+            max_value=today,
+            key="end_date",
+        )
 
         walk_forward = False
         strategy_params: dict[str, Any]

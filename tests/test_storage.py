@@ -383,3 +383,128 @@ def test_in_memory_sqlite_stores_are_isolated_and_thread_safe() -> None:
     with ThreadPoolExecutor(max_workers=1) as executor:
         recent = executor.submit(store_a.list_recent).result()
     assert [item.tickers for item in recent] == ["AAPL"]
+
+
+@pytest.mark.parametrize(
+    "field_name,bad_value",
+    [
+        ("total_return", float("nan")),
+        ("total_return", float("inf")),
+        ("total_return", float("-inf")),
+        ("max_drawdown", float("nan")),
+        ("max_drawdown", float("inf")),
+        ("max_drawdown", float("-inf")),
+    ],
+)
+def test_stores_reject_non_finite_required_metrics(
+    sqlite_store: SQLiteStrategyStore,
+    field_name: str,
+    bad_value: float,
+) -> None:
+    """Verify SQLite and in-memory stores reject NaN/inf return or drawdown."""
+    record = (
+        _make_record(total_return=bad_value)
+        if field_name == "total_return"
+        else _make_record(max_drawdown=bad_value)
+    )
+    memory_store = InMemoryStrategyStore()
+
+    with pytest.raises(ValueError, match=f"{field_name} must be finite"):
+        sqlite_store.save(record)
+    with pytest.raises(ValueError, match=f"{field_name} must be finite"):
+        memory_store.save(record)
+
+    assert sqlite_store.list_recent() == []
+    assert memory_store.list_recent() == []
+
+
+def test_list_recent_honours_limit_and_validates_negative_limit(
+    sqlite_store: SQLiteStrategyStore,
+) -> None:
+    """Verify list_recent respects limit on both SQLite and in-memory stores."""
+    memory_store = InMemoryStrategyStore()
+    for idx, ticker in enumerate(["AAPL", "MSFT", "NVDA", "GOOGL"]):
+        record = _make_record(
+            tickers=ticker,
+            date_created=datetime(2024, 1, 1, 10 + idx, 0, 0, tzinfo=UTC),
+        )
+        assert sqlite_store.save(record) is True
+        assert memory_store.save(record) is True
+
+    for store in (sqlite_store, memory_store):
+        assert [r.tickers for r in store.list_recent()] == [
+            "GOOGL",
+            "NVDA",
+            "MSFT",
+            "AAPL",
+        ]
+        assert [r.tickers for r in store.list_recent(limit=2)] == ["GOOGL", "NVDA"]
+        assert store.list_recent(limit=0) == []
+        with pytest.raises(ValueError, match="limit must be non-negative"):
+            store.list_recent(limit=-1)
+
+
+def test_sqlite_store_distinguishes_evaluation_mode_metadata_on_same_dates(
+    sqlite_store: SQLiteStrategyStore,
+) -> None:
+    """Verify plain, held-out, and walk-forward runs do not collide in SQLite."""
+    plain = _make_record(
+        name="MovingAverageCrossoverStrategy",
+        parameters={"short_window": 5, "long_window": 20},
+        tickers="AAPL",
+    )
+    held_out = _make_record(
+        name="MovingAverageCrossoverStrategy",
+        parameters={
+            "short_window": 5,
+            "long_window": 20,
+            "evaluation_mode": "held_out_validation",
+        },
+        tickers="AAPL",
+    )
+    walk_forward = _make_record(
+        name="MovingAverageCrossoverStrategy",
+        parameters={
+            "short_window": 5,
+            "long_window": 20,
+            "evaluation_mode": "walk_forward",
+            "walk_forward_folds": 5,
+        },
+        tickers="AAPL",
+    )
+
+    assert sqlite_store.save(plain) is True
+    assert sqlite_store.save(held_out) is True
+    assert sqlite_store.save(walk_forward) is True
+    assert sqlite_store.save(walk_forward) is False
+    assert len(sqlite_store.list_recent()) == 3
+
+
+def test_ordinary_save_still_skips_duplicate_when_metrics_differ(
+    sqlite_store: SQLiteStrategyStore,
+) -> None:
+    """Verify save() keeps its duplicate-skipping contract on metric changes."""
+    memory_store = InMemoryStrategyStore()
+    first = _make_record(
+        total_return=0.10,
+        sharpe_ratio=1.0,
+        max_drawdown=-0.05,
+        tickers="AAPL",
+        date_created=datetime(2024, 1, 1, 10, 0, 0, tzinfo=UTC),
+    )
+    changed = _make_record(
+        total_return=0.30,
+        sharpe_ratio=2.5,
+        max_drawdown=-0.01,
+        tickers="AAPL",
+        date_created=datetime(2024, 1, 1, 11, 0, 0, tzinfo=UTC),
+    )
+
+    for store in (sqlite_store, memory_store):
+        assert store.save(first) is True
+        assert store.save(changed) is False
+        stored = store.list_recent()
+        assert len(stored) == 1
+        assert stored[0].total_return == pytest.approx(0.10)
+        assert stored[0].sharpe_ratio == pytest.approx(1.0)
+        assert stored[0].max_drawdown == pytest.approx(-0.05)

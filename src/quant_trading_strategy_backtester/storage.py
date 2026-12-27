@@ -45,6 +45,20 @@ def _normalise_sharpe_ratio(value: float | None) -> float | None:
     return float_value
 
 
+def _validate_finite_metric(name: str, value: float) -> float:
+    """Return a required numeric metric as a finite float or raise ValueError."""
+    float_value = float(value)
+    if not math.isfinite(float_value):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return float_value
+
+
+def _validate_list_limit(limit: int | None) -> None:
+    """Validate an optional non-negative record limit for list_recent."""
+    if limit is not None and limit < 0:
+        raise ValueError(f"limit must be non-negative, got {limit}")
+
+
 def _normalise_json_value(value: Any) -> Any:
     """Recursively convert values into canonical JSON-compatible objects."""
     if hasattr(value, "item") and not isinstance(value, (dict, list, tuple)):
@@ -129,6 +143,33 @@ class StrategyRecord:
     date_created: datetime = field(default_factory=_utc_now)
 
 
+def _prepare_record_fields(
+    record: StrategyRecord,
+) -> tuple[
+    float,
+    float,
+    dict[str, Any],
+    str | list[str] | None,
+    float | None,
+    datetime,
+]:
+    """Validate required metrics and normalise strategy record fields."""
+    total_return = _validate_finite_metric("total_return", record.total_return)
+    max_drawdown = _validate_finite_metric("max_drawdown", record.max_drawdown)
+    normalised_params = _normalise_parameters(record.parameters)
+    normalised_tickers = _normalise_tickers(record.tickers)
+    normalised_sharpe = _normalise_sharpe_ratio(record.sharpe_ratio)
+    created_at = _normalise_datetime(record.date_created)
+    return (
+        total_return,
+        max_drawdown,
+        normalised_params,
+        normalised_tickers,
+        normalised_sharpe,
+        created_at,
+    )
+
+
 class StrategyStore(Protocol):
     """Protocol for persisting and listing strategy backtest records."""
 
@@ -143,8 +184,15 @@ class StrategyStore(Protocol):
         """
         ...
 
-    def list_recent(self) -> list[StrategyRecord]:
-        """Return stored strategy records ordered newest first."""
+    def list_recent(self, limit: int | None = None) -> list[StrategyRecord]:
+        """Return stored strategy records ordered newest first.
+
+        Args:
+            limit: Optional maximum number of recent records to return.
+
+        Returns:
+            Stored strategy records ordered newest first.
+        """
         ...
 
 
@@ -175,12 +223,17 @@ class SQLiteStrategyStore:
             True if a new row was inserted, False if skipped as a duplicate.
 
         Raises:
-            ValueError: If committing the database transaction fails.
+            ValueError: If required metrics are non-finite or committing the
+                database transaction fails.
         """
-        normalised_params = _normalise_parameters(record.parameters)
-        normalised_tickers = _normalise_tickers(record.tickers)
-        normalised_sharpe = _normalise_sharpe_ratio(record.sharpe_ratio)
-        created_at = _normalise_datetime(record.date_created)
+        (
+            total_return,
+            max_drawdown,
+            normalised_params,
+            normalised_tickers,
+            normalised_sharpe,
+            created_at,
+        ) = _prepare_record_fields(record)
 
         session = self._get_session_factory()()
         try:
@@ -214,9 +267,9 @@ class SQLiteStrategyStore:
                 date_created=created_at,
                 name=record.name,
                 parameters=normalised_params,
-                total_return=float(record.total_return),
+                total_return=total_return,
                 sharpe_ratio=normalised_sharpe,
-                max_drawdown=float(record.max_drawdown),
+                max_drawdown=max_drawdown,
                 tickers=stored_tickers,
                 start_date=record.start_date,
                 end_date=record.end_date,
@@ -231,18 +284,31 @@ class SQLiteStrategyStore:
         finally:
             session.close()
 
-    def list_recent(self) -> list[StrategyRecord]:
-        """Return all stored strategy records ordered newest first."""
+    def list_recent(self, limit: int | None = None) -> list[StrategyRecord]:
+        """Return stored strategy records ordered newest first.
+
+        Args:
+            limit: Optional maximum number of recent records to return.
+
+        Returns:
+            Stored strategy records ordered newest first.
+
+        Raises:
+            ValueError: If limit is negative.
+        """
+        _validate_list_limit(limit)
+        if limit == 0:
+            return []
+
         session = self._get_session_factory()()
         try:
-            rows = (
-                session.query(StrategyModel)
-                .order_by(
-                    StrategyModel.date_created.desc(),
-                    StrategyModel.id.desc(),
-                )
-                .all()
+            query = session.query(StrategyModel).order_by(
+                StrategyModel.date_created.desc(),
+                StrategyModel.id.desc(),
             )
+            if limit is not None:
+                query = query.limit(limit)
+            rows = query.all()
             return [self._row_to_record(row) for row in rows]
         finally:
             session.close()
@@ -277,11 +343,18 @@ class InMemoryStrategyStore:
 
         Returns:
             True if appended, False if skipped as a duplicate.
+
+        Raises:
+            ValueError: If required metrics are non-finite.
         """
-        normalised_params = _normalise_parameters(record.parameters)
-        normalised_tickers = _normalise_tickers(record.tickers)
-        normalised_sharpe = _normalise_sharpe_ratio(record.sharpe_ratio)
-        created_at = _normalise_datetime(record.date_created)
+        (
+            total_return,
+            max_drawdown,
+            normalised_params,
+            normalised_tickers,
+            normalised_sharpe,
+            created_at,
+        ) = _prepare_record_fields(record)
 
         for existing in self._records:
             if (
@@ -304,9 +377,9 @@ class InMemoryStrategyStore:
                 "date_created": created_at,
                 "name": record.name,
                 "parameters": normalised_params,
-                "total_return": float(record.total_return),
+                "total_return": total_return,
                 "sharpe_ratio": normalised_sharpe,
-                "max_drawdown": float(record.max_drawdown),
+                "max_drawdown": max_drawdown,
                 "tickers": normalised_tickers,
                 "start_date": record.start_date,
                 "end_date": record.end_date,
@@ -315,8 +388,22 @@ class InMemoryStrategyStore:
         logger.info("Strategy %s saved to in-memory store.", record.name)
         return True
 
-    def list_recent(self) -> list[StrategyRecord]:
-        """Return stored in-memory strategy records ordered newest first."""
+    def list_recent(self, limit: int | None = None) -> list[StrategyRecord]:
+        """Return stored in-memory strategy records ordered newest first.
+
+        Args:
+            limit: Optional maximum number of recent records to return.
+
+        Returns:
+            Stored strategy records ordered newest first.
+
+        Raises:
+            ValueError: If limit is negative.
+        """
+        _validate_list_limit(limit)
+        if limit == 0:
+            return []
+
         records = [
             StrategyRecord(
                 name=str(entry["name"]),
@@ -332,4 +419,6 @@ class InMemoryStrategyStore:
             for entry in reversed(self._records)
         ]
         records.sort(key=lambda item: item.date_created, reverse=True)
+        if limit is not None:
+            return records[:limit]
         return records
