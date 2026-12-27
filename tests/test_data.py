@@ -986,6 +986,30 @@ def test_normalise_single_ticker_columns_rejects_malformed_layouts(
     with pytest.raises(ValueError, match="Expected Close column for single-ticker"):
         load_yfinance_data_one_ticker("AAPL", start, end)
 
+    # 2b. Field-first MultiIndex with a single mismatched ticker.
+    monkeypatch.setattr(
+        "yfinance.download",
+        lambda *_a, **_k: pd.DataFrame(
+            [[10.0, 100.0], [11.0, 200.0]],
+            index=dates,
+            columns=pd.MultiIndex.from_tuples([("Close", "MSFT"), ("Volume", "MSFT")]),
+        ),
+    )
+    with pytest.raises(ValueError, match="Expected Close column for single-ticker"):
+        load_yfinance_data_one_ticker("AAPL", start, end)
+
+    # 2c. Ticker-first MultiIndex with a single mismatched ticker.
+    monkeypatch.setattr(
+        "yfinance.download",
+        lambda *_a, **_k: pd.DataFrame(
+            [[10.0, 100.0], [11.0, 200.0]],
+            index=dates,
+            columns=pd.MultiIndex.from_tuples([("MSFT", "Close"), ("MSFT", "Volume")]),
+        ),
+    )
+    with pytest.raises(ValueError, match="Expected Close column for single-ticker"):
+        load_yfinance_data_one_ticker("AAPL", start, end)
+
     # 3. MultiIndex with no Close column in either level.
     monkeypatch.setattr(
         "yfinance.download",

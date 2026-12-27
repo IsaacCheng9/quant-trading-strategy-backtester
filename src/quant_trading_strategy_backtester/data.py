@@ -78,20 +78,18 @@ def _normalise_single_ticker_columns(data: pd.DataFrame, ticker: str) -> pd.Data
         level_0 = frame.columns.get_level_values(0)
         level_1 = frame.columns.get_level_values(1)
         if "Close" in level_0:
-            if ticker in level_1:
-                frame = frame.loc[:, level_1 == ticker].copy()
-            elif len(set(level_1)) > 1:
+            if ticker not in level_1:
                 raise ValueError(
                     f"Expected Close column for single-ticker yfinance data ({ticker})"
                 )
+            frame = frame.loc[:, level_1 == ticker].copy()
             frame.columns = frame.columns.get_level_values(0)
         elif "Close" in level_1:
-            if ticker in level_0:
-                frame = frame.loc[:, level_0 == ticker].copy()
-            elif len(set(level_0)) > 1:
+            if ticker not in level_0:
                 raise ValueError(
                     f"Expected Close column for single-ticker yfinance data ({ticker})"
                 )
+            frame = frame.loc[:, level_0 == ticker].copy()
             frame.columns = frame.columns.get_level_values(1)
         else:
             raise ValueError(

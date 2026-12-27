@@ -821,10 +821,6 @@ def test_optimise_single_ticker_strategy_ticker(monkeypatch):
             return None, {"Sharpe Ratio": 1.0}
 
     monkeypatch.setattr(
-        "quant_trading_strategy_backtester.optimiser.load_yfinance_data_one_ticker",
-        mock_load_data,
-    )
-    monkeypatch.setattr(
         "quant_trading_strategy_backtester.optimiser.run_backtest",
         mock_run_backtest,
     )
@@ -835,7 +831,12 @@ def test_optimise_single_ticker_strategy_ticker(monkeypatch):
     strategy_params = {"short_window": 10, "long_window": 50}
 
     best_ticker = optimise_single_ticker_strategy_ticker(
-        mock_top_companies, start_date, end_date, strategy_type, strategy_params
+        mock_top_companies,
+        start_date,
+        end_date,
+        strategy_type,
+        strategy_params,
+        load_one_ticker=mock_load_data,
     )
 
     assert isinstance(best_ticker, str)
@@ -1726,19 +1727,15 @@ def test_optimise_strategy_params_invokes_callbacks(monkeypatch) -> None:
     assert "21 training rows" in status_messages[0]
 
 
-def test_optimise_buy_and_hold_ticker_invokes_callbacks(monkeypatch) -> None:
+def test_optimise_buy_and_hold_ticker_invokes_callbacks() -> None:
     """Verify buy-and-hold ticker selection reports progress and status."""
     top_companies = [("AAPL", 2.0), ("MSFT", 1.0)]
-    mock_data = pl.DataFrame(
+    mock_batch_data = pl.DataFrame(
         {
             "Date": [datetime.date(2020, 1, i) for i in range(1, 32)],
-            "Close": [100.0 + i for i in range(31)],
+            "AAPL": [100.0 + i for i in range(31)],
+            "MSFT": [100.0 + i for i in range(31)],
         }
-    )
-
-    monkeypatch.setattr(
-        "quant_trading_strategy_backtester.optimiser.load_yfinance_data_one_ticker",
-        lambda *_args, **_kwargs: mock_data,
     )
 
     progress_events: list[tuple[int, int, str]] = []
@@ -1752,6 +1749,7 @@ def test_optimise_buy_and_hold_ticker_invokes_callbacks(monkeypatch) -> None:
             (current, total, msg)
         ),
         status_callback=status_messages.append,
+        load_many_tickers=lambda *_args, **_kwargs: mock_batch_data,
     )
 
     assert progress_events == [
@@ -1767,17 +1765,15 @@ def test_optimise_single_ticker_strategy_ticker_invokes_callbacks(
 ) -> None:
     """Verify single-ticker selection reports progress and status."""
     top_companies = [("AAPL", 2.0), ("GOOGL", 1.5), ("MSFT", 1.0)]
-    mock_data = pl.DataFrame(
+    mock_batch_data = pl.DataFrame(
         {
             "Date": [datetime.date(2020, 1, i) for i in range(1, 32)],
-            "Close": [100.0 + i for i in range(31)],
+            "AAPL": [100.0 + i for i in range(31)],
+            "GOOGL": [100.0 + i for i in range(31)],
+            "MSFT": [100.0 + i for i in range(31)],
         }
     )
 
-    monkeypatch.setattr(
-        "quant_trading_strategy_backtester.optimiser.load_yfinance_data_one_ticker",
-        lambda *_args, **_kwargs: mock_data,
-    )
     monkeypatch.setattr(
         "quant_trading_strategy_backtester.optimiser.run_backtest",
         lambda *_args, **_kwargs: (None, {"Sharpe Ratio": 1.2}),
@@ -1796,6 +1792,7 @@ def test_optimise_single_ticker_strategy_ticker_invokes_callbacks(
             (current, total, msg)
         ),
         status_callback=status_messages.append,
+        load_many_tickers=lambda *_args, **_kwargs: mock_batch_data,
     )
 
     assert progress_events == [
@@ -1932,10 +1929,6 @@ def test_optimise_single_ticker_picks_first_valid_parameter_combination(
         )
         return None, {"Sharpe Ratio": 1.0 if tickers == "AAPL" else 2.0}
 
-    monkeypatch.setattr(
-        "quant_trading_strategy_backtester.optimiser.load_yfinance_data_one_ticker",
-        lambda *_args, **_kwargs: mock_data,
-    )
     monkeypatch.setattr(
         "quant_trading_strategy_backtester.optimiser.run_backtest",
         tracking_run_backtest,
