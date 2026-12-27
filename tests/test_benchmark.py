@@ -743,6 +743,7 @@ def test_benchmark_metrics_duplicate_dates_do_not_fan_out_observations() -> None
     )
     assert math.isnan(single_date_metrics["Strategy Aligned Total Return"])
     assert math.isnan(single_date_metrics["Beta"])
+    assert single_date_metrics["Benchmark Observations"] == 0
 
     boundary_dup_metrics = calculate_benchmark_relative_metrics(
         pl.DataFrame(

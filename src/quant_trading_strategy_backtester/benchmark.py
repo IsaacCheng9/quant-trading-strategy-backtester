@@ -164,7 +164,7 @@ def calculate_benchmark_relative_metrics(
             span_start_date = first_valid_prev_date
             span_strategy_df = span_strategy_df.filter(pl.col("Date") > span_start_date)
     if span_strategy_df.is_empty():
-        return _undefined_metrics(aligned_returns.height)
+        return _undefined_metrics(0)
 
     span_strategy_returns = span_strategy_df["strategy_returns"].to_numpy()
     # Absorb bankruptcy at 0 equity across the full shared span so wipeout
