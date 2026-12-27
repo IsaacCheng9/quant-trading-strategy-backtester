@@ -5084,3 +5084,48 @@ def test_targeted_cache_clear_normalises_ticker_arguments(
         ("AAPL", "MSFT"), dates[0], dates[-1]
     ).equals(batch)
     assert many_calls == 4
+
+
+def test_clear_full_company_name_cache_resets_scoped_failed_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify targeted and zero-arg clears reset scoped failed company names."""
+    should_fail = True
+    calls: list[str] = []
+
+    def fake_full_name(ticker: str) -> str | None:
+        calls.append(ticker)
+        return None if should_fail else f"{ticker} Inc."
+
+    monkeypatch.setattr(app, "get_full_company_name", fake_full_name)
+
+    with app._failed_company_lookup_scope() as scope:
+        assert app._lookup_company_name_for_identity("AAA") is None
+        assert app._lookup_company_name_for_identity("BBB") is None
+        assert app._lookup_company_name_for_identity("AAA") is None
+        assert calls == ["AAA", "BBB"]
+        assert scope.failed_names == {"AAA", "BBB"}
+
+        should_fail = False
+        app._cached_get_full_company_name.clear(" aaa ")
+        assert scope.failed_names == {"BBB"}
+        assert app._lookup_company_name_for_identity("AAA") == "AAA Inc."
+        assert app._lookup_company_name_for_identity("BBB") is None
+        assert calls == ["AAA", "BBB", "AAA"]
+
+        app._cached_get_full_company_name.clear(ticker=" bbb ")
+        assert scope.failed_names == set()
+        assert app._lookup_company_name_for_identity("BBB") == "BBB Inc."
+        assert calls == ["AAA", "BBB", "AAA", "BBB"]
+
+        should_fail = True
+        assert app._lookup_company_name_for_identity("CCC") is None
+        assert app._lookup_company_name_for_identity("DDD") is None
+        assert scope.failed_names == {"CCC", "DDD"}
+
+        should_fail = False
+        app._cached_get_full_company_name.clear()
+        assert scope.failed_names == set()
+        assert app._lookup_company_name_for_identity("CCC") == "CCC Inc."
+        assert app._lookup_company_name_for_identity("DDD") == "DDD Inc."
+        assert calls == ["AAA", "BBB", "AAA", "BBB", "CCC", "DDD", "CCC", "DDD"]

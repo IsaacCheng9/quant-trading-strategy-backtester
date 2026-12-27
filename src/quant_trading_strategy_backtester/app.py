@@ -596,12 +596,21 @@ def _get_full_company_name_uncached_empty(ticker: str) -> str | None:
 
 
 def _clear_full_company_name_cache(*args: Any, **kwargs: Any) -> None:
-    """Normalise targeted ticker symbols before evicting name cache."""
+    """Evict company-name cache entries and reset scoped lookup failures."""
+    normalised: str | None = None
     if args:
-        args = (str(args[0]).strip().upper(), *args[1:])
+        normalised = str(args[0]).strip().upper()
+        args = (normalised, *args[1:])
     elif "ticker" in kwargs:
-        kwargs = {**kwargs, "ticker": str(kwargs["ticker"]).strip().upper()}
+        normalised = str(kwargs["ticker"]).strip().upper()
+        kwargs = {**kwargs, "ticker": normalised}
     _get_full_company_name_cached_impl.clear(*args, **kwargs)
+    scope = _ACTIVE_FAILED_COMPANY_LOOKUPS.get()
+    if scope is not None:
+        if normalised is not None:
+            scope.failed_names.discard(normalised)
+        elif not args and not kwargs:
+            scope.failed_names.clear()
 
 
 _cached_get_full_company_name = _CachedCall(
