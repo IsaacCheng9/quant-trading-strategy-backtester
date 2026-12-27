@@ -139,10 +139,10 @@ def test_get_strategy_store_selects_in_memory_on_streamlit_cloud(
 
 def test_get_strategy_store_selects_sqlite_locally(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """Verify local writable environment selects SQLiteStrategyStore."""
-    monkeypatch.delenv("STREAMLIT_SHARING_MODE", raising=False)
-    monkeypatch.delenv("STREAMLIT_CLOUD", raising=False)
+    _clear_cloud_env(monkeypatch, tmp_path)
 
     store = _get_strategy_store()
 
@@ -3015,6 +3015,144 @@ def test_main_rejects_integer_date_column_with_error_and_no_bundle(
     monkeypatch.setattr(app, "get_sidebar_inputs", lambda: (config, True))
     monkeypatch.setattr(app, "load_yfinance_data_one_ticker", lambda *_a: bad_one)
     monkeypatch.setattr(app, "load_yfinance_data_two_tickers", lambda *_a: bad_two)
+    monkeypatch.setattr(app, "_get_strategy_store", lambda: saved_store)
+
+    app.main()
+
+    assert len(errors) == 1
+    assert "invalid dates or prices" in errors[0]
+    assert "cached_backtest_bundle" not in fake_session_state
+    assert saved_store.list_recent() == []
+
+
+@pytest.mark.parametrize(
+    "bad_columns",
+    [
+        pytest.param({"Other": [100.0, 101.0, 102.0]}, id="missing_close"),
+        pytest.param({"Close": ["100.0", "101.0", "102.0"]}, id="string_close"),
+        pytest.param({"Close": [100.0, float("nan"), 102.0]}, id="nan_close"),
+        pytest.param({"Close": [100.0, float("inf"), 102.0]}, id="inf_close"),
+        pytest.param({"Close": [100.0, 0.0, 102.0]}, id="zero_close"),
+        pytest.param({"Close": [100.0, -1.0, 102.0]}, id="negative_close"),
+        pytest.param({"Close": [100, 0, 102]}, id="non_positive_int_close"),
+    ],
+)
+def test_main_rejects_malformed_single_ticker_close_column(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_columns: dict[str, list[Any]],
+) -> None:
+    """Verify malformed Close columns fail cleanly without caching or saving."""
+    dates = [
+        datetime.date(2020, 1, 1),
+        datetime.date(2020, 1, 2),
+        datetime.date(2020, 1, 3),
+    ]
+    bad_frame = pl.DataFrame({"Date": dates, **bad_columns})
+
+    config = BacktestConfig(
+        ticker="AAPL",
+        start_date=dates[0],
+        end_date=dates[-1],
+        strategy_type="Buy and Hold",
+        auto_select_tickers=False,
+        optimise=False,
+        walk_forward=False,
+        strategy_params={},
+    )
+    fake_session_state: dict[str, Any] = {}
+    errors: list[str] = []
+    saved_store = InMemoryStrategyStore()
+
+    monkeypatch.setattr(app.st, "session_state", fake_session_state)
+    monkeypatch.setattr(app.st, "error", errors.append)
+    monkeypatch.setattr(app, "get_sidebar_inputs", lambda: (config, True))
+    monkeypatch.setattr(app, "load_yfinance_data_one_ticker", lambda *_a: bad_frame)
+    monkeypatch.setattr(app, "_get_strategy_store", lambda: saved_store)
+
+    app.main()
+
+    assert len(errors) == 1
+    assert "invalid dates or prices" in errors[0]
+    assert "cached_backtest_bundle" not in fake_session_state
+    assert saved_store.list_recent() == []
+
+
+@pytest.mark.parametrize(
+    "bad_columns",
+    [
+        pytest.param({"Close_2": [200.0, 201.0, 202.0]}, id="missing_close_1"),
+        pytest.param({"Close_1": [100.0, 101.0, 102.0]}, id="missing_close_2"),
+        pytest.param(
+            {
+                "Close_1": ["100.0", "101.0", "102.0"],
+                "Close_2": [200.0, 201.0, 202.0],
+            },
+            id="string_close",
+        ),
+        pytest.param(
+            {
+                "Close_1": [100.0, float("nan"), 102.0],
+                "Close_2": [200.0, 201.0, 202.0],
+            },
+            id="nan_close",
+        ),
+        pytest.param(
+            {
+                "Close_1": [100.0, 101.0, 102.0],
+                "Close_2": [200.0, float("inf"), 202.0],
+            },
+            id="inf_close",
+        ),
+        pytest.param(
+            {
+                "Close_1": [100.0, 0.0, 102.0],
+                "Close_2": [200.0, 201.0, 202.0],
+            },
+            id="zero_close",
+        ),
+        pytest.param(
+            {
+                "Close_1": [100.0, 101.0, 102.0],
+                "Close_2": [200.0, -1.0, 202.0],
+            },
+            id="negative_close",
+        ),
+        pytest.param(
+            {"Close_1": [100, 0, 102], "Close_2": [200, 201, 202]},
+            id="non_positive_int_close",
+        ),
+    ],
+)
+def test_main_rejects_malformed_pairs_close_columns(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_columns: dict[str, list[Any]],
+) -> None:
+    """Verify malformed pair close columns fail cleanly without saving."""
+    dates = [
+        datetime.date(2020, 1, 1),
+        datetime.date(2020, 1, 2),
+        datetime.date(2020, 1, 3),
+    ]
+    bad_frame = pl.DataFrame({"Date": dates, **bad_columns})
+
+    config = BacktestConfig(
+        ticker=("AAPL", "MSFT"),
+        start_date=dates[0],
+        end_date=dates[-1],
+        strategy_type="Pairs Trading",
+        auto_select_tickers=False,
+        optimise=False,
+        walk_forward=False,
+        strategy_params={"window": 5, "entry_z_score": 2.0, "exit_z_score": 0.5},
+    )
+    fake_session_state: dict[str, Any] = {}
+    errors: list[str] = []
+    saved_store = InMemoryStrategyStore()
+
+    monkeypatch.setattr(app.st, "session_state", fake_session_state)
+    monkeypatch.setattr(app.st, "error", errors.append)
+    monkeypatch.setattr(app, "get_sidebar_inputs", lambda: (config, True))
+    monkeypatch.setattr(app, "load_yfinance_data_two_tickers", lambda *_a: bad_frame)
     monkeypatch.setattr(app, "_get_strategy_store", lambda: saved_store)
 
     app.main()
