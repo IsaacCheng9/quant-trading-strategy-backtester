@@ -3796,3 +3796,126 @@ def test_auto_select_helpers_skip_completion_banners_on_truncated_followup_data(
     assert successes == []
     assert headers == []
     assert writes == []
+
+
+@pytest.mark.parametrize(
+    "strategy_type,good_ticker,bad_ticker,strategy_params",
+    [
+        ("Buy and Hold", "AAPL", "BAD", {}),
+        (
+            "Pairs Trading",
+            ("AAPL", "MSFT"),
+            ("BAD1", "BAD2"),
+            {"window": 5, "entry_z_score": 2.0, "exit_z_score": 0.5},
+        ),
+    ],
+)
+def test_main_rejected_download_evicts_only_rejected_cache_entry(
+    monkeypatch: pytest.MonkeyPatch,
+    strategy_type: str,
+    good_ticker: str | tuple[str, str],
+    bad_ticker: str | tuple[str, str],
+    strategy_params: dict[str, Any],
+) -> None:
+    """Verify rejecting one download evicts only that entry from the cache."""
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(6)]
+    good_one = pl.DataFrame(
+        {"Date": dates, "Close": [100.0 + i for i in range(len(dates))]}
+    )
+    good_two = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close_1": [100.0 + i for i in range(len(dates))],
+            "Close_2": [200.0 + i * 1.5 for i in range(len(dates))],
+        }
+    )
+
+    download_counts: dict[str | tuple[str, str], int] = {}
+
+    def fake_load_one(
+        ticker: str, _start: datetime.date, _end: datetime.date
+    ) -> pl.DataFrame:
+        download_counts[ticker] = download_counts.get(ticker, 0) + 1
+        if ticker == bad_ticker and download_counts[ticker] == 1:
+            return pl.DataFrame()
+        return good_one
+
+    def fake_load_two(
+        ticker1: str,
+        ticker2: str,
+        _start: datetime.date,
+        _end: datetime.date,
+    ) -> pl.DataFrame:
+        pair = (ticker1, ticker2)
+        download_counts[pair] = download_counts.get(pair, 0) + 1
+        if pair == bad_ticker and download_counts[pair] == 1:
+            return pl.DataFrame()
+        return good_two
+
+    good_config = BacktestConfig(
+        ticker=good_ticker,
+        start_date=dates[0],
+        end_date=dates[-1],
+        strategy_type=strategy_type,
+        auto_select_tickers=False,
+        optimise=False,
+        walk_forward=False,
+        strategy_params=strategy_params,
+    )
+    bad_config = BacktestConfig(
+        ticker=bad_ticker,
+        start_date=dates[0],
+        end_date=dates[-1],
+        strategy_type=strategy_type,
+        auto_select_tickers=False,
+        optimise=False,
+        walk_forward=False,
+        strategy_params=strategy_params,
+    )
+
+    sidebar_calls = iter(
+        [
+            (good_config, True),
+            (bad_config, True),
+            (good_config, True),
+            (bad_config, True),
+        ]
+    )
+    writes: list[Any] = []
+    saved_store = InMemoryStrategyStore()
+
+    monkeypatch.setattr(app.st, "session_state", {})
+    monkeypatch.setattr(app.st, "write", writes.append)
+    monkeypatch.setattr(app, "get_sidebar_inputs", lambda: next(sidebar_calls))
+    monkeypatch.setattr(app, "load_yfinance_data_one_ticker", fake_load_one)
+    monkeypatch.setattr(app, "load_yfinance_data_two_tickers", fake_load_two)
+    monkeypatch.setattr(app, "get_full_company_name", lambda t: f"{t} Inc.")
+    monkeypatch.setattr(
+        app, "_compute_benchmark_comparison", lambda *_a, **_k: (None, None)
+    )
+    monkeypatch.setattr(app, "display_performance_metrics", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "plot_equity_curve", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "plot_pairs_spread", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "plot_strategy_returns", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "display_returns_by_month", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "display_trade_ledger", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "display_historical_results", lambda *_a, **_k: None)
+    monkeypatch.setattr(app, "_get_strategy_store", lambda: saved_store)
+
+    # 1. Populate the cache with a valid download.
+    app.main()
+    assert download_counts[good_ticker] == 1
+
+    # 2. A rejected download for another ticker evicts only its own entry.
+    app.main()
+    assert download_counts[bad_ticker] == 1
+    assert "No data available for the selected ticker and date range" in writes
+
+    # 3. Re-submitting the valid ticker stays a cache hit (still 1 download).
+    app.main()
+    assert download_counts[good_ticker] == 1
+
+    # 4. Retrying the rejected ticker refetches because its entry was evicted.
+    app.main()
+    assert download_counts[bad_ticker] == 2
+    assert download_counts[good_ticker] == 1

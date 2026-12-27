@@ -228,12 +228,20 @@ def _has_held_out_validation_rows(
     ).is_empty()
 
 
-def _clear_ticker_download_cache(strategy_type: str) -> None:
-    """Clear the cached Yahoo Finance loader for the strategy's ticker arity."""
+def _clear_ticker_download_cache(
+    strategy_type: str,
+    tickers: str | Sequence[str],
+    start_date: datetime.date,
+    end_date: datetime.date,
+) -> None:
+    """Evict the cached Yahoo Finance entry for the rejected request."""
     if strategy_type == "Pairs Trading":
-        _cached_load_yfinance_data_two_tickers.clear()
-    else:
-        _cached_load_yfinance_data_one_ticker.clear()
+        if not isinstance(tickers, str) and len(tickers) == 2:
+            _cached_load_yfinance_data_two_tickers.clear(
+                tickers[0], tickers[1], start_date, end_date
+            )
+    elif isinstance(tickers, str):
+        _cached_load_yfinance_data_one_ticker.clear(tickers, start_date, end_date)
 
 
 @st.cache_data
@@ -1659,8 +1667,14 @@ def _execute_active_config(
                 )
             )
 
+        tickers: str | list[str] = (
+            ticker_display.split(" vs. ")
+            if strategy_type == "Pairs Trading"
+            else ticker_display
+        )
+
         if data is None or data.is_empty():
-            _clear_ticker_download_cache(strategy_type)
+            _clear_ticker_download_cache(strategy_type, tickers, start_date, end_date)
             st.write("No data available for the selected ticker and date range")
             return None
 
@@ -1670,18 +1684,13 @@ def _execute_active_config(
             else _has_valid_one_ticker_frame(data)
         )
         if not is_valid_data:
-            _clear_ticker_download_cache(strategy_type)
+            _clear_ticker_download_cache(strategy_type, tickers, start_date, end_date)
             st.error(
                 "Downloaded price data contains missing or invalid dates or "
                 "prices. Please try again."
             )
             return None
 
-        tickers: str | list[str] = (
-            ticker_display.split(" vs. ")
-            if strategy_type == "Pairs Trading"
-            else ticker_display
-        )
         use_validation_data = auto_select_tickers or optimise
         walk_forward_results = (
             walk_forward_oos[0] if walk_forward_oos is not None else None
@@ -1694,7 +1703,7 @@ def _execute_active_config(
             selection_cutoff_date=selection_cutoff_date,
         )
         if backtest_data.is_empty():
-            _clear_ticker_download_cache(strategy_type)
+            _clear_ticker_download_cache(strategy_type, tickers, start_date, end_date)
             st.error(
                 "No validation data available for the selected ticker and date range."
             )
