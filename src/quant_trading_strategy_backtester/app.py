@@ -99,6 +99,7 @@ from quant_trading_strategy_backtester.visualisation import (
 HISTORICAL_RESULTS_LIMIT = 25
 MARKET_DATA_CACHE_TTL_SECONDS = 3600
 STATIC_METADATA_CACHE_TTL_SECONDS = 86400
+_MIN_CACHED_SP500_COMPANIES = 1
 _STREAMLIT_CLOUD_MOUNT_DIR = Path("/mount/src")
 _STREAMLIT_CLOUD_HOME_DIRS = frozenset({"/home/appuser", "/home/adminuser"})
 _LOCALHOST_HOSTNAMES = frozenset({"localhost", "localhost."})
@@ -484,17 +485,22 @@ def _load_yfinance_data_many_tickers_cached_impl(
     return result
 
 
+def _normalise_many_tickers(tickers: Sequence[str]) -> tuple[str, ...]:
+    """Strip, uppercase, and deduplicate ticker symbols preserving order."""
+    return tuple(
+        dict.fromkeys(
+            cleaned for ticker in tickers if (cleaned := ticker.strip().upper())
+        )
+    )
+
+
 def _load_yfinance_data_many_tickers_uncached_empty(
     tickers: Sequence[str],
     start_date: datetime.date,
     end_date: datetime.date,
 ) -> pl.DataFrame:
     """Return multi-ticker data without caching incomplete or corrupt batches."""
-    normalised_tickers = tuple(
-        dict.fromkeys(
-            cleaned for ticker in tickers if (cleaned := ticker.strip().upper())
-        )
-    )
+    normalised_tickers = _normalise_many_tickers(tickers)
     try:
         result = _load_yfinance_data_many_tickers_cached_impl(
             normalised_tickers, start_date, end_date
@@ -510,29 +516,35 @@ def _load_yfinance_data_many_tickers_uncached_empty(
     return result
 
 
+def _clear_load_yfinance_data_many_tickers_cache(*args: Any, **kwargs: Any) -> None:
+    """Normalise targeted ticker arguments before evicting batch cache."""
+    if args:
+        args = (_normalise_many_tickers(args[0]), *args[1:])
+    elif "tickers" in kwargs:
+        kwargs = {**kwargs, "tickers": _normalise_many_tickers(kwargs["tickers"])}
+    _load_yfinance_data_many_tickers_cached_impl.clear(*args, **kwargs)
+
+
 _cached_load_yfinance_data_many_tickers = _CachedCall(
     _load_yfinance_data_many_tickers_uncached_empty,
-    _load_yfinance_data_many_tickers_cached_impl.clear,
+    _clear_load_yfinance_data_many_tickers_cache,
 )
 
 
 @st.cache_data(ttl=MARKET_DATA_CACHE_TTL_SECONDS, max_entries=4)
-def _get_all_sp500_companies_cached_impl(
-    _min_companies: int = 1,
-) -> list[tuple[str, float]]:
+def _get_all_sp500_companies_cached_impl() -> list[tuple[str, float]]:
     """Cache the full S&P 500 market-cap ranking only when complete."""
-    clear_sp500_cik_cache()
-    _cached_get_sp500_company_ciks.clear()
     companies = get_top_sp500_companies(0)
     expected_constituents = get_last_sp500_constituents()
+    _clear_streamlit_sp500_cik_cache()
     normalised_companies = {ticker.strip().upper() for ticker, _ in companies}
     normalised_expected = {ticker.strip().upper() for ticker in expected_constituents}
     if (
-        len(companies) < _min_companies
+        len(companies) < _MIN_CACHED_SP500_COMPANIES
         or not normalised_expected
         or normalised_companies != normalised_expected
     ):
-        raise _EmptyCachedResultError(companies)
+        raise _EmptyCachedResultError((companies, len(normalised_expected)))
     return companies
 
 
@@ -543,11 +555,16 @@ def _get_top_sp500_companies_uncached_empty(
     if num_companies < 0:
         raise ValueError("num_companies must be non-negative")
     try:
-        companies = _get_all_sp500_companies_cached_impl(
-            _min_companies=max(num_companies, 1)
-        )
+        companies = _get_all_sp500_companies_cached_impl()
+        expected_count = len(companies)
     except _EmptyCachedResultError as exc:
-        companies = cast(list[tuple[str, float]], exc.value)
+        companies, expected_count = cast(tuple[list[tuple[str, float]], int], exc.value)
+    if expected_count > 0 and num_companies > 0 and len(companies) < num_companies:
+        raise RuntimeError(
+            f"Retrieved market caps for only {len(companies)} of "
+            f"{expected_count} S&P 500 companies, fewer than requested "
+            f"{num_companies}"
+        )
     return companies[:num_companies] if num_companies > 0 else list(companies)
 
 
@@ -578,9 +595,18 @@ def _get_full_company_name_uncached_empty(ticker: str) -> str | None:
         return cast(str | None, exc.value)
 
 
+def _clear_full_company_name_cache(*args: Any, **kwargs: Any) -> None:
+    """Normalise targeted ticker symbols before evicting name cache."""
+    if args:
+        args = (str(args[0]).strip().upper(), *args[1:])
+    elif "ticker" in kwargs:
+        kwargs = {**kwargs, "ticker": str(kwargs["ticker"]).strip().upper()}
+    _get_full_company_name_cached_impl.clear(*args, **kwargs)
+
+
 _cached_get_full_company_name = _CachedCall(
     _get_full_company_name_uncached_empty,
-    _get_full_company_name_cached_impl.clear,
+    _clear_full_company_name_cache,
 )
 
 
@@ -606,13 +632,18 @@ def _get_sp500_company_ciks_uncached_empty() -> dict[str, str]:
         return {}
 
 
-def _clear_sp500_company_ciks_cache(*args: Any, **kwargs: Any) -> None:
-    """Clear both Streamlit and data-module S&P 500 CIK caches."""
+def _clear_streamlit_sp500_cik_cache(*args: Any, **kwargs: Any) -> None:
+    """Clear the Streamlit S&P 500 CIK cache and reset scoped failure."""
     _get_sp500_company_ciks_cached_impl.clear(*args, **kwargs)
-    clear_sp500_cik_cache()
     scope = _ACTIVE_FAILED_COMPANY_LOOKUPS.get()
     if scope is not None:
         scope.cik_fetch_failed = False
+
+
+def _clear_sp500_company_ciks_cache(*args: Any, **kwargs: Any) -> None:
+    """Clear both Streamlit and data-module S&P 500 CIK caches."""
+    _clear_streamlit_sp500_cik_cache(*args, **kwargs)
+    clear_sp500_cik_cache()
 
 
 _cached_get_sp500_company_ciks = _CachedCall(
@@ -730,7 +761,7 @@ def _run_optimisation_with_ui(
     st.info("Optimising strategy. This may take a while...")
     start_time = time.time()
 
-    with _failed_company_lookup_scope(), _streamlit_progress() as progress_callback:
+    with _streamlit_progress() as progress_callback:
         optimised_params, metrics = run_optimisation(
             data,
             strategy_type,

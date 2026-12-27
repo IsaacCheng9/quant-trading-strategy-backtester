@@ -4905,3 +4905,182 @@ def test_prepare_pairs_auto_select_reuses_valid_batch_and_falls_back_on_corrupt(
     assert display_fallback == "AAA vs. BBB"
     assert not data_fallback.is_empty()
     assert two_ticker_calls == 1
+
+
+def test_failed_sp500_ranking_preserves_cik_cache_and_validates_num_companies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify failed ranking keeps 24h CIK cache and validates num_companies."""
+    html_initial = """
+    <table>
+      <thead><tr><th>Symbol</th><th>CIK</th></tr></thead>
+      <tbody>
+        <tr><td>AAPL</td><td>0000320193</td></tr>
+        <tr><td>MSFT</td><td>0000789019</td></tr>
+        <tr><td>NVDA</td><td>0001045810</td></tr>
+      </tbody>
+    </table>
+    """
+    html_updated = """
+    <table>
+      <thead><tr><th>Symbol</th><th>CIK</th></tr></thead>
+      <tbody>
+        <tr><td>AAPL</td><td>0000320193</td></tr>
+        <tr><td>MSFT</td><td>0000789019</td></tr>
+        <tr><td>GOOG</td><td>0001652044</td></tr>
+      </tbody>
+    </table>
+    """
+    state: dict[str, Any] = {
+        "html": html_initial,
+        "fail_wiki": False,
+        "caps": {"AAPL": 3000.0, "MSFT": 2800.0, "GOOG": 2500.0},
+    }
+    wiki_calls = 0
+
+    class FakeResponse:
+        def __init__(self, text: str) -> None:
+            self.text = text
+
+        def raise_for_status(self) -> None:
+            return None
+
+    def fake_get(*_args: Any, **_kwargs: Any) -> FakeResponse:
+        nonlocal wiki_calls
+        wiki_calls += 1
+        if state["fail_wiki"]:
+            raise RuntimeError("Wikipedia unavailable")
+        return FakeResponse(state["html"])
+
+    class FakeTicker:
+        def __init__(self, symbol: str) -> None:
+            self.fast_info = {"marketCap": state["caps"].get(symbol)}
+            self.info: dict[str, Any] = {}
+
+    monkeypatch.setattr("requests.get", fake_get)
+    monkeypatch.setattr("yfinance.Ticker", FakeTicker)
+
+    # 1. Populate the valid 24h CIK cache.
+    initial_ciks = app._cached_get_sp500_company_ciks()
+    assert initial_ciks == {
+        "AAPL": "0000320193",
+        "MSFT": "0000789019",
+        "NVDA": "0001045810",
+    }
+    assert wiki_calls == 1
+
+    # 2. A failed S&P 500 ranking fetch must NOT evict the valid 24h CIK cache.
+    state["fail_wiki"] = True
+    with pytest.raises(RuntimeError, match="Wikipedia unavailable"):
+        app._cached_get_top_sp500_companies(2)
+    assert wiki_calls == 2
+    assert app._cached_get_sp500_company_ciks() == initial_ciks
+    assert wiki_calls == 2
+
+    # 3. Once ranking succeeds, the Streamlit CIK cache is cleared so updated
+    # constituents are picked up on the next CIK read, and requesting more
+    # companies than available raises RuntimeError.
+    state["fail_wiki"] = False
+    state["html"] = html_updated
+    state["caps"] = {"AAPL": 3000.0, "MSFT": 2800.0}
+    with pytest.raises(RuntimeError, match="fewer than requested 3"):
+        app._cached_get_top_sp500_companies(3)
+    assert wiki_calls == 3
+
+    # Complete ranking caches all 3 companies, refreshes CIKs, and still
+    # rejects requests exceeding the cached universe size.
+    state["caps"] = {"AAPL": 3000.0, "MSFT": 2800.0, "GOOG": 2500.0}
+    top_two = app._cached_get_top_sp500_companies(2)
+    assert top_two == [("AAPL", 3000.0), ("MSFT", 2800.0)]
+    assert wiki_calls == 4
+
+    with pytest.raises(RuntimeError, match="fewer than requested 5"):
+        app._cached_get_top_sp500_companies(5)
+    assert wiki_calls == 4
+
+    refreshed_ciks = app._cached_get_sp500_company_ciks()
+    assert refreshed_ciks == {
+        "AAPL": "0000320193",
+        "MSFT": "0000789019",
+        "GOOG": "0001652044",
+    }
+    assert wiki_calls == 5
+
+
+def test_targeted_cache_clear_normalises_ticker_arguments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify targeted .clear(...) normalises ticker arguments before eviction."""
+    name_calls = 0
+
+    def fake_full_name(ticker: str) -> str:
+        nonlocal name_calls
+        name_calls += 1
+        return f"{ticker} Inc."
+
+    monkeypatch.setattr(app, "get_full_company_name", fake_full_name)
+
+    assert app._cached_get_full_company_name(" aapl ") == "AAPL Inc."
+    assert app._cached_get_full_company_name("AAPL") == "AAPL Inc."
+    assert name_calls == 1
+
+    # Positional targeted clear with unnormalised ticker evicts the entry.
+    app._cached_get_full_company_name.clear(" aapl ")
+    assert app._cached_get_full_company_name(" aapl ") == "AAPL Inc."
+    assert name_calls == 2
+
+    # Keyword targeted clear with unnormalised ticker evicts the entry.
+    app._cached_get_full_company_name.clear(ticker=" aapl ")
+    assert app._cached_get_full_company_name("AAPL") == "AAPL Inc."
+    assert name_calls == 3
+
+    # Zero-arg clear still evicts all entries.
+    app._cached_get_full_company_name.clear()
+    assert app._cached_get_full_company_name("AAPL") == "AAPL Inc."
+    assert name_calls == 4
+
+    # Same normalisation checks for _cached_load_yfinance_data_many_tickers.
+    dates = [datetime.date(2020, 1, 1), datetime.date(2020, 1, 2)]
+    batch = pl.DataFrame(
+        {"Date": dates, "AAPL": [100.0, 101.0], "MSFT": [200.0, 202.0]}
+    )
+    many_calls = 0
+
+    def fake_load_many(
+        _tickers: Any, _s: datetime.date, _e: datetime.date
+    ) -> pl.DataFrame:
+        nonlocal many_calls
+        many_calls += 1
+        return batch
+
+    monkeypatch.setattr(app, "load_yfinance_data_many_tickers", fake_load_many)
+
+    assert app._cached_load_yfinance_data_many_tickers(
+        [" aapl ", "MSFT", "AAPL"], dates[0], dates[-1]
+    ).equals(batch)
+    assert app._cached_load_yfinance_data_many_tickers(
+        ("AAPL", "MSFT"), dates[0], dates[-1]
+    ).equals(batch)
+    assert many_calls == 1
+
+    app._cached_load_yfinance_data_many_tickers.clear(
+        [" aapl ", "MSFT"], dates[0], dates[-1]
+    )
+    assert app._cached_load_yfinance_data_many_tickers(
+        ("AAPL", "MSFT"), dates[0], dates[-1]
+    ).equals(batch)
+    assert many_calls == 2
+
+    app._cached_load_yfinance_data_many_tickers.clear(
+        tickers=[" aapl ", "msft"], start_date=dates[0], end_date=dates[-1]
+    )
+    assert app._cached_load_yfinance_data_many_tickers(
+        ("AAPL", "MSFT"), dates[0], dates[-1]
+    ).equals(batch)
+    assert many_calls == 3
+
+    app._cached_load_yfinance_data_many_tickers.clear()
+    assert app._cached_load_yfinance_data_many_tickers(
+        ("AAPL", "MSFT"), dates[0], dates[-1]
+    ).equals(batch)
+    assert many_calls == 4
