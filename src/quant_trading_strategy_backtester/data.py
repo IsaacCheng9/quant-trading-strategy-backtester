@@ -31,6 +31,7 @@ MIN_MARKET_CAP_COVERAGE = 0.5
 
 _CACHE_LOCK = threading.Lock()
 _SP500_CIK_CACHE: dict[str, str] = {}
+_SP500_LAST_CONSTITUENTS: set[str] = set()
 _COMPANY_NAME_CACHE: dict[str, str] = {}
 
 
@@ -50,10 +51,23 @@ def normalise_yfinance_ticker(ticker: str) -> str:
     return ticker.strip().upper().replace(".", "-")
 
 
-def clear_data_caches() -> None:
-    """Clear in-memory S&P 500 CIK and company-name lookup caches."""
+def get_last_sp500_constituents() -> set[str]:
+    """Return the normalised ticker set from the latest S&P 500 fetch."""
+    with _CACHE_LOCK:
+        return set(_SP500_LAST_CONSTITUENTS)
+
+
+def clear_sp500_cik_cache() -> None:
+    """Clear in-memory S&P 500 CIK mappings and last constituent symbols."""
     with _CACHE_LOCK:
         _SP500_CIK_CACHE.clear()
+        _SP500_LAST_CONSTITUENTS.clear()
+
+
+def clear_data_caches() -> None:
+    """Clear in-memory S&P 500 CIK, constituent, and company-name caches."""
+    clear_sp500_cik_cache()
+    with _CACHE_LOCK:
         _COMPANY_NAME_CACHE.clear()
 
 
@@ -532,32 +546,43 @@ def _extract_sp500_ciks(sp500_constituents: pd.DataFrame) -> dict[str, str]:
     return ciks
 
 
-def get_sp500_company_ciks() -> dict[str, str]:
+def get_sp500_company_ciks(*, force_refresh: bool = False) -> dict[str, str]:
     """Return a cached mapping of normalised S&P 500 tickers to SEC CIKs.
 
     Reuse the mapping already populated by ``get_top_sp500_companies`` when
-    available, or fetch the Wikipedia S&P 500 table once on demand.
+    available, or fetch the Wikipedia S&P 500 table on demand. Pass
+    ``force_refresh=True`` to bypass the in-memory cache and re-fetch without
+    falling back to stale cached entries.
+
+    Args:
+        force_refresh: If True, bypass the in-memory CIK cache and re-fetch
+            from Wikipedia.
 
     Returns:
         A dictionary mapping normalised ticker symbols to canonical CIK
-        strings, or an empty dictionary if the table cannot be fetched.
+        strings, or an empty dictionary if the table cannot be fetched or
+        contains no CIK entries.
     """
-    with _CACHE_LOCK:
-        if _SP500_CIK_CACHE:
-            return dict(_SP500_CIK_CACHE)
+    if not force_refresh:
+        with _CACHE_LOCK:
+            if _SP500_CIK_CACHE:
+                return dict(_SP500_CIK_CACHE)
 
     try:
         sp500_constituents = _fetch_sp500_constituents()
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"Failed to fetch S&P 500 CIK table: {exc}")
+        if force_refresh:
+            with _CACHE_LOCK:
+                _SP500_CIK_CACHE.clear()
         return {}
 
     ciks = _extract_sp500_ciks(sp500_constituents)
     with _CACHE_LOCK:
-        if ciks:
+        if force_refresh or ciks:
             _SP500_CIK_CACHE.clear()
             _SP500_CIK_CACHE.update(ciks)
-        return dict(_SP500_CIK_CACHE)
+        return dict(ciks) if force_refresh else dict(_SP500_CIK_CACHE)
 
 
 def _valid_market_cap(value: Any) -> float | None:
@@ -647,10 +672,6 @@ def get_top_sp500_companies(num_companies: int) -> list[tuple[str, float]]:
 
     sp500_constituents = _fetch_sp500_constituents()
     ciks = _extract_sp500_ciks(sp500_constituents)
-    if ciks:
-        with _CACHE_LOCK:
-            _SP500_CIK_CACHE.clear()
-            _SP500_CIK_CACHE.update(ciks)
 
     tickers = list(
         dict.fromkeys(
@@ -662,6 +683,12 @@ def get_top_sp500_companies(num_companies: int) -> list[tuple[str, float]]:
     )
     if not tickers:
         raise ValueError("Wikipedia S&P 500 table contained no valid ticker symbols")
+
+    with _CACHE_LOCK:
+        _SP500_LAST_CONSTITUENTS.clear()
+        _SP500_LAST_CONSTITUENTS.update(tickers)
+        _SP500_CIK_CACHE.clear()
+        _SP500_CIK_CACHE.update(ciks)
 
     # Fetch market cap data with bounded concurrency to limit rate-limiting.
     sp500_companies: list[tuple[str, float]] = []
