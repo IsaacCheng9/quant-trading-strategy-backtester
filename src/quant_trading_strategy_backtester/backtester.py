@@ -186,32 +186,15 @@ def simulate_single_asset_positions(
             pre_weight = prev_weight
 
         if raw_pos_change is None:
+            is_trade = False
             turnover_val: float | None = None
             tx_cost_val: float | None = None
             net_ret_val: float | None = None
-            if idx == 0 and not is_seeded:
-                equity = 1.0
-                leg_value = target_weight
-                eff_w = target_weight
-            elif pre_bankrupt:
-                eff_w = 0.0
-                if freeze_post_bankruptcy:
-                    bankrupt = True
-                    equity = 0.0
-                    leg_value = 0.0
-                else:
-                    equity = 1.0
-                    leg_value = target_weight
-            else:
-                equity = pre_equity
-                leg_value = pre_leg_value
-                if equity > _RENORMALISE_MAX_EQUITY or equity < _RENORMALISE_MIN_EQUITY:
-                    leg_value = pre_weight
-                    equity = 1.0
-                eff_w = pre_weight
+            is_bankrupt_now = pre_bankrupt
         else:
             pos_change_val = _safe_finite_float(raw_pos_change)
             if pos_change_val != 0.0:
+                is_trade = True
                 turnover = abs(target_weight - pre_weight)
                 tx_cost = max(1.0 + gross_ret, 0.0) * turnover * cost_rate
                 net_ret = gross_ret - tx_cost
@@ -223,49 +206,36 @@ def simulate_single_asset_positions(
                 is_bankrupt_now = (
                     pre_bankrupt or post_equity <= 0.0 or not math.isfinite(post_equity)
                 )
-                if is_bankrupt_now:
-                    eff_w = 0.0
-                    if freeze_post_bankruptcy:
-                        bankrupt = True
-                        equity = 0.0
-                        leg_value = 0.0
-                    else:
-                        equity = 1.0
-                        leg_value = target_weight
-                else:
-                    equity = 1.0
-                    leg_value = target_weight
-                    eff_w = target_weight
                 turnover_val = turnover
                 tx_cost_val = tx_cost
                 net_ret_val = net_ret
             else:
+                is_trade = False
                 turnover_val = 0.0
                 tx_cost_val = 0.0
                 net_ret_val = gross_ret
-                if idx == 0 and not is_seeded and target_weight != 0.0:
-                    equity = 1.0
-                    leg_value = target_weight
-                    eff_w = target_weight
-                elif pre_bankrupt:
-                    eff_w = 0.0
-                    if freeze_post_bankruptcy:
-                        bankrupt = True
-                        equity = 0.0
-                        leg_value = 0.0
-                    else:
-                        equity = 1.0
-                        leg_value = target_weight
-                else:
-                    equity = pre_equity
-                    leg_value = pre_leg_value
-                    if (
-                        equity > _RENORMALISE_MAX_EQUITY
-                        or equity < _RENORMALISE_MIN_EQUITY
-                    ):
-                        leg_value = pre_weight
-                        equity = 1.0
-                    eff_w = pre_weight
+                is_bankrupt_now = pre_bankrupt
+
+        if is_bankrupt_now:
+            eff_w = 0.0
+            if freeze_post_bankruptcy:
+                bankrupt = True
+                equity = 0.0
+                leg_value = 0.0
+            else:
+                equity = 1.0
+                leg_value = target_weight
+        elif is_trade or (idx == 0 and not is_seeded):
+            equity = 1.0
+            leg_value = target_weight
+            eff_w = target_weight
+        else:
+            equity = pre_equity
+            leg_value = pre_leg_value
+            if equity > _RENORMALISE_MAX_EQUITY or equity < _RENORMALISE_MIN_EQUITY:
+                leg_value = pre_weight
+                equity = 1.0
+            eff_w = pre_weight
 
         gross_returns.append(gross_ret)
         turnovers.append(turnover_val)
@@ -432,38 +402,16 @@ def simulate_pairs_positions(
             pre_w1, pre_w2 = prev_w1, prev_w2
 
         if raw_chg_1 is None or raw_chg_2 is None:
+            is_trade = False
             turnover_val: float | None = None
             tx_cost_val: float | None = None
             net_ret_val: float | None = None
-            if idx == 0 and not is_seeded:
-                equity = 1.0
-                leg_1_value = target_w1
-                leg_2_value = target_w2
-                eff_w1, eff_w2 = target_w1, target_w2
-            elif pre_bankrupt:
-                eff_w1, eff_w2 = 0.0, 0.0
-                if freeze_post_bankruptcy:
-                    bankrupt = True
-                    equity = 0.0
-                    leg_1_value = 0.0
-                    leg_2_value = 0.0
-                else:
-                    equity = 1.0
-                    leg_1_value = target_w1
-                    leg_2_value = target_w2
-            else:
-                equity = pre_equity
-                leg_1_value = pre_v1
-                leg_2_value = pre_v2
-                if equity > _RENORMALISE_MAX_EQUITY or equity < _RENORMALISE_MIN_EQUITY:
-                    leg_1_value = pre_w1
-                    leg_2_value = pre_w2
-                    equity = 1.0
-                eff_w1, eff_w2 = pre_w1, pre_w2
+            is_bankrupt_now = pre_bankrupt
         else:
             chg_1 = _safe_finite_float(raw_chg_1)
             chg_2 = _safe_finite_float(raw_chg_2)
             if chg_1 != 0.0 or chg_2 != 0.0:
+                is_trade = True
                 turnover = abs(target_w1 - pre_w1) + abs(target_w2 - pre_w2)
                 tx_cost = max(1.0 + gross_ret, 0.0) * turnover * cost_rate
                 net_ret = gross_ret - tx_cost
@@ -475,61 +423,41 @@ def simulate_pairs_positions(
                 is_bankrupt_now = (
                     pre_bankrupt or post_equity <= 0.0 or not math.isfinite(post_equity)
                 )
-                if is_bankrupt_now:
-                    eff_w1, eff_w2 = 0.0, 0.0
-                    if freeze_post_bankruptcy:
-                        bankrupt = True
-                        equity = 0.0
-                        leg_1_value = 0.0
-                        leg_2_value = 0.0
-                    else:
-                        equity = 1.0
-                        leg_1_value = target_w1
-                        leg_2_value = target_w2
-                else:
-                    equity = 1.0
-                    leg_1_value = target_w1
-                    leg_2_value = target_w2
-                    eff_w1, eff_w2 = target_w1, target_w2
                 turnover_val = turnover
                 tx_cost_val = tx_cost
                 net_ret_val = net_ret
             else:
+                is_trade = False
                 turnover_val = 0.0
                 tx_cost_val = 0.0
                 net_ret_val = gross_ret
-                if (
-                    idx == 0
-                    and not is_seeded
-                    and (target_w1 != 0.0 or target_w2 != 0.0)
-                ):
-                    equity = 1.0
-                    leg_1_value = target_w1
-                    leg_2_value = target_w2
-                    eff_w1, eff_w2 = target_w1, target_w2
-                elif pre_bankrupt:
-                    eff_w1, eff_w2 = 0.0, 0.0
-                    if freeze_post_bankruptcy:
-                        bankrupt = True
-                        equity = 0.0
-                        leg_1_value = 0.0
-                        leg_2_value = 0.0
-                    else:
-                        equity = 1.0
-                        leg_1_value = target_w1
-                        leg_2_value = target_w2
-                else:
-                    equity = pre_equity
-                    leg_1_value = pre_v1
-                    leg_2_value = pre_v2
-                    if (
-                        equity > _RENORMALISE_MAX_EQUITY
-                        or equity < _RENORMALISE_MIN_EQUITY
-                    ):
-                        leg_1_value = pre_w1
-                        leg_2_value = pre_w2
-                        equity = 1.0
-                    eff_w1, eff_w2 = pre_w1, pre_w2
+                is_bankrupt_now = pre_bankrupt
+
+        if is_bankrupt_now:
+            eff_w1, eff_w2 = 0.0, 0.0
+            if freeze_post_bankruptcy:
+                bankrupt = True
+                equity = 0.0
+                leg_1_value = 0.0
+                leg_2_value = 0.0
+            else:
+                equity = 1.0
+                leg_1_value = target_w1
+                leg_2_value = target_w2
+        elif is_trade or (idx == 0 and not is_seeded):
+            equity = 1.0
+            leg_1_value = target_w1
+            leg_2_value = target_w2
+            eff_w1, eff_w2 = target_w1, target_w2
+        else:
+            equity = pre_equity
+            leg_1_value = pre_v1
+            leg_2_value = pre_v2
+            if equity > _RENORMALISE_MAX_EQUITY or equity < _RENORMALISE_MIN_EQUITY:
+                leg_1_value = pre_w1
+                leg_2_value = pre_w2
+                equity = 1.0
+            eff_w1, eff_w2 = pre_w1, pre_w2
 
         gross_returns.append(gross_ret)
         turnovers.append(turnover_val)
