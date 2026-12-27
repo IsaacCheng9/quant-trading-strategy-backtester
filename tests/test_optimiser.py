@@ -29,6 +29,8 @@ from quant_trading_strategy_backtester.optimiser import (
     _batch_pair_calendar_frame,
     _extract_closing_position,
     _has_prior_context,
+    _optimisation_rank_key,
+    _resolve_validation_row_indices,
     _split_data,
     count_candidate_pairs,
     count_valid_parameter_combinations,
@@ -4604,15 +4606,6 @@ def test_portfolio_position_validates_effective_weights() -> None:
             effective_leg_1_weight=0.65,
         )
 
-    with pytest.raises(ValueError, match="effective_leg_2_weight must be finite"):
-        PortfolioPosition(
-            signal=1.0,
-            leg_1_weight=0.6,
-            leg_2_weight=-0.4,
-            effective_leg_1_weight=0.65,
-            effective_leg_2_weight=float("inf"),
-        )
-
     with pytest.raises(ValueError, match="cannot set single-asset effective_weight"):
         PortfolioPosition(
             signal=1.0,
@@ -4626,6 +4619,31 @@ def test_portfolio_position_validates_effective_weights() -> None:
             signal=1.0,
             effective_leg_1_weight=0.6,
             effective_leg_2_weight=-0.4,
+        )
+
+
+@pytest.mark.parametrize(
+    ("effective_leg_1_weight", "effective_leg_2_weight", "expected_match"),
+    [
+        (float("nan"), -0.35, "effective_leg_1_weight must be finite"),
+        (float("inf"), -0.35, "effective_leg_1_weight must be finite"),
+        (0.65, float("nan"), "effective_leg_2_weight must be finite"),
+        (0.65, float("inf"), "effective_leg_2_weight must be finite"),
+    ],
+)
+def test_portfolio_position_rejects_non_finite_effective_leg_weights(
+    effective_leg_1_weight: float,
+    effective_leg_2_weight: float,
+    expected_match: str,
+) -> None:
+    """Verify PortfolioPosition rejects non-finite effective leg weights."""
+    with pytest.raises(ValueError, match=expected_match):
+        PortfolioPosition(
+            signal=1.0,
+            leg_1_weight=0.6,
+            leg_2_weight=-0.4,
+            effective_leg_1_weight=effective_leg_1_weight,
+            effective_leg_2_weight=effective_leg_2_weight,
         )
 
 
@@ -4911,3 +4929,342 @@ def test_evaluate_validation_period_non_contiguous_preserves_trades() -> None:
         assert subset_pairs_res[col].to_list() == pytest.approx(
             expected_pairs[col].to_list()
         )
+
+
+@pytest.mark.parametrize("cost_bps", [0.0, 10.0])
+def test_evaluate_validation_period_handles_calmar_overflow_on_drifted_short(
+    cost_bps: float,
+) -> None:
+    """Verify drifted short windfall returns NaN Calmar instead of crashing."""
+    closes = [90.0, 90.0, 100.0, 170.0, 199.99, 199.991, 190.0]
+    dates = [
+        datetime.date(2020, 1, 1) + datetime.timedelta(days=i)
+        for i in range(len(closes))
+    ]
+    data = pl.DataFrame({"Date": dates, "Close": closes})
+
+    val_results, val_metrics = evaluate_validation_period(
+        data,
+        data[-2:],
+        "Mean Reversion",
+        {"window": 3, "std_dev": 0.5},
+        "TEST",
+        transaction_cost_bps=cost_bps,
+        slippage_bps=0.0,
+    )
+
+    assert val_results.height == 2
+    assert math.isnan(val_metrics["Calmar Ratio"])
+    assert math.isfinite(val_metrics["Total Return"])
+    assert val_metrics["Total Return"] > 100.0
+    assert math.isfinite(val_metrics["Max Drawdown"])
+    assert val_metrics["Max Drawdown"] < 0.0
+    assert math.isfinite(val_metrics["Sharpe Ratio"])
+    assert math.isfinite(val_metrics["Sortino Ratio"])
+
+
+def test_optimise_strategy_params_prefers_solvent_over_bankrupt_windfall() -> None:
+    """Verify a bankrupt windfall candidate loses to a solvent candidate."""
+    closes = [90.0, 90.0, 90.0, 100.0, 199.0, 180.0, 200.0, 190.0, 180.0, 160.0]
+    dates = [
+        datetime.date(2020, 1, 1) + datetime.timedelta(days=i)
+        for i in range(len(closes))
+    ]
+    data = pl.DataFrame({"Date": dates, "Close": closes})
+
+    _, bankrupt_metrics = run_backtest(
+        data,
+        "Mean Reversion",
+        {"window": 4, "std_dev": 0.5},
+        "TEST",
+    )
+    assert bankrupt_metrics["Total Return"] == pytest.approx(-1.0)
+    assert math.isnan(bankrupt_metrics["Sharpe Ratio"])
+    assert math.isnan(bankrupt_metrics["Sortino Ratio"])
+
+    _, solvent_metrics = run_backtest(
+        data,
+        "Mean Reversion",
+        {"window": 6, "std_dev": 0.5},
+        "TEST",
+    )
+    assert solvent_metrics["Total Return"] > 0.0
+    assert solvent_metrics["Sharpe Ratio"] > 0.0
+
+    best_params, best_metrics = optimise_strategy_params(
+        data,
+        "Mean Reversion",
+        {"window": [4, 6], "std_dev": [0.5]},
+        "TEST",
+    )
+    assert best_params == {"window": 6, "std_dev": 0.5}
+    assert best_metrics["Total Return"] == pytest.approx(
+        solvent_metrics["Total Return"]
+    )
+    assert best_metrics["Sharpe Ratio"] == pytest.approx(
+        solvent_metrics["Sharpe Ratio"]
+    )
+
+
+def test_optimisation_solvency_ranking_negative_sharpe_and_all_bankrupt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify solvency ranking for negative-Sharpe and all-bankrupt grids."""
+    assert _optimisation_rank_key({"Total Return": -0.2, "Sharpe Ratio": -5.0}) == (
+        1,
+        -5.0,
+    )
+    assert _optimisation_rank_key({"Total Return": -1.0, "Sharpe Ratio": -0.5}) == (
+        0,
+        -0.5,
+    )
+    assert _optimisation_rank_key(
+        {"Total Return": -1.0, "Sharpe Ratio": float("nan")}
+    ) == (0, float("-inf"))
+    assert (
+        _optimisation_rank_key({"Total Return": 0.0, "Sharpe Ratio": float("nan")})
+        is None
+    )
+
+    dates = [datetime.date(2020, 1, 1) + datetime.timedelta(days=i) for i in range(12)]
+    data = pl.DataFrame({"Date": dates, "Close": [100.0 + i for i in range(12)]})
+
+    # Solvent negative-Sharpe candidate must beat a bankrupt candidate.
+    def mock_solvent_vs_bankrupt(_frame, _strategy, params, _tickers, **_kwargs):
+        if params["window"] == 3:
+            return None, {"Total Return": -1.0, "Sharpe Ratio": -0.2}
+        return None, {"Total Return": -0.1, "Sharpe Ratio": -4.0}
+
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.run_backtest",
+        mock_solvent_vs_bankrupt,
+    )
+    best_params, _ = optimise_strategy_params(
+        data,
+        "Mean Reversion",
+        {"window": [3, 5], "std_dev": [1.0]},
+        "TEST",
+    )
+    assert best_params == {"window": 5, "std_dev": 1.0}
+
+    # When every candidate is bankrupt with finite Sharpe, pick the highest.
+    def mock_all_bankrupt_finite(_frame, _strategy, params, _tickers, **_kwargs):
+        sharpe = -3.0 if params["window"] == 3 else -0.8
+        return None, {"Total Return": -1.0, "Sharpe Ratio": sharpe}
+
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.run_backtest",
+        mock_all_bankrupt_finite,
+    )
+    best_params, _ = optimise_strategy_params(
+        data,
+        "Mean Reversion",
+        {"window": [3, 5], "std_dev": [1.0]},
+        "TEST",
+    )
+    assert best_params == {"window": 5, "std_dev": 1.0}
+
+    # When every candidate is bankrupt with NaN Sharpe, select the first and
+    # keep walk-forward in_sample_sharpe as float NaN (never a tuple key).
+    def mock_all_bankrupt_nan(_frame, _strategy, _params, _tickers, **_kwargs):
+        return None, {"Total Return": -1.0, "Sharpe Ratio": float("nan")}
+
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.run_backtest",
+        mock_all_bankrupt_nan,
+    )
+    best_params, best_metrics = optimise_strategy_params(
+        data,
+        "Mean Reversion",
+        {"window": [3, 5], "std_dev": [1.0]},
+        "TEST",
+    )
+    assert best_params == {"window": 3, "std_dev": 1.0}
+    assert math.isnan(best_metrics["Sharpe Ratio"])
+
+    def mock_eval_val(
+        _context, validation_data, _strategy, _params, _tickers, **_kwargs
+    ):
+        n = validation_data.height
+        oos = pl.DataFrame(
+            {
+                "Date": validation_data["Date"],
+                "signal": [0.0] * n,
+                "position_change": [0.0] * n,
+                "gross_strategy_returns": [0.0] * n,
+                "trade_turnover": [0.0] * n,
+                "transaction_costs": [0.0] * n,
+                "strategy_returns": [0.0] * n,
+                "effective_weight": [0.0] * n,
+                "net_exposure": [0.0] * n,
+                "gross_exposure": [0.0] * n,
+            }
+        )
+        return oos, {"Total Return": 0.0, "Sharpe Ratio": float("nan")}
+
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.evaluate_validation_period",
+        mock_eval_val,
+    )
+    wf_params, _, fold_results = walk_forward_optimise(
+        data,
+        "Mean Reversion",
+        {"window": [3, 5], "std_dev": [1.0]},
+        "TEST",
+        n_folds=2,
+    )
+    assert wf_params == {"window": 3, "std_dev": 1.0}
+    for fold in fold_results:
+        assert isinstance(fold["in_sample_sharpe"], float)
+        assert math.isnan(fold["in_sample_sharpe"])
+
+    # Single-ticker and pairs selectors also rank solvent negative-Sharpe
+    # candidates strictly above bankrupt candidates.
+    def mock_ticker_backtest(_frame, _strategy, _params, tickers, **_kwargs):
+        if tickers == "BANKRUPT" or tickers == ["A", "B"]:
+            return None, {"Total Return": -1.0, "Sharpe Ratio": -0.2}
+        return None, {"Total Return": -0.1, "Sharpe Ratio": -4.0}
+
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.run_backtest",
+        mock_ticker_backtest,
+    )
+    best_single = optimise_single_ticker_strategy_ticker(
+        [("BANKRUPT", 2.0), ("SOLVENT", 1.0)],
+        dates[0],
+        dates[-1],
+        "Mean Reversion",
+        {"window": 3, "std_dev": 1.0},
+        load_one_ticker=lambda *_a: data,
+        optimise=False,
+    )
+    assert best_single == "SOLVENT"
+
+    pairs_frame = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close_1": [100.0 + i for i in range(len(dates))],
+            "Close_2": [50.0 + i for i in range(len(dates))],
+        }
+    )
+    monkeypatch.setattr(
+        "quant_trading_strategy_backtester.optimiser.evaluate_cointegration",
+        lambda *_a, **_k: _cointegration_result(True),
+    )
+    best_pair, _, _ = optimise_pairs_trading_tickers(
+        [("A", 3.0), ("B", 2.0), ("C", 1.0)],
+        dates[0],
+        dates[-1],
+        {"window": 3, "entry_z_score": 1.5, "exit_z_score": 0.5},
+        optimise=False,
+        load_two_tickers=lambda *_a: pairs_frame,
+        same_company_check=lambda *_a: False,
+    )
+    assert best_pair == ("A", "C")
+
+
+@pytest.mark.parametrize(
+    ("prior_position", "expected_total_return"),
+    [
+        (PortfolioPosition(signal=0.0), -1.0 / 7.0),
+        (None, 1.0 / 35.0),
+    ],
+)
+def test_evaluate_validation_period_non_contiguous_duplicate_boundary_date(
+    prior_position: PortfolioPosition | None,
+    expected_total_return: float,
+) -> None:
+    """Verify non-contiguous duplicate-date validation keeps exact rows."""
+    dates = [datetime.date(2020, 1, day) for day in (1, 2, 3, 3, 4, 5)]
+    data = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": [90.0, 90.0, 100.0, 80.0, 70.0, 60.0],
+        }
+    )
+    validation_subset = data[[3, 5]]
+
+    val_results, val_metrics = evaluate_validation_period(
+        data,
+        validation_subset,
+        "Mean Reversion",
+        {"window": 3, "std_dev": 0.5},
+        "TEST",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        prior_position=prior_position,
+    )
+
+    assert val_results.height == 2
+    assert val_results["Date"].to_list() == [
+        datetime.date(2020, 1, 3),
+        datetime.date(2020, 1, 5),
+    ]
+    assert val_results["Close"].to_list() == pytest.approx([80.0, 60.0])
+    assert val_metrics["Total Return"] == pytest.approx(expected_total_return)
+
+
+def test_resolve_validation_row_indices_handles_duplicates_partial_and_errors() -> None:
+    """Verify row-index resolution on duplicates, partial overlap, and NaNs."""
+    dates = [datetime.date(2020, 1, day) for day in (1, 2, 3, 3, 4, 5)]
+    context = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": [90.0, float("nan"), 80.0, 80.0, 70.0, 60.0],
+        }
+    )
+
+    # Identical duplicate rows at the boundary prefer the later occurrence.
+    assert _resolve_validation_row_indices(context, context[[3, 5]]) == [3, 5]
+    # NaN values match cleanly across shared columns and int/float dtypes.
+    val_with_nan = pl.DataFrame(
+        {
+            "Date": [datetime.date(2020, 1, 2), datetime.date(2020, 1, 5)],
+            "Close": [float("nan"), 60.0],
+        }
+    )
+    assert _resolve_validation_row_indices(context, val_with_nan) == [1, 5]
+
+    int_suffix = pl.DataFrame(
+        {
+            "Date": [datetime.date(2020, 1, 4), datetime.date(2020, 1, 5)],
+            "Close": [70, 60],
+        }
+    )
+    assert _resolve_validation_row_indices(context, int_suffix) == [4, 5]
+
+    # Partial overlap matches existing rows once, preferring later duplicates,
+    # even when validation_data has more rows than context_frame.
+    partial_val = pl.DataFrame(
+        {
+            "Date": [datetime.date(2020, 1, 3), datetime.date(2020, 1, 9)],
+            "Close": [80.0, 50.0],
+        }
+    )
+    assert _resolve_validation_row_indices(context, partial_val) == [3]
+
+    taller_partial_val = pl.DataFrame(
+        {
+            "Date": [datetime.date(2020, 1, day) for day in (3, 7, 8, 9, 10, 11, 12)],
+            "Close": [80.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0],
+        }
+    )
+    assert _resolve_validation_row_indices(context, taller_partial_val) == [3]
+
+    # Disjoint, empty, or schema-disjoint inputs raise ValueError.
+    disjoint = pl.DataFrame(
+        {
+            "Date": [datetime.date(2020, 1, 9)],
+            "Close": [50.0],
+        }
+    )
+    with pytest.raises(
+        ValueError, match="Validation dates produced no backtest results"
+    ):
+        _resolve_validation_row_indices(context, disjoint)
+    with pytest.raises(
+        ValueError, match="Validation dates produced no backtest results"
+    ):
+        _resolve_validation_row_indices(context, context.head(0))
+    assert _has_prior_context(context, disjoint) is False
+    assert _has_prior_context(context, context.head(0)) is False

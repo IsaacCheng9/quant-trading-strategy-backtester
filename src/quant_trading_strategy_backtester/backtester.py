@@ -730,8 +730,13 @@ def _calculate_calmar_ratio(
     ):
         return float("nan")
 
-    annualised_return = (1 + total_return) ** (TRADING_DAYS_PER_YEAR / periods) - 1
-    return float(annualised_return / abs(max_drawdown))
+    try:
+        annualised_return = (1 + total_return) ** (TRADING_DAYS_PER_YEAR / periods) - 1
+    except OverflowError:
+        return float("nan")
+
+    calmar = float(annualised_return / abs(max_drawdown))
+    return calmar if math.isfinite(calmar) else float("nan")
 
 
 def _with_cumulative_columns(
@@ -1171,9 +1176,10 @@ class Backtester:
         total_turnover = float(alive_results["trade_turnover"].cast(pl.Float64).sum())
         trade_events = float(alive_results.filter(pl.col("trade_turnover") > 0).height)
 
-        # Measure the risk-adjusted return. Zero out post-bankruptcy bars and
-        # floor the wipeout bar at -100% so wiped-out runs cannot score
-        # positive Sharpe or Sortino ratios.
+        # Measure the risk-adjusted return. Zero out post-bankruptcy bars,
+        # floor the wipeout bar at -100%, and invalidate non-negative risk
+        # ratios on bankrupt runs so a pre-wipeout windfall bar cannot yield a
+        # positive Sharpe or Sortino ratio after total wipeout.
         rf_daily = (1 + risk_free_return_rate_annual) ** (1 / TRADING_DAYS_PER_YEAR) - 1
         effective_returns = self.results.select(
             pl.when(prior_alive)
@@ -1187,6 +1193,12 @@ class Backtester:
         excess_returns = _finite_values(strategy_returns_for_risk - rf_daily)
         sharpe_ratio = _calculate_sharpe_ratio(excess_returns)
         sortino_ratio = _calculate_sortino_ratio(excess_returns)
+        is_bankrupt = math.isfinite(total_return) and total_return <= -1.0
+        if is_bankrupt:
+            if math.isfinite(sharpe_ratio) and sharpe_ratio >= 0.0:
+                sharpe_ratio = float("nan")
+            if math.isfinite(sortino_ratio) and sortino_ratio >= 0.0:
+                sortino_ratio = float("nan")
 
         # Measure the maximum loss from a peak to a trough of the equity curve.
         equity_curve = self.results["equity_curve"].cast(pl.Float64)

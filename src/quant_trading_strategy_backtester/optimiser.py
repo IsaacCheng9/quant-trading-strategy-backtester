@@ -505,43 +505,102 @@ class _SeededStatefulStrategy(BaseStrategy):
         )
 
 
-def _resolve_validation_start_index(
+_NAN_ROW_KEY = object()
+
+
+def _normalise_row_key(row: tuple[Any, ...]) -> tuple[Any, ...]:
+    """Return a hashable row key that treats NaN values as equal."""
+    return tuple(
+        _NAN_ROW_KEY if isinstance(value, float) and math.isnan(value) else value
+        for value in row
+    )
+
+
+def _resolve_validation_row_indices(
     context_frame: pl.DataFrame, validation_data: pl.DataFrame
-) -> int:
-    """Resolve the first contiguous context row index at or after validation start.
+) -> list[int]:
+    """Resolve exact 0-based row indices in context_frame for validation_data.
+
+    Match on all shared columns between ``validation_data`` and
+    ``context_frame``. Prefer the trailing suffix fast path, then fall back to
+    right-to-left subsequence matching so duplicate rows at a training and
+    validation boundary resolve to the later validation occurrence rather than
+    an earlier training row. If only a subset of validation rows appears in
+    ``context_frame``, match each existing row once without duplicating
+    indices.
 
     Args:
-        context_frame: Full context DataFrame containing a ``Date`` column.
-        validation_data: Validation rows whose start date anchors replay.
+        context_frame: Context DataFrame containing at least one column shared
+            with ``validation_data``.
+        validation_data: Validation rows to locate within ``context_frame``.
 
     Returns:
-        Zero-based row index into ``context_frame``.
+        Sorted ascending 0-based row indices into ``context_frame``.
 
     Raises:
-        ValueError: If no row in ``context_frame`` falls on or after the
-            earliest validation date.
+        ValueError: If no row in ``context_frame`` matches ``validation_data``.
     """
-    if context_frame.height >= validation_data.height and context_frame.tail(
-        validation_data.height
-    )["Date"].equals(validation_data["Date"]):
-        return context_frame.height - validation_data.height
-
-    validation_start = validation_data.select(pl.col("Date").min()).item()
-    if validation_start is None:
+    shared_cols = [
+        col for col in validation_data.columns if col in context_frame.columns
+    ]
+    if not shared_cols or context_frame.is_empty() or validation_data.is_empty():
         raise ValueError("Validation dates produced no backtest results")
 
-    matching_indices = (
-        context_frame.with_row_index("_row_idx")
-        .filter(
-            pl.col("Date")
-            >= pl.lit(validation_start, dtype=context_frame["Date"].dtype)
+    if context_frame.height >= validation_data.height:
+        context_tail = context_frame.tail(validation_data.height).select(shared_cols)
+        val_projected = validation_data.select(shared_cols)
+        if context_tail.schema == val_projected.schema and context_tail.equals(
+            val_projected
+        ):
+            start_idx = context_frame.height - validation_data.height
+            return list(range(start_idx, context_frame.height))
+
+    context_keys = [
+        _normalise_row_key(row) for row in context_frame.select(shared_cols).iter_rows()
+    ]
+    val_keys = [
+        _normalise_row_key(row)
+        for row in validation_data.select(shared_cols).iter_rows()
+    ]
+
+    val_idx = len(val_keys) - 1
+    matched_reversed: list[int] = []
+    for ctx_idx in range(len(context_keys) - 1, -1, -1):
+        if context_keys[ctx_idx] == val_keys[val_idx]:
+            matched_reversed.append(ctx_idx)
+            val_idx -= 1
+            if val_idx < 0:
+                matched_reversed.reverse()
+                return matched_reversed
+
+    indices_by_key: dict[tuple[Any, ...], list[int]] = {}
+    for ctx_idx, key in enumerate(context_keys):
+        indices_by_key.setdefault(key, []).append(ctx_idx)
+
+    partial_matches: list[int] = []
+    upper_bound = len(context_keys)
+    for key in reversed(val_keys):
+        candidates = indices_by_key.get(key)
+        if not candidates:
+            continue
+        chosen_pos = next(
+            (
+                pos
+                for pos in range(len(candidates) - 1, -1, -1)
+                if candidates[pos] < upper_bound
+            ),
+            len(candidates) - 1,
         )
-        .select("_row_idx")
-    )
-    if matching_indices.is_empty():
+        chosen_idx = candidates.pop(chosen_pos)
+        partial_matches.append(chosen_idx)
+        if chosen_idx < upper_bound:
+            upper_bound = chosen_idx
+
+    if not partial_matches:
         raise ValueError("Validation dates produced no backtest results")
 
-    return int(matching_indices["_row_idx"][0])
+    partial_matches.sort()
+    return partial_matches
 
 
 def _run_seeded_stateful_backtest(
@@ -582,7 +641,9 @@ def _run_seeded_stateful_backtest(
         strategy = MeanReversionStrategy(strategy_params)
         initial_state = prior_position.signal
 
-    state_start_index = _resolve_validation_start_index(context_data, validation_data)
+    state_start_index = _resolve_validation_row_indices(context_data, validation_data)[
+        0
+    ]
     seeded_strategy = _SeededStatefulStrategy(
         strategy,
         initial_state=initial_state,
@@ -669,41 +730,33 @@ def evaluate_validation_period(
             slippage_bps=slippage_bps,
             freeze_post_bankruptcy=False,
         )
-    is_suffix = context_results.height >= validation_data.height and (
-        context_results.tail(validation_data.height)["Date"].equals(
-            validation_data["Date"]
-        )
-    )
+    selected_indices = _resolve_validation_row_indices(context_results, validation_data)
     if prior_position is not None:
-        reconcile_start = (
-            context_results.height - validation_data.height
-            if is_suffix
-            else _resolve_validation_start_index(context_results, validation_data)
-        )
+        reconcile_start = selected_indices[0]
+        reconcile_end = selected_indices[-1] + 1
         # Replay fixed-share accounting over the contiguous interval from the
-        # seeded boundary before selecting validation rows so intervening
-        # trades are never dropped before position carry is simulated.
+        # seeded boundary through the final selected row before gathering
+        # validation rows so intervening trades are never dropped.
         reconciled_results = _reconcile_fold_transition(
-            context_results.slice(reconcile_start),
+            context_results.slice(reconcile_start, reconcile_end - reconcile_start),
             prior_position,
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
         )
-        if is_suffix:
+        relative_indices = [idx - reconcile_start for idx in selected_indices]
+        if relative_indices == list(range(reconciled_results.height)):
             validation_results = reconciled_results
         else:
-            validation_dates = validation_data.select(pl.col("Date").unique())
-            validation_results = reconciled_results.join(
-                validation_dates, on="Date", how="inner", maintain_order="left"
-            )
+            validation_results = reconciled_results[relative_indices]
     else:
-        if is_suffix:
-            validation_results = context_results.tail(validation_data.height)
-        else:
-            validation_dates = validation_data.select(pl.col("Date").unique())
-            validation_results = context_results.join(
-                validation_dates, on="Date", how="inner", maintain_order="left"
+        if selected_indices == list(
+            range(selected_indices[0], selected_indices[-1] + 1)
+        ):
+            validation_results = context_results.slice(
+                selected_indices[0], len(selected_indices)
             )
+        else:
+            validation_results = context_results[selected_indices]
         validation_results = _normalise_transition_column_dtypes(validation_results)
 
     if validation_results.is_empty():
@@ -1081,25 +1134,17 @@ def _has_prior_context(
     context_data: pl.DataFrame, validation_data: pl.DataFrame
 ) -> bool:
     """Return whether context_data contains rows before validation_data."""
-    if (
-        not validation_data.is_empty()
-        and context_data.height > validation_data.height
-        and context_data.tail(validation_data.height)["Date"].equals(
-            validation_data["Date"]
-        )
-    ):
-        return True
-
-    validation_start = validation_data.select(pl.col("Date").min()).item()
-    if validation_start is None:
+    if context_data.is_empty() or validation_data.is_empty():
         return False
 
-    return (
-        context_data.filter(
-            pl.col("Date") < pl.lit(validation_start, dtype=context_data["Date"].dtype)
-        ).height
-        > 0
-    )
+    try:
+        selected_indices = _resolve_validation_row_indices(
+            context_data, validation_data
+        )
+    except ValueError:
+        return False
+
+    return selected_indices[0] > 0
 
 
 def _reset_cumulative_result_columns(
@@ -1118,6 +1163,33 @@ def _optimisation_score(
         return None
 
     return score
+
+
+def _optimisation_rank_key(
+    metrics: dict[str, float], metric_name: str = "Sharpe Ratio"
+) -> tuple[int, float] | None:
+    """Return a rank key ordering solvent runs strictly above bankrupt ones.
+
+    Args:
+        metrics: Performance metrics dictionary for one candidate backtest.
+        metric_name: Primary ranking metric name.
+
+    Returns:
+        A ``(solvency_tier, score)`` tuple where solvent candidates have tier
+        ``1`` and bankrupt candidates have tier ``0``, or ``None`` when a
+        solvent candidate lacks a finite score.
+    """
+    total_return = metrics.get("Total Return")
+    is_bankrupt = (
+        total_return is not None
+        and math.isfinite(total_return)
+        and total_return <= -1.0
+    )
+    score = _optimisation_score(metrics, metric_name)
+    if not is_bankrupt:
+        return (1, score) if score is not None else None
+
+    return (0, score if score is not None else float("-inf"))
 
 
 def count_valid_parameter_combinations(
@@ -1429,7 +1501,7 @@ def optimise_buy_and_hold_ticker(
     """
     best_ticker = None
     best_test_data = None
-    best_total_return = float("-inf")
+    best_rank: tuple[int, float] | None = None
     evaluated_tickers = 0
     total_tickers = len(top_companies)
 
@@ -1479,9 +1551,9 @@ def optimise_buy_and_hold_ticker(
         if train_metrics is None:
             continue
 
-        total_return = _optimisation_score(train_metrics, "Total Return")
-        if total_return is not None and total_return > best_total_return:
-            best_total_return = total_return
+        rank = _optimisation_rank_key(train_metrics, "Total Return")
+        if rank is not None and (best_rank is None or rank > best_rank):
+            best_rank = rank
             best_ticker = ticker
             best_test_data = test_data
 
@@ -1588,7 +1660,7 @@ def optimise_single_ticker_strategy_ticker(
         }
 
     best_ticker = None
-    best_sharpe_ratio = float("-inf")
+    best_rank: tuple[int, float] | None = None
     evaluated_tickers = 0
     total_tickers = len(top_companies)
 
@@ -1648,9 +1720,9 @@ def optimise_single_ticker_strategy_ticker(
         except ValueError:
             continue
 
-        score = _optimisation_score(train_metrics)
-        if score is not None and score > best_sharpe_ratio:
-            best_sharpe_ratio = score
+        rank = _optimisation_rank_key(train_metrics)
+        if rank is not None and (best_rank is None or rank > best_rank):
+            best_rank = rank
             best_ticker = ticker
 
     if status_callback is not None:
@@ -1704,7 +1776,7 @@ def optimise_strategy_params(
     """
     best_params = None
     best_metrics = None
-    best_sharpe_ratio = float("-inf")
+    best_rank: tuple[int, float] | None = None
 
     param_combinations = _valid_parameter_combinations(strategy_type, parameter_ranges)
     total_combinations = len(param_combinations)
@@ -1744,9 +1816,9 @@ def optimise_strategy_params(
             slippage_bps=slippage_bps,
         )
 
-        score = _optimisation_score(metrics)
-        if score is not None and score > best_sharpe_ratio:
-            best_sharpe_ratio = score
+        rank = _optimisation_rank_key(metrics)
+        if rank is not None and (best_rank is None or rank > best_rank):
+            best_rank = rank
             best_params = current_params
             best_metrics = metrics
 
@@ -1839,7 +1911,7 @@ def optimise_pairs_trading_tickers(
     best_params = None
     best_context_data = None
     best_test_data = None
-    best_sharpe_ratio = float("-inf")
+    best_rank: tuple[int, float] | None = None
     evaluated_pairs = 0
 
     parameter_combinations = 0
@@ -1981,9 +2053,9 @@ def optimise_pairs_trading_tickers(
                 continue
             current_params = strategy_params
 
-        score = _optimisation_score(train_metrics)
-        if score is not None and score > best_sharpe_ratio:
-            best_sharpe_ratio = score
+        rank = _optimisation_rank_key(train_metrics)
+        if rank is not None and (best_rank is None or rank > best_rank):
+            best_rank = rank
             best_pair = (ticker1, ticker2)
             best_params = current_params
             best_context_data = data
@@ -2189,7 +2261,8 @@ def walk_forward_optimise(
         test_data = data[train_end:test_end]
 
         # Grid search on training data.
-        best_sharpe = float("-inf")
+        best_rank: tuple[int, float] | None = None
+        best_sharpe = float("nan")
         best_params: dict[str, int | float] | None = None
         for combo_idx, current_params in enumerate(param_combinations):
             if progress_callback is not None:
@@ -2209,9 +2282,10 @@ def walk_forward_optimise(
                 transaction_cost_bps=transaction_cost_bps,
                 slippage_bps=slippage_bps,
             )
-            score = _optimisation_score(metrics)
-            if score is not None and score > best_sharpe:
-                best_sharpe = score
+            rank = _optimisation_rank_key(metrics)
+            if rank is not None and (best_rank is None or rank > best_rank):
+                best_rank = rank
+                best_sharpe = float(metrics.get("Sharpe Ratio", float("nan")))
                 best_params = current_params
 
         if best_params is None:
