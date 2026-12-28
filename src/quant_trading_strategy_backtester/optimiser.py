@@ -16,10 +16,28 @@ import polars as pl
 
 from quant_trading_strategy_backtester import backtester as _backtester
 from quant_trading_strategy_backtester.backtester import (
+    DEFAULT_EXECUTION_PRICE as DEFAULT_EXECUTION_PRICE,
+)
+from quant_trading_strategy_backtester.backtester import (
+    DEFAULT_OPTIMISATION_METRIC as DEFAULT_OPTIMISATION_METRIC,
+)
+from quant_trading_strategy_backtester.backtester import (
+    EXECUTION_PRICE_MODES as EXECUTION_PRICE_MODES,
+)
+from quant_trading_strategy_backtester.backtester import (
+    OPTIMISATION_METRICS as OPTIMISATION_METRICS,
+)
+from quant_trading_strategy_backtester.backtester import (
     Backtester,
     freeze_post_bankruptcy_results,
     simulate_pairs_positions,
     simulate_single_asset_positions,
+)
+from quant_trading_strategy_backtester.backtester import (
+    validate_execution_price as validate_execution_price,
+)
+from quant_trading_strategy_backtester.backtester import (
+    validate_optimisation_options as validate_optimisation_options,
 )
 
 if TYPE_CHECKING:
@@ -75,78 +93,6 @@ WALK_FORWARD_FOLDS = 5
 MIN_CANDIDATE_TRAIN_ROWS = 2
 MIN_CANDIDATE_VALIDATION_ROWS = 1
 MIN_CANDIDATE_HISTORY_FRACTION = 0.5
-
-OPTIMISATION_METRICS: tuple[str, ...] = getattr(
-    _backtester,
-    "OPTIMISATION_METRICS",
-    ("Sharpe Ratio", "Sortino Ratio", "Calmar Ratio", "Total Return"),
-)
-DEFAULT_OPTIMISATION_METRIC: str = getattr(
-    _backtester,
-    "DEFAULT_OPTIMISATION_METRIC",
-    "Sharpe Ratio",
-)
-EXECUTION_PRICE_MODES: tuple[str, ...] = getattr(
-    _backtester,
-    "EXECUTION_PRICE_MODES",
-    ("close", "next_open"),
-)
-DEFAULT_EXECUTION_PRICE: str = getattr(
-    _backtester,
-    "DEFAULT_EXECUTION_PRICE",
-    "close",
-)
-
-
-def validate_execution_price(execution_price: str = DEFAULT_EXECUTION_PRICE) -> None:
-    """Validate that execution_price is a supported execution timing mode.
-
-    Args:
-        execution_price: Execution price mode (``close`` or ``next_open``).
-
-    Raises:
-        ValueError: If ``execution_price`` is not supported.
-    """
-    validator = getattr(_backtester, "validate_execution_price", None)
-    if callable(validator):
-        validator(execution_price)
-        return
-    if execution_price not in EXECUTION_PRICE_MODES:
-        raise ValueError(
-            f"Unsupported execution_price '{execution_price}'. "
-            f"Expected one of: {', '.join(EXECUTION_PRICE_MODES)}"
-        )
-
-
-def validate_optimisation_options(
-    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
-    min_trades: int = 0,
-) -> None:
-    """Validate optimisation objective metric name and minimum trade filter.
-
-    Args:
-        optimisation_metric: Name of the metric used to rank candidates.
-        min_trades: Minimum number of trade events required per candidate.
-
-    Raises:
-        ValueError: If ``optimisation_metric`` is unsupported or
-            ``min_trades`` is negative or not an integer.
-    """
-    validator = getattr(_backtester, "validate_optimisation_options", None)
-    if callable(validator):
-        validator(optimisation_metric, min_trades)
-        return
-    if optimisation_metric not in OPTIMISATION_METRICS:
-        raise ValueError(
-            f"Unsupported optimisation_metric '{optimisation_metric}'. "
-            f"Expected one of: {', '.join(OPTIMISATION_METRICS)}"
-        )
-    if (
-        isinstance(min_trades, bool)
-        or not isinstance(min_trades, int)
-        or min_trades < 0
-    ):
-        raise ValueError("min_trades must be a non-negative integer")
 
 
 class _MinTradesNotMetError(ValueError):
