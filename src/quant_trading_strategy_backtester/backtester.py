@@ -32,8 +32,82 @@ from quant_trading_strategy_backtester.utils import (
 
 TRADING_DAYS_PER_YEAR = 252
 _BANKRUPTCY_EPS = 1e-12
+_METRIC_DENOM_EPS = 1e-12
 _RENORMALISE_MIN_EQUITY = 1e-100
 _RENORMALISE_MAX_EQUITY = 1e100
+
+OPTIMISATION_METRICS: tuple[str, ...] = (
+    "Sharpe Ratio",
+    "Sortino Ratio",
+    "Calmar Ratio",
+    "Total Return",
+)
+DEFAULT_OPTIMISATION_METRIC = "Sharpe Ratio"
+EXECUTION_PRICE_MODES: tuple[str, ...] = ("close", "next_open")
+DEFAULT_EXECUTION_PRICE = "close"
+
+
+def validate_execution_price(execution_price: str = DEFAULT_EXECUTION_PRICE) -> None:
+    """Validate that execution_price is a supported execution timing mode.
+
+    Args:
+        execution_price: Execution price mode (``close`` or ``next_open``).
+
+    Raises:
+        ValueError: If ``execution_price`` is not supported.
+    """
+    if execution_price not in EXECUTION_PRICE_MODES:
+        raise ValueError(
+            f"Unsupported execution_price '{execution_price}'. "
+            f"Expected one of: {', '.join(EXECUTION_PRICE_MODES)}"
+        )
+
+
+def _validate_positive_finite_price_column(data: pl.DataFrame, column: str) -> None:
+    """Validate that a required OHLC price column exists and is positive finite."""
+    if column not in data.columns:
+        raise ValueError(
+            f"Next-open execution requires '{column}' column in price data"
+        )
+    if data.is_empty():
+        return
+    series = data[column]
+    if not series.dtype.is_numeric():
+        raise ValueError(
+            f"Next-open execution requires strictly positive finite '{column}' prices"
+        )
+    as_float = series.cast(pl.Float64)
+    if not (as_float.is_not_null() & as_float.is_finite() & (as_float > 0.0)).all():
+        raise ValueError(
+            f"Next-open execution requires strictly positive finite '{column}' prices"
+        )
+
+
+def validate_optimisation_options(
+    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
+    min_trades: int = 0,
+) -> None:
+    """Validate optimisation objective metric name and minimum trade filter.
+
+    Args:
+        optimisation_metric: Name of the metric used to rank candidates.
+        min_trades: Minimum number of trade events required per candidate.
+
+    Raises:
+        ValueError: If ``optimisation_metric`` is unsupported or
+            ``min_trades`` is negative or not an integer.
+    """
+    if optimisation_metric not in OPTIMISATION_METRICS:
+        raise ValueError(
+            f"Unsupported optimisation_metric '{optimisation_metric}'. "
+            f"Expected one of: {', '.join(OPTIMISATION_METRICS)}"
+        )
+    if (
+        isinstance(min_trades, bool)
+        or not isinstance(min_trades, int)
+        or min_trades < 0
+    ):
+        raise ValueError("min_trades must be a non-negative integer")
 
 
 @dataclass(frozen=True)
@@ -47,6 +121,9 @@ class SingleAssetAccountingResult:
     effective_weight: list[float]
     net_exposure: list[float]
     gross_exposure: list[float]
+    open_pre_trade_returns: list[float] | None = None
+    open_exit_returns: list[float] | None = None
+    open_post_trade_returns: list[float] | None = None
 
 
 @dataclass(frozen=True)
@@ -61,6 +138,9 @@ class PairsAccountingResult:
     effective_leg_2_weight: list[float]
     net_exposure: list[float]
     gross_exposure: list[float]
+    open_pre_trade_returns: list[float] | None = None
+    open_exit_returns: list[float] | None = None
+    open_post_trade_returns: list[float] | None = None
 
 
 def _optional_finite_float(value: Any) -> float | None:
@@ -557,6 +637,948 @@ def simulate_pairs_positions(
     )
 
 
+def _parse_finite_optional(value: Any) -> float | None:
+    """Parse an arbitrary scalar to a finite float or None."""
+    if value is None:
+        return None
+    if type(value) is float:
+        return value if math.isfinite(value) else None
+    numeric = float(value)
+    return numeric if math.isfinite(numeric) else None
+
+
+def simulate_single_asset_next_open_positions(
+    signals: Sequence[Any],
+    position_changes: Sequence[Any],
+    overnight_returns: Sequence[Any],
+    intraday_returns: Sequence[Any],
+    cost_rate: float,
+    *,
+    close_returns: Sequence[Any] | None = None,
+    initial_effective_weight: float | None = None,
+    signals_already_shifted: bool = False,
+    freeze_post_bankruptcy: bool = True,
+) -> SingleAssetAccountingResult:
+    """Simulate two-phase fixed-share single-asset accounting at next open.
+
+    Signals decided at ``Close_{t}`` execute strictly at ``Open_{t+1}`` so
+    there is zero look-ahead bias. On each bar ``t``:
+    1. Existing holdings earn overnight return ``Open_t / Close_{t-1} - 1``.
+    2. Any pending signal change from bar ``t - 1`` trades at ``Open_t``
+       against post-overnight drifted equity.
+    3. Resulting holdings earn intraday return ``Close_t / Open_t - 1``.
+
+    Args:
+        signals: Target directional signals. When ``signals_already_shifted``
+            is False, bar ``t`` executes ``signals[t - 1]``; when True, bar
+            ``t`` executes ``signals[t]`` (used for fold reconciliation).
+        position_changes: Signal changes corresponding to ``signals``.
+        overnight_returns: Per-bar overnight returns ``Open_t / Close_{t-1} - 1``.
+        intraday_returns: Per-bar intraday returns ``Close_t / Open_t - 1``.
+        cost_rate: Combined transaction cost and slippage rate in decimal form.
+        close_returns: Optional close-to-close returns
+            ``Close_t / Close_{t-1} - 1`` used on non-trade hold bars that
+            survive overnight so unchanged closes yield exact ``0.0`` return.
+        initial_effective_weight: Optional effective weight carried across a
+            fold boundary into bar 0.
+        signals_already_shifted: Whether ``signals`` and ``position_changes``
+            are already aligned to the execution bar.
+        freeze_post_bankruptcy: Whether to freeze activity strictly after
+            equity reaches zero.
+
+    Returns:
+        A ``SingleAssetAccountingResult`` containing return, turnover, cost,
+        effective weight, and exposure series.
+    """
+    n_rows = len(signals)
+    gross_returns: list[float] = [0.0] * n_rows
+    turnovers: list[float | None] = [0.0] * n_rows
+    tx_costs: list[float | None] = [0.0] * n_rows
+    net_returns: list[float | None] = [0.0] * n_rows
+    effective_weights: list[float] = [0.0] * n_rows
+    net_exposures: list[float] = [0.0] * n_rows
+    gross_exposures: list[float] = [0.0] * n_rows
+    open_pre_trade_returns: list[float] = [0.0] * n_rows
+    open_exit_returns: list[float] = [0.0] * n_rows
+    open_post_trade_returns: list[float] = [0.0] * n_rows
+
+    isfinite = math.isfinite
+    bankruptcy_eps = _BANKRUPTCY_EPS
+    renorm_max = _RENORMALISE_MAX_EQUITY
+    renorm_min = _RENORMALISE_MIN_EQUITY
+
+    is_seeded = initial_effective_weight is not None
+    has_initialised_position = is_seeded
+    equity = 1.0
+    leg_value = _safe_finite_float(initial_effective_weight) if is_seeded else 0.0
+    bankrupt = False
+
+    for idx in range(n_rows):
+        if freeze_post_bankruptcy and bankrupt:
+            break
+
+        if signals_already_shifted:
+            raw_signal = _parse_finite_optional(signals[idx])
+            raw_pos_change = position_changes[idx]
+        elif idx == 0:
+            raw_signal = None
+            raw_pos_change = 0.0
+        else:
+            raw_signal = _parse_finite_optional(signals[idx - 1])
+            raw_pos_change = position_changes[idx - 1]
+
+        is_initial_position = not has_initialised_position and raw_signal is not None
+        if is_initial_position:
+            has_initialised_position = True
+        target_weight = 0.0 if raw_signal is None else raw_signal
+
+        start_equity = equity
+        prev_weight = leg_value / start_equity
+
+        # Phase 1: Overnight drift (Close_{idx-1} -> Open_{idx}).
+        r_on: float | None = None
+        if prev_weight == 0.0:
+            r_on_port = 0.0
+            open_leg_value = 0.0
+            open_equity = start_equity
+            open_tol = bankruptcy_eps * start_equity
+        else:
+            r_on = _parse_finite_optional(overnight_returns[idx])
+            if r_on is None:
+                r_on_port = 0.0
+                open_leg_value = leg_value
+                open_equity = start_equity
+                open_tol = bankruptcy_eps * max(abs(leg_value), start_equity)
+            else:
+                cand_on_port = prev_weight * r_on
+                cand_open_leg = leg_value * (1.0 + r_on)
+                cand_open_eq = start_equity + leg_value * r_on
+                if (
+                    isfinite(cand_on_port)
+                    and isfinite(cand_open_leg)
+                    and isfinite(cand_open_eq)
+                ):
+                    open_leg_value = cand_open_leg
+                    open_equity = cand_open_eq
+                    open_tol = bankruptcy_eps * max(
+                        abs(open_leg_value), abs(leg_value), start_equity
+                    )
+                    if 0.0 < open_equity <= open_tol:
+                        open_equity = 0.0
+                        r_on_port = -1.0
+                    elif open_equity <= 0.0:
+                        r_on_port = min(cand_on_port, -1.0)
+                    else:
+                        r_on_port = cand_on_port
+                else:
+                    r_on_port = 0.0
+                    open_leg_value = leg_value
+                    open_equity = start_equity
+                    open_tol = bankruptcy_eps * max(abs(leg_value), start_equity)
+
+        open_bankrupt = open_equity <= 0.0 or not isfinite(open_equity)
+        if not open_bankrupt:
+            cand_w_open = open_leg_value / open_equity
+            w_open = cand_w_open if isfinite(cand_w_open) else prev_weight
+        else:
+            w_open = prev_weight
+
+        # Phase 2: Trade execution at Open_{idx}.
+        is_initial_entry = is_initial_position and target_weight != 0.0
+        if raw_pos_change is None:
+            is_trade = is_initial_entry or (prev_weight == 0.0 and target_weight != 0.0)
+        else:
+            parsed_chg = _parse_finite_optional(raw_pos_change)
+            pos_change_val = 0.0 if parsed_chg is None else parsed_chg
+            is_trade = (pos_change_val != 0.0) or is_initial_entry
+
+        if open_bankrupt:
+            gross_ret = r_on_port
+            if is_trade:
+                turnover_val: float | None = abs(target_weight - w_open)
+                tx_cost_val: float | None = 0.0
+                net_ret_val: float | None = gross_ret
+            else:
+                turnover_val = 0.0
+                tx_cost_val = 0.0
+                net_ret_val = gross_ret
+            eff_w = 0.0
+            if freeze_post_bankruptcy:
+                bankrupt = True
+                equity = 0.0
+                leg_value = 0.0
+            else:
+                equity = 1.0
+                leg_value = target_weight
+            gross_returns[idx] = gross_ret
+            turnovers[idx] = turnover_val
+            tx_costs[idx] = tx_cost_val
+            net_returns[idx] = net_ret_val
+            effective_weights[idx] = eff_w
+            net_exposures[idx] = eff_w
+            gross_exposures[idx] = abs(eff_w)
+            open_pre_trade_returns[idx] = -1.0
+            open_exit_returns[idx] = -1.0
+            open_post_trade_returns[idx] = -1.0
+            continue
+
+        open_pre_ret = open_equity / start_equity - 1.0
+        turnover = abs(target_weight - w_open) if is_trade else 0.0
+        if is_trade:
+            raw_post_open_eq = open_equity * (1.0 - turnover * cost_rate)
+            if 0.0 < raw_post_open_eq <= open_tol:
+                post_open_equity = 0.0
+                net_open_ret = -1.0
+            elif raw_post_open_eq <= 0.0 or not isfinite(raw_post_open_eq):
+                post_open_equity = raw_post_open_eq
+                cand_net_open = (
+                    raw_post_open_eq / start_equity - 1.0
+                    if isfinite(raw_post_open_eq)
+                    else -1.0
+                )
+                net_open_ret = min(cand_net_open, -1.0)
+            else:
+                post_open_equity = raw_post_open_eq
+                net_open_ret = raw_post_open_eq / start_equity - 1.0
+            post_open_bankrupt = post_open_equity <= 0.0 or not isfinite(
+                post_open_equity
+            )
+            open_post_ret = (
+                -1.0 if post_open_bankrupt else (post_open_equity / start_equity - 1.0)
+            )
+            if target_weight == 0.0:
+                open_exit_ret = open_post_ret
+            elif w_open * target_weight < 0.0:
+                exit_turnover = min(turnover, abs(w_open))
+                raw_exit_eq = open_equity * (1.0 - exit_turnover * cost_rate)
+                if raw_exit_eq <= open_tol or not isfinite(raw_exit_eq):
+                    open_exit_ret = -1.0
+                else:
+                    open_exit_ret = raw_exit_eq / start_equity - 1.0
+            else:
+                open_exit_ret = open_pre_ret
+            gross_open_leg = target_weight * open_equity
+            post_open_leg = (
+                0.0 if post_open_bankrupt else (target_weight * post_open_equity)
+            )
+        elif is_initial_position:
+            post_open_equity = open_equity
+            post_open_bankrupt = False
+            net_open_ret = r_on_port
+            open_post_ret = open_pre_ret
+            open_exit_ret = open_pre_ret
+            gross_open_leg = target_weight * open_equity
+            post_open_leg = gross_open_leg
+        else:
+            post_open_equity = open_equity
+            post_open_bankrupt = False
+            net_open_ret = r_on_port
+            open_post_ret = open_pre_ret
+            open_exit_ret = open_pre_ret
+            gross_open_leg = open_leg_value
+            post_open_leg = open_leg_value
+
+        # Phase 3: Intraday move (Open_{idx} -> Close_{idx}).
+        r_id = _parse_finite_optional(intraday_returns[idx])
+        r_cc = (
+            _parse_finite_optional(close_returns[idx])
+            if (
+                close_returns is not None
+                and not is_trade
+                and not is_initial_position
+                and prev_weight != 0.0
+                and r_on is not None
+                and r_id is not None
+            )
+            else None
+        )
+
+        # Compute no-cost gross closing equity. When holding fixed shares
+        # across an unchanged bar, evaluate close-to-close directly so
+        # identical closes yield exact 0.0 return without split-ratio dust.
+        direct_hold_close_leg: float | None = None
+        if r_cc is not None:
+            cand_gross_leg = leg_value * (1.0 + r_cc)
+            cand_gross_eq = start_equity + leg_value * r_cc
+            if isfinite(cand_gross_leg) and isfinite(cand_gross_eq):
+                gross_tol = bankruptcy_eps * max(
+                    abs(cand_gross_leg), abs(leg_value), start_equity
+                )
+                gross_close_eq = (
+                    0.0 if 0.0 < cand_gross_eq <= gross_tol else cand_gross_eq
+                )
+                direct_hold_close_leg = cand_gross_leg
+            else:
+                gross_close_eq = open_equity
+        elif gross_open_leg == 0.0 or r_id is None:
+            gross_close_eq = open_equity
+        else:
+            cand_gross_leg = gross_open_leg * (1.0 + r_id)
+            cand_gross_eq = open_equity + gross_open_leg * r_id
+            if isfinite(cand_gross_leg) and isfinite(cand_gross_eq):
+                gross_tol = bankruptcy_eps * max(
+                    abs(cand_gross_leg), abs(gross_open_leg), open_equity, start_equity
+                )
+                if 0.0 < cand_gross_eq <= gross_tol:
+                    gross_close_eq = 0.0
+                else:
+                    gross_close_eq = cand_gross_eq
+            else:
+                gross_close_eq = open_equity
+
+        if gross_close_eq == 0.0:
+            gross_ret = -1.0
+        elif gross_close_eq < 0.0:
+            gross_ret = min(gross_close_eq / start_equity - 1.0, -1.0)
+        else:
+            gross_ret = gross_close_eq / start_equity - 1.0
+
+        if post_open_bankrupt:
+            net_ret_val = min(net_open_ret, gross_ret)
+            tx_cost_val = gross_ret - net_ret_val
+            turnover_val = turnover
+            eff_w = 0.0
+            if freeze_post_bankruptcy:
+                bankrupt = True
+                equity = 0.0
+                leg_value = 0.0
+            else:
+                equity = 1.0
+                leg_value = target_weight
+            gross_returns[idx] = gross_ret
+            turnovers[idx] = turnover_val
+            tx_costs[idx] = tx_cost_val
+            net_returns[idx] = net_ret_val
+            effective_weights[idx] = eff_w
+            net_exposures[idx] = eff_w
+            gross_exposures[idx] = abs(eff_w)
+            open_pre_trade_returns[idx] = open_pre_ret
+            open_exit_returns[idx] = open_exit_ret
+            open_post_trade_returns[idx] = open_post_ret
+            continue
+
+        if direct_hold_close_leg is not None:
+            close_leg = direct_hold_close_leg
+            close_equity = gross_close_eq
+        elif post_open_leg == 0.0 or r_id is None:
+            close_leg = post_open_leg
+            close_equity = post_open_equity
+        else:
+            cand_close_leg = post_open_leg * (1.0 + r_id)
+            cand_close_eq = post_open_equity + post_open_leg * r_id
+            if isfinite(cand_close_leg) and isfinite(cand_close_eq):
+                close_leg = cand_close_leg
+                close_equity = cand_close_eq
+                close_tol = bankruptcy_eps * max(
+                    abs(close_leg), abs(post_open_leg), post_open_equity, start_equity
+                )
+                if 0.0 < close_equity <= close_tol:
+                    close_equity = 0.0
+            else:
+                close_leg = post_open_leg
+                close_equity = post_open_equity
+
+        is_bankrupt_now = close_equity <= 0.0 or not isfinite(close_equity)
+        if is_trade:
+            if close_equity == 0.0:
+                cand_net = -1.0
+            elif close_equity < 0.0:
+                cand_net = min(close_equity / start_equity - 1.0, -1.0)
+            else:
+                cand_net = close_equity / start_equity - 1.0
+            if cost_rate == 0.0:
+                net_ret_val = gross_ret
+                tx_cost_val = 0.0
+            else:
+                net_ret_val = min(cand_net, gross_ret)
+                tx_cost_val = gross_ret - net_ret_val
+            turnover_val = turnover
+        else:
+            turnover_val = 0.0
+            tx_cost_val = 0.0
+            net_ret_val = gross_ret
+
+        if is_bankrupt_now:
+            eff_w = 0.0
+            if freeze_post_bankruptcy:
+                bankrupt = True
+                equity = 0.0
+                leg_value = 0.0
+            else:
+                equity = 1.0
+                leg_value = target_weight
+        else:
+            cand_eff_w = close_leg / close_equity
+            fallback_w = target_weight if (is_trade or is_initial_position) else w_open
+            eff_w = cand_eff_w if isfinite(cand_eff_w) else fallback_w
+            if (
+                is_trade
+                or is_initial_position
+                or close_equity > renorm_max
+                or close_equity < renorm_min
+            ):
+                equity = 1.0
+                leg_value = eff_w
+            else:
+                equity = close_equity
+                leg_value = close_leg
+
+        gross_returns[idx] = gross_ret
+        turnovers[idx] = turnover_val
+        tx_costs[idx] = tx_cost_val
+        net_returns[idx] = net_ret_val
+        effective_weights[idx] = eff_w
+        net_exposures[idx] = eff_w
+        gross_exposures[idx] = abs(eff_w)
+        open_pre_trade_returns[idx] = open_pre_ret
+        open_exit_returns[idx] = open_exit_ret
+        open_post_trade_returns[idx] = open_post_ret
+
+    return SingleAssetAccountingResult(
+        gross_strategy_returns=gross_returns,
+        trade_turnover=turnovers,
+        transaction_costs=tx_costs,
+        strategy_returns=net_returns,
+        effective_weight=effective_weights,
+        net_exposure=net_exposures,
+        gross_exposure=gross_exposures,
+        open_pre_trade_returns=open_pre_trade_returns,
+        open_exit_returns=open_exit_returns,
+        open_post_trade_returns=open_post_trade_returns,
+    )
+
+
+def simulate_pairs_next_open_positions(
+    leg_1_weights: Sequence[Any],
+    leg_2_weights: Sequence[Any],
+    leg_1_weight_changes: Sequence[Any],
+    leg_2_weight_changes: Sequence[Any],
+    overnight_1_returns: Sequence[Any],
+    overnight_2_returns: Sequence[Any],
+    intraday_1_returns: Sequence[Any],
+    intraday_2_returns: Sequence[Any],
+    cost_rate: float,
+    *,
+    close_1_returns: Sequence[Any] | None = None,
+    close_2_returns: Sequence[Any] | None = None,
+    initial_effective_weights: tuple[float, float] | None = None,
+    signals_already_shifted: bool = False,
+    freeze_post_bankruptcy: bool = True,
+) -> PairsAccountingResult:
+    """Simulate two-phase fixed-share pairs accounting at next open.
+
+    Leg weight targets decided at ``Close_{t}`` execute strictly at
+    ``Open_{t+1}``. Overnight moves drift both legs from ``Close_{t-1}`` to
+    ``Open_t``, pending leg weight changes trade at ``Open_t`` against drifted
+    open weights, and post-open holdings earn intraday returns from ``Open_t``
+    to ``Close_t``.
+
+    Args:
+        leg_1_weights: Target leg 1 weights.
+        leg_2_weights: Target leg 2 weights.
+        leg_1_weight_changes: Target leg 1 weight changes.
+        leg_2_weight_changes: Target leg 2 weight changes.
+        overnight_1_returns: Per-bar overnight returns for asset 1.
+        overnight_2_returns: Per-bar overnight returns for asset 2.
+        intraday_1_returns: Per-bar intraday returns for asset 1.
+        intraday_2_returns: Per-bar intraday returns for asset 2.
+        cost_rate: Combined transaction cost and slippage rate in decimal form.
+        close_1_returns: Optional close-to-close returns for asset 1 used on
+            non-trade hold bars that survive overnight.
+        close_2_returns: Optional close-to-close returns for asset 2 used on
+            non-trade hold bars that survive overnight.
+        initial_effective_weights: Optional drifted ``(w1, w2)`` carried across
+            a fold boundary into bar 0.
+        signals_already_shifted: Whether leg weight series are already aligned
+            to the execution bar.
+        freeze_post_bankruptcy: Whether to freeze activity strictly after
+            equity reaches zero.
+
+    Returns:
+        A ``PairsAccountingResult`` containing return, turnover, cost,
+        effective leg weight, and exposure series.
+    """
+    n_rows = len(leg_1_weights)
+    gross_returns: list[float] = [0.0] * n_rows
+    turnovers: list[float | None] = [0.0] * n_rows
+    tx_costs: list[float | None] = [0.0] * n_rows
+    net_returns: list[float | None] = [0.0] * n_rows
+    effective_w1_list: list[float] = [0.0] * n_rows
+    effective_w2_list: list[float] = [0.0] * n_rows
+    net_exposures: list[float] = [0.0] * n_rows
+    gross_exposures: list[float] = [0.0] * n_rows
+    open_pre_trade_returns: list[float] = [0.0] * n_rows
+    open_exit_returns: list[float] = [0.0] * n_rows
+    open_post_trade_returns: list[float] = [0.0] * n_rows
+
+    isfinite = math.isfinite
+    bankruptcy_eps = _BANKRUPTCY_EPS
+    renorm_max = _RENORMALISE_MAX_EQUITY
+    renorm_min = _RENORMALISE_MIN_EQUITY
+
+    is_seeded = initial_effective_weights is not None
+    has_initialised_position = is_seeded
+    equity = 1.0
+    if initial_effective_weights is not None:
+        leg_1_value = _safe_finite_float(initial_effective_weights[0])
+        leg_2_value = _safe_finite_float(initial_effective_weights[1])
+    else:
+        leg_1_value = 0.0
+        leg_2_value = 0.0
+    bankrupt = False
+
+    for idx in range(n_rows):
+        if freeze_post_bankruptcy and bankrupt:
+            break
+
+        if signals_already_shifted:
+            raw_w1 = _parse_finite_optional(leg_1_weights[idx])
+            raw_w2 = _parse_finite_optional(leg_2_weights[idx])
+            raw_chg_1 = leg_1_weight_changes[idx]
+            raw_chg_2 = leg_2_weight_changes[idx]
+        elif idx == 0:
+            raw_w1 = None
+            raw_w2 = None
+            raw_chg_1 = 0.0
+            raw_chg_2 = 0.0
+        else:
+            raw_w1 = _parse_finite_optional(leg_1_weights[idx - 1])
+            raw_w2 = _parse_finite_optional(leg_2_weights[idx - 1])
+            raw_chg_1 = leg_1_weight_changes[idx - 1]
+            raw_chg_2 = leg_2_weight_changes[idx - 1]
+
+        if not has_initialised_position and (raw_w1 is None or raw_w2 is None):
+            is_initial_position = False
+            target_w1 = 0.0
+            target_w2 = 0.0
+        else:
+            is_initial_position = not has_initialised_position
+            has_initialised_position = True
+            target_w1 = 0.0 if raw_w1 is None else raw_w1
+            target_w2 = 0.0 if raw_w2 is None else raw_w2
+
+        start_equity = equity
+        prev_w1 = leg_1_value / start_equity
+        prev_w2 = leg_2_value / start_equity
+
+        # Phase 1: Overnight drift (Close_{idx-1} -> Open_{idx}).
+        r1_on: float | None = None
+        r2_on: float | None = None
+        if prev_w1 == 0.0 and prev_w2 == 0.0:
+            r_on_port = 0.0
+            open_v1 = 0.0
+            open_v2 = 0.0
+            open_equity = start_equity
+            open_tol = bankruptcy_eps * start_equity
+        else:
+            r1_on = (
+                _parse_finite_optional(overnight_1_returns[idx])
+                if prev_w1 != 0.0
+                else 0.0
+            )
+            r2_on = (
+                _parse_finite_optional(overnight_2_returns[idx])
+                if prev_w2 != 0.0
+                else 0.0
+            )
+            if r1_on is None or r2_on is None:
+                r_on_port = 0.0
+                open_v1 = leg_1_value
+                open_v2 = leg_2_value
+                open_equity = start_equity
+                open_tol = bankruptcy_eps * max(
+                    abs(leg_1_value) + abs(leg_2_value), start_equity
+                )
+            else:
+                contrib_1 = prev_w1 * r1_on if prev_w1 != 0.0 else 0.0
+                contrib_2 = prev_w2 * r2_on if prev_w2 != 0.0 else 0.0
+                cand_on_port = contrib_1 + contrib_2
+                cand_v1 = leg_1_value * (1.0 + r1_on) if prev_w1 != 0.0 else 0.0
+                cand_v2 = leg_2_value * (1.0 + r2_on) if prev_w2 != 0.0 else 0.0
+                cand_eq = (
+                    start_equity
+                    + (leg_1_value * r1_on if prev_w1 != 0.0 else 0.0)
+                    + (leg_2_value * r2_on if prev_w2 != 0.0 else 0.0)
+                )
+                if (
+                    isfinite(cand_on_port)
+                    and isfinite(cand_v1)
+                    and isfinite(cand_v2)
+                    and isfinite(cand_eq)
+                ):
+                    open_v1 = cand_v1
+                    open_v2 = cand_v2
+                    open_equity = cand_eq
+                    open_tol = bankruptcy_eps * max(
+                        abs(open_v1) + abs(open_v2),
+                        abs(leg_1_value) + abs(leg_2_value),
+                        start_equity,
+                    )
+                    if 0.0 < open_equity <= open_tol:
+                        open_equity = 0.0
+                        r_on_port = -1.0
+                    elif open_equity <= 0.0:
+                        r_on_port = min(cand_on_port, -1.0)
+                    else:
+                        r_on_port = cand_on_port
+                else:
+                    r_on_port = 0.0
+                    open_v1 = leg_1_value
+                    open_v2 = leg_2_value
+                    open_equity = start_equity
+                    open_tol = bankruptcy_eps * max(
+                        abs(leg_1_value) + abs(leg_2_value), start_equity
+                    )
+
+        open_bankrupt = open_equity <= 0.0 or not isfinite(open_equity)
+        if not open_bankrupt:
+            cand_w1 = open_v1 / open_equity
+            cand_w2 = open_v2 / open_equity
+            if isfinite(cand_w1) and isfinite(cand_w2):
+                w1_open, w2_open = cand_w1, cand_w2
+            else:
+                w1_open, w2_open = prev_w1, prev_w2
+        else:
+            w1_open, w2_open = prev_w1, prev_w2
+
+        # Phase 2: Trade execution at Open_{idx}.
+        has_nonzero_target = target_w1 != 0.0 or target_w2 != 0.0
+        is_initial_entry = is_initial_position and has_nonzero_target
+        if raw_chg_1 is None or raw_chg_2 is None:
+            is_trade = is_initial_entry or (
+                prev_w1 == 0.0 and prev_w2 == 0.0 and has_nonzero_target
+            )
+        else:
+            p1 = _parse_finite_optional(raw_chg_1)
+            p2 = _parse_finite_optional(raw_chg_2)
+            chg_1 = 0.0 if p1 is None else p1
+            chg_2 = 0.0 if p2 is None else p2
+            is_trade = (chg_1 != 0.0 or chg_2 != 0.0) or is_initial_entry
+
+        if open_bankrupt:
+            gross_ret = r_on_port
+            if is_trade:
+                turnover_val: float | None = abs(target_w1 - w1_open) + abs(
+                    target_w2 - w2_open
+                )
+                tx_cost_val: float | None = 0.0
+                net_ret_val: float | None = gross_ret
+            else:
+                turnover_val = 0.0
+                tx_cost_val = 0.0
+                net_ret_val = gross_ret
+            eff_w1, eff_w2 = 0.0, 0.0
+            if freeze_post_bankruptcy:
+                bankrupt = True
+                equity = 0.0
+                leg_1_value = 0.0
+                leg_2_value = 0.0
+            else:
+                equity = 1.0
+                leg_1_value = target_w1
+                leg_2_value = target_w2
+            gross_returns[idx] = gross_ret
+            turnovers[idx] = turnover_val
+            tx_costs[idx] = tx_cost_val
+            net_returns[idx] = net_ret_val
+            effective_w1_list[idx] = eff_w1
+            effective_w2_list[idx] = eff_w2
+            net_exposures[idx] = 0.0
+            gross_exposures[idx] = 0.0
+            open_pre_trade_returns[idx] = -1.0
+            open_exit_returns[idx] = -1.0
+            open_post_trade_returns[idx] = -1.0
+            continue
+
+        open_pre_ret = open_equity / start_equity - 1.0
+        turnover = (
+            abs(target_w1 - w1_open) + abs(target_w2 - w2_open) if is_trade else 0.0
+        )
+        if is_trade:
+            raw_post_open_eq = open_equity * (1.0 - turnover * cost_rate)
+            if 0.0 < raw_post_open_eq <= open_tol:
+                post_open_equity = 0.0
+                net_open_ret = -1.0
+            elif raw_post_open_eq <= 0.0 or not isfinite(raw_post_open_eq):
+                post_open_equity = raw_post_open_eq
+                cand_net_open = (
+                    raw_post_open_eq / start_equity - 1.0
+                    if isfinite(raw_post_open_eq)
+                    else -1.0
+                )
+                net_open_ret = min(cand_net_open, -1.0)
+            else:
+                post_open_equity = raw_post_open_eq
+                net_open_ret = raw_post_open_eq / start_equity - 1.0
+            post_open_bankrupt = post_open_equity <= 0.0 or not isfinite(
+                post_open_equity
+            )
+            open_post_ret = (
+                -1.0 if post_open_bankrupt else (post_open_equity / start_equity - 1.0)
+            )
+            if target_w1 == 0.0 and target_w2 == 0.0:
+                open_exit_ret = open_post_ret
+            elif (w1_open * target_w1 < 0.0) or (w2_open * target_w2 < 0.0):
+                exit_turnover = min(turnover, abs(w1_open) + abs(w2_open))
+                raw_exit_eq = open_equity * (1.0 - exit_turnover * cost_rate)
+                if raw_exit_eq <= open_tol or not isfinite(raw_exit_eq):
+                    open_exit_ret = -1.0
+                else:
+                    open_exit_ret = raw_exit_eq / start_equity - 1.0
+            else:
+                open_exit_ret = open_pre_ret
+            gross_open_v1 = target_w1 * open_equity
+            gross_open_v2 = target_w2 * open_equity
+            post_open_v1 = 0.0 if post_open_bankrupt else (target_w1 * post_open_equity)
+            post_open_v2 = 0.0 if post_open_bankrupt else (target_w2 * post_open_equity)
+        elif is_initial_position:
+            post_open_equity = open_equity
+            post_open_bankrupt = False
+            net_open_ret = r_on_port
+            open_post_ret = open_pre_ret
+            open_exit_ret = open_pre_ret
+            gross_open_v1 = target_w1 * open_equity
+            gross_open_v2 = target_w2 * open_equity
+            post_open_v1 = gross_open_v1
+            post_open_v2 = gross_open_v2
+        else:
+            post_open_equity = open_equity
+            post_open_bankrupt = False
+            net_open_ret = r_on_port
+            open_post_ret = open_pre_ret
+            open_exit_ret = open_pre_ret
+            gross_open_v1 = open_v1
+            gross_open_v2 = open_v2
+            post_open_v1 = open_v1
+            post_open_v2 = open_v2
+
+        # Phase 3: Intraday move (Open_{idx} -> Close_{idx}).
+        r1_id = (
+            _parse_finite_optional(intraday_1_returns[idx])
+            if (gross_open_v1 != 0.0 or post_open_v1 != 0.0)
+            else 0.0
+        )
+        r2_id = (
+            _parse_finite_optional(intraday_2_returns[idx])
+            if (gross_open_v2 != 0.0 or post_open_v2 != 0.0)
+            else 0.0
+        )
+        use_direct_pairs_cc = (
+            close_1_returns is not None
+            and close_2_returns is not None
+            and not is_trade
+            and not is_initial_position
+            and (prev_w1 != 0.0 or prev_w2 != 0.0)
+            and r1_on is not None
+            and r2_on is not None
+            and r1_id is not None
+            and r2_id is not None
+        )
+        r1_cc: float | None = None
+        r2_cc: float | None = None
+        if use_direct_pairs_cc:
+            assert close_1_returns is not None and close_2_returns is not None
+            r1_cc = (
+                _parse_finite_optional(close_1_returns[idx]) if prev_w1 != 0.0 else 0.0
+            )
+            r2_cc = (
+                _parse_finite_optional(close_2_returns[idx]) if prev_w2 != 0.0 else 0.0
+            )
+
+        # Compute no-cost gross closing equity. When holding fixed shares
+        # across an unchanged bar, evaluate close-to-close directly so
+        # identical closes yield exact 0.0 return without split-ratio dust.
+        direct_hold_close_v: tuple[float, float] | None = None
+        if r1_cc is not None and r2_cc is not None:
+            cg_v1 = leg_1_value * (1.0 + r1_cc) if prev_w1 != 0.0 else 0.0
+            cg_v2 = leg_2_value * (1.0 + r2_cc) if prev_w2 != 0.0 else 0.0
+            cg_eq = (
+                start_equity
+                + (leg_1_value * r1_cc if prev_w1 != 0.0 else 0.0)
+                + (leg_2_value * r2_cc if prev_w2 != 0.0 else 0.0)
+            )
+            if isfinite(cg_v1) and isfinite(cg_v2) and isfinite(cg_eq):
+                gross_tol = bankruptcy_eps * max(
+                    abs(cg_v1) + abs(cg_v2),
+                    abs(leg_1_value) + abs(leg_2_value),
+                    start_equity,
+                )
+                gross_close_eq = 0.0 if 0.0 < cg_eq <= gross_tol else cg_eq
+                direct_hold_close_v = (cg_v1, cg_v2)
+            else:
+                gross_close_eq = open_equity
+        elif (gross_open_v1 == 0.0 and gross_open_v2 == 0.0) or (
+            r1_id is None or r2_id is None
+        ):
+            gross_close_eq = open_equity
+        else:
+            cg_v1 = gross_open_v1 * (1.0 + r1_id) if gross_open_v1 != 0.0 else 0.0
+            cg_v2 = gross_open_v2 * (1.0 + r2_id) if gross_open_v2 != 0.0 else 0.0
+            cg_eq = (
+                open_equity
+                + (gross_open_v1 * r1_id if gross_open_v1 != 0.0 else 0.0)
+                + (gross_open_v2 * r2_id if gross_open_v2 != 0.0 else 0.0)
+            )
+            if isfinite(cg_v1) and isfinite(cg_v2) and isfinite(cg_eq):
+                gross_tol = bankruptcy_eps * max(
+                    abs(cg_v1) + abs(cg_v2),
+                    abs(gross_open_v1) + abs(gross_open_v2),
+                    open_equity,
+                    start_equity,
+                )
+                gross_close_eq = 0.0 if 0.0 < cg_eq <= gross_tol else cg_eq
+            else:
+                gross_close_eq = open_equity
+
+        if gross_close_eq == 0.0:
+            gross_ret = -1.0
+        elif gross_close_eq < 0.0:
+            gross_ret = min(gross_close_eq / start_equity - 1.0, -1.0)
+        else:
+            gross_ret = gross_close_eq / start_equity - 1.0
+
+        if post_open_bankrupt:
+            net_ret_val = min(net_open_ret, gross_ret)
+            tx_cost_val = gross_ret - net_ret_val
+            turnover_val = turnover
+            eff_w1, eff_w2 = 0.0, 0.0
+            if freeze_post_bankruptcy:
+                bankrupt = True
+                equity = 0.0
+                leg_1_value = 0.0
+                leg_2_value = 0.0
+            else:
+                equity = 1.0
+                leg_1_value = target_w1
+                leg_2_value = target_w2
+            gross_returns[idx] = gross_ret
+            turnovers[idx] = turnover_val
+            tx_costs[idx] = tx_cost_val
+            net_returns[idx] = net_ret_val
+            effective_w1_list[idx] = eff_w1
+            effective_w2_list[idx] = eff_w2
+            net_exposures[idx] = 0.0
+            gross_exposures[idx] = 0.0
+            open_pre_trade_returns[idx] = open_pre_ret
+            open_exit_returns[idx] = open_exit_ret
+            open_post_trade_returns[idx] = open_post_ret
+            continue
+
+        if direct_hold_close_v is not None:
+            close_v1, close_v2 = direct_hold_close_v
+            close_equity = gross_close_eq
+        elif (post_open_v1 == 0.0 and post_open_v2 == 0.0) or (
+            r1_id is None or r2_id is None
+        ):
+            close_v1 = post_open_v1
+            close_v2 = post_open_v2
+            close_equity = post_open_equity
+        else:
+            cn_v1 = post_open_v1 * (1.0 + r1_id) if post_open_v1 != 0.0 else 0.0
+            cn_v2 = post_open_v2 * (1.0 + r2_id) if post_open_v2 != 0.0 else 0.0
+            cn_eq = (
+                post_open_equity
+                + (post_open_v1 * r1_id if post_open_v1 != 0.0 else 0.0)
+                + (post_open_v2 * r2_id if post_open_v2 != 0.0 else 0.0)
+            )
+            if isfinite(cn_v1) and isfinite(cn_v2) and isfinite(cn_eq):
+                close_v1 = cn_v1
+                close_v2 = cn_v2
+                close_equity = cn_eq
+                close_tol = bankruptcy_eps * max(
+                    abs(close_v1) + abs(close_v2),
+                    abs(post_open_v1) + abs(post_open_v2),
+                    post_open_equity,
+                    start_equity,
+                )
+                if 0.0 < close_equity <= close_tol:
+                    close_equity = 0.0
+            else:
+                close_v1 = post_open_v1
+                close_v2 = post_open_v2
+                close_equity = post_open_equity
+
+        is_bankrupt_now = close_equity <= 0.0 or not isfinite(close_equity)
+        if is_trade:
+            if close_equity == 0.0:
+                cand_net = -1.0
+            elif close_equity < 0.0:
+                cand_net = min(close_equity / start_equity - 1.0, -1.0)
+            else:
+                cand_net = close_equity / start_equity - 1.0
+            if cost_rate == 0.0:
+                net_ret_val = gross_ret
+                tx_cost_val = 0.0
+            else:
+                net_ret_val = min(cand_net, gross_ret)
+                tx_cost_val = gross_ret - net_ret_val
+            turnover_val = turnover
+        else:
+            turnover_val = 0.0
+            tx_cost_val = 0.0
+            net_ret_val = gross_ret
+
+        if is_bankrupt_now:
+            eff_w1, eff_w2 = 0.0, 0.0
+            if freeze_post_bankruptcy:
+                bankrupt = True
+                equity = 0.0
+                leg_1_value = 0.0
+                leg_2_value = 0.0
+            else:
+                equity = 1.0
+                leg_1_value = target_w1
+                leg_2_value = target_w2
+        else:
+            cw1 = close_v1 / close_equity
+            cw2 = close_v2 / close_equity
+            fb1 = target_w1 if (is_trade or is_initial_position) else w1_open
+            fb2 = target_w2 if (is_trade or is_initial_position) else w2_open
+            if isfinite(cw1) and isfinite(cw2):
+                eff_w1, eff_w2 = cw1, cw2
+            else:
+                eff_w1, eff_w2 = fb1, fb2
+            if (
+                is_trade
+                or is_initial_position
+                or close_equity > renorm_max
+                or close_equity < renorm_min
+            ):
+                equity = 1.0
+                leg_1_value = eff_w1
+                leg_2_value = eff_w2
+            else:
+                equity = close_equity
+                leg_1_value = close_v1
+                leg_2_value = close_v2
+
+        gross_returns[idx] = gross_ret
+        turnovers[idx] = turnover_val
+        tx_costs[idx] = tx_cost_val
+        net_returns[idx] = net_ret_val
+        effective_w1_list[idx] = eff_w1
+        effective_w2_list[idx] = eff_w2
+        net_exposures[idx] = eff_w1 + eff_w2
+        gross_exposures[idx] = abs(eff_w1) + abs(eff_w2)
+        open_pre_trade_returns[idx] = open_pre_ret
+        open_exit_returns[idx] = open_exit_ret
+        open_post_trade_returns[idx] = open_post_ret
+
+    return PairsAccountingResult(
+        gross_strategy_returns=gross_returns,
+        trade_turnover=turnovers,
+        transaction_costs=tx_costs,
+        strategy_returns=net_returns,
+        effective_leg_1_weight=effective_w1_list,
+        effective_leg_2_weight=effective_w2_list,
+        net_exposure=net_exposures,
+        gross_exposure=gross_exposures,
+        open_pre_trade_returns=open_pre_trade_returns,
+        open_exit_returns=open_exit_returns,
+        open_post_trade_returns=open_post_trade_returns,
+    )
+
+
 @dataclass(frozen=True)
 class PrecomputedSingleAssetReturns:
     """Store strictly causal per-bar asset returns for cached grid search.
@@ -659,12 +1681,15 @@ def score_optimisation_returns(
     cumulative_returns: np.ndarray | None = None,
     risk_free_return_rate_annual: float = 0.0,
     include_initial_period: bool = False,
+    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
+    trade_events: float | None = None,
 ) -> dict[str, float]:
-    """Score strategy returns for candidate ranking (Total Return and Sharpe).
+    """Score strategy returns for candidate ranking across supported objectives.
 
-    Matches ``Backtester.get_performance_metrics`` on ``Total Return`` and
-    ``Sharpe Ratio``, including post-bankruptcy zeroing, wipeout-bar -100%
-    clipping, and invalidation of non-negative Sharpe ratios on bankrupt runs.
+    Matches ``Backtester.get_performance_metrics`` on ``Total Return``,
+    ``Sharpe Ratio``, ``Sortino Ratio``, and ``Calmar Ratio``, including
+    post-bankruptcy zeroing, wipeout-bar -100% clipping, and invalidation of
+    non-negative Sharpe and Sortino ratios on bankrupt runs.
 
     Args:
         strategy_returns: Float64 array of per-bar net strategy returns (with
@@ -672,15 +1697,33 @@ def score_optimisation_returns(
         cumulative_returns: Optional precomputed cumulative growth array. When
             omitted, computed from ``strategy_returns``.
         risk_free_return_rate_annual: Annualised risk-free rate.
-        include_initial_period: Whether row 0 is included in Sharpe risk
-            statistics.
+        include_initial_period: Whether row 0 is included in risk and Calmar
+            period statistics.
+        optimisation_metric: Primary objective metric name to ensure is
+            computed and returned.
+        trade_events: Optional precomputed count of alive bars with positive
+            trade turnover. Included as ``Trade Events`` when provided.
 
     Returns:
-        A dictionary containing ``Total Return`` and ``Sharpe Ratio``.
+        A dictionary containing ``Total Return``, ``Sharpe Ratio``, the
+        requested ``optimisation_metric`` when distinct, and ``Trade Events``
+        when ``trade_events`` is provided.
+
+    Raises:
+        ValueError: If ``optimisation_metric`` is not supported.
     """
+    validate_optimisation_options(optimisation_metric)
     n_rows = strategy_returns.size
     if n_rows == 0:
-        return {"Total Return": float("nan"), "Sharpe Ratio": float("nan")}
+        empty_metrics: dict[str, float] = {
+            "Total Return": float("nan"),
+            "Sharpe Ratio": float("nan"),
+        }
+        if optimisation_metric not in empty_metrics:
+            empty_metrics[optimisation_metric] = float("nan")
+        if trade_events is not None:
+            empty_metrics["Trade Events"] = float(trade_events)
+        return empty_metrics
 
     if cumulative_returns is None:
         null_mask = np.isnan(strategy_returns)
@@ -689,6 +1732,7 @@ def score_optimisation_returns(
             cum_arr = np.cumprod(growth)
             total_return = float(cum_arr[-1]) - 1.0
             dead_now = cum_arr <= 0.0
+            valid_cum = cum_arr
         else:
             cum_arr = np.cumprod(np.where(null_mask, 1.0, growth))
             dead_now = (cum_arr <= 0.0) & ~null_mask
@@ -698,10 +1742,12 @@ def score_optimisation_returns(
                 total_return = float("nan")
             else:
                 total_return = float(cum_arr[-1]) - 1.0
+            valid_cum = cum_arr[~null_mask]
     else:
         cum_arr = cumulative_returns
-        total_return = float(cum_arr[-1]) - 1.0
         dead_now = cum_arr <= 0.0
+        total_return = -1.0 if bool(dead_now.any()) else float(cum_arr[-1]) - 1.0
+        valid_cum = cum_arr[~np.isnan(cum_arr)]
 
     eff = np.maximum(strategy_returns, -1.0)
     if dead_now.any():
@@ -717,15 +1763,20 @@ def score_optimisation_returns(
     excess = risk_returns - rf_daily if rf_daily != 0.0 else risk_returns
     finite_mask = np.isfinite(excess)
     finite_excess = excess if finite_mask.all() else excess[finite_mask]
+    is_bankrupt = math.isfinite(total_return) and total_return <= -1.0
+
+    returns_mean = float("nan")
+    if finite_excess.size >= 1:
+        with np.errstate(over="ignore", invalid="ignore"):
+            returns_mean = float(np.mean(finite_excess))
 
     if finite_excess.size < 2:
         sharpe_ratio = float("nan")
     else:
         with np.errstate(over="ignore", invalid="ignore"):
-            returns_mean = float(np.mean(finite_excess))
             returns_std = float(np.std(finite_excess, ddof=1))
         if not math.isfinite(returns_std) or math.isclose(
-            returns_std, 0.0, abs_tol=1e-12
+            returns_std, 0.0, abs_tol=_METRIC_DENOM_EPS
         ):
             sharpe_ratio = float("nan")
         else:
@@ -733,15 +1784,53 @@ def score_optimisation_returns(
                 (TRADING_DAYS_PER_YEAR**0.5) * returns_mean / returns_std
             )
 
-    if (
-        math.isfinite(total_return)
-        and total_return <= -1.0
-        and math.isfinite(sharpe_ratio)
-        and sharpe_ratio >= 0.0
-    ):
+    if is_bankrupt and math.isfinite(sharpe_ratio) and sharpe_ratio >= 0.0:
         sharpe_ratio = float("nan")
 
-    return {"Total Return": total_return, "Sharpe Ratio": sharpe_ratio}
+    metrics: dict[str, float] = {
+        "Total Return": total_return,
+        "Sharpe Ratio": sharpe_ratio,
+    }
+
+    if optimisation_metric == "Sortino Ratio":
+        if finite_excess.size == 0:
+            sortino_ratio = float("nan")
+        else:
+            downside = np.minimum(finite_excess, 0.0)
+            with np.errstate(over="ignore", invalid="ignore"):
+                downside_dev = float(np.sqrt(np.mean(downside * downside)))
+            if not math.isfinite(downside_dev) or math.isclose(
+                downside_dev, 0.0, abs_tol=_METRIC_DENOM_EPS
+            ):
+                sortino_ratio = float("nan")
+            else:
+                sortino_ratio = float(
+                    (TRADING_DAYS_PER_YEAR**0.5) * returns_mean / downside_dev
+                )
+        if is_bankrupt and math.isfinite(sortino_ratio) and sortino_ratio >= 0.0:
+            sortino_ratio = float("nan")
+        metrics["Sortino Ratio"] = sortino_ratio
+    elif optimisation_metric == "Calmar Ratio":
+        if valid_cum.size == 0 or is_bankrupt or not math.isfinite(total_return):
+            calmar_ratio = float("nan")
+        else:
+            running_peak = np.maximum(np.maximum.accumulate(valid_cum), 1.0)
+            with np.errstate(over="ignore", invalid="ignore"):
+                drawdowns = valid_cum / running_peak - 1.0
+                finite_dd = drawdowns[np.isfinite(drawdowns)]
+                max_drawdown = (
+                    float(np.min(finite_dd)) if finite_dd.size > 0 else float("nan")
+                )
+            calmar_periods = n_rows if include_initial_period else max(n_rows - 1, 1)
+            calmar_ratio = _calculate_calmar_ratio(
+                total_return, max_drawdown, calmar_periods
+            )
+        metrics["Calmar Ratio"] = calmar_ratio
+
+    if trade_events is not None:
+        metrics["Trade Events"] = float(trade_events)
+
+    return metrics
 
 
 def _simulate_single_asset_net_returns(
@@ -750,9 +1839,10 @@ def _simulate_single_asset_net_returns(
     asset_returns: Sequence[float | None],
     cost_rate: float,
     n_rows: int,
-) -> list[float]:
-    """Simulate fixed-share single-asset net returns for grid-search scoring."""
+) -> tuple[list[float], int]:
+    """Simulate fixed-share single-asset net returns and trade count."""
     net_returns: list[float] = [0.0] * n_rows
+    trade_events = 0
     isfinite = math.isfinite
     bankruptcy_eps = _BANKRUPTCY_EPS
     renorm_max = _RENORMALISE_MAX_EQUITY
@@ -833,6 +1923,8 @@ def _simulate_single_asset_net_returns(
             if pos_change_val != 0.0:
                 is_trade = True
                 turnover = abs(target_weight - pre_weight)
+                if isfinite(turnover) and turnover > 0.0:
+                    trade_events += 1
                 tx_cost = max(1.0 + gross_ret, 0.0) * turnover * cost_rate
                 net_ret = gross_ret - tx_cost
                 post_equity = equity * (1.0 + net_ret)
@@ -863,7 +1955,7 @@ def _simulate_single_asset_net_returns(
 
         net_returns[idx] = net_ret
 
-    return net_returns
+    return net_returns, trade_events
 
 
 def _simulate_pairs_net_returns(
@@ -875,9 +1967,10 @@ def _simulate_pairs_net_returns(
     asset_2_returns: Sequence[float | None],
     cost_rate: float,
     n_rows: int,
-) -> list[float]:
-    """Simulate fixed-share pairs net returns for grid-search scoring."""
+) -> tuple[list[float], int]:
+    """Simulate fixed-share pairs net returns and trade count."""
     net_returns: list[float] = [0.0] * n_rows
+    trade_events = 0
     isfinite = math.isfinite
     bankruptcy_eps = _BANKRUPTCY_EPS
     renorm_max = _RENORMALISE_MAX_EQUITY
@@ -991,6 +2084,8 @@ def _simulate_pairs_net_returns(
             if chg_1 != 0.0 or chg_2 != 0.0:
                 is_trade = True
                 turnover = abs(target_w1 - pre_w1) + abs(target_w2 - pre_w2)
+                if isfinite(turnover) and turnover > 0.0:
+                    trade_events += 1
                 tx_cost = max(1.0 + gross_ret, 0.0) * turnover * cost_rate
                 net_ret = gross_ret - tx_cost
                 post_equity = equity * (1.0 + net_ret)
@@ -1025,7 +2120,7 @@ def _simulate_pairs_net_returns(
 
         net_returns[idx] = net_ret
 
-    return net_returns
+    return net_returns, trade_events
 
 
 def score_binary_long_only_signals(
@@ -1036,6 +2131,7 @@ def score_binary_long_only_signals(
     *,
     end: int | None = None,
     long_only_solvent: bool | None = None,
+    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
 ) -> dict[str, float]:
     """Score binary {0, 1} long-only signals without building a DataFrame.
 
@@ -1047,13 +2143,21 @@ def score_binary_long_only_signals(
         end: Optional prefix length to evaluate.
         long_only_solvent: Optional pre-checked result of
             ``precomputed.is_long_only_solvent(cost_rate, end=end)``.
+        optimisation_metric: Objective metric name to compute alongside
+            ``Total Return``, ``Sharpe Ratio``, and ``Trade Events``.
 
     Returns:
-        A dictionary containing ``Total Return`` and ``Sharpe Ratio``.
+        A dictionary containing ``Total Return``, ``Sharpe Ratio``,
+        ``Trade Events``, and the requested ``optimisation_metric``.
     """
+    validate_optimisation_options(optimisation_metric)
     n_rows = signals.size if end is None else min(end, signals.size)
     if n_rows <= 0:
-        return {"Total Return": float("nan"), "Sharpe Ratio": float("nan")}
+        return score_optimisation_returns(
+            np.empty(0, dtype=np.float64),
+            optimisation_metric=optimisation_metric,
+            trade_events=0.0,
+        )
 
     sig = signals[:n_rows]
     pos_chg = position_changes[:n_rows]
@@ -1069,19 +2173,29 @@ def score_binary_long_only_signals(
         ret = precomputed.returns_array[:n_rows]
         ret_valid = precomputed.finite_mask[:n_rows]
         gross_ret = np.where((prev_sig != 0.0) & ret_valid, ret, 0.0)
-        turnover = np.where(pos_chg != 0.0, np.abs(sig - prev_sig), 0.0)
+        valid_trade = np.isfinite(pos_chg) & (pos_chg != 0.0)
+        turnover = np.where(valid_trade, np.abs(sig - prev_sig), 0.0)
+        trade_events = float(np.count_nonzero(np.isfinite(turnover) & (turnover > 0.0)))
         tx_costs = np.maximum(1.0 + gross_ret, 0.0) * turnover * cost_rate
         net_ret = gross_ret - tx_costs
-        return score_optimisation_returns(net_ret)
+        return score_optimisation_returns(
+            net_ret,
+            optimisation_metric=optimisation_metric,
+            trade_events=trade_events,
+        )
 
-    net_list = _simulate_single_asset_net_returns(
+    net_list, trade_count = _simulate_single_asset_net_returns(
         sig.tolist(),
         pos_chg.tolist(),
         precomputed.returns_list,
         cost_rate,
         n_rows,
     )
-    return score_optimisation_returns(np.asarray(net_list, dtype=np.float64))
+    return score_optimisation_returns(
+        np.asarray(net_list, dtype=np.float64),
+        optimisation_metric=optimisation_metric,
+        trade_events=float(trade_count),
+    )
 
 
 def score_single_asset_signals(
@@ -1091,6 +2205,7 @@ def score_single_asset_signals(
     cost_rate: float,
     *,
     end: int | None = None,
+    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
 ) -> dict[str, float]:
     """Score general single-asset signals using fixed-share accounting.
 
@@ -1100,21 +2215,33 @@ def score_single_asset_signals(
         precomputed: Precomputed single-asset return bundle.
         cost_rate: Combined transaction cost and slippage rate in decimal form.
         end: Optional prefix length to evaluate.
+        optimisation_metric: Objective metric name to compute alongside
+            ``Total Return``, ``Sharpe Ratio``, and ``Trade Events``.
 
     Returns:
-        A dictionary containing ``Total Return`` and ``Sharpe Ratio``.
+        A dictionary containing ``Total Return``, ``Sharpe Ratio``,
+        ``Trade Events``, and the requested ``optimisation_metric``.
     """
+    validate_optimisation_options(optimisation_metric)
     n_rows = len(signals) if end is None else min(end, len(signals))
     if n_rows <= 0:
-        return {"Total Return": float("nan"), "Sharpe Ratio": float("nan")}
-    net_list = _simulate_single_asset_net_returns(
+        return score_optimisation_returns(
+            np.empty(0, dtype=np.float64),
+            optimisation_metric=optimisation_metric,
+            trade_events=0.0,
+        )
+    net_list, trade_count = _simulate_single_asset_net_returns(
         signals,
         position_changes,
         precomputed.returns_list,
         cost_rate,
         n_rows,
     )
-    return score_optimisation_returns(np.asarray(net_list, dtype=np.float64))
+    return score_optimisation_returns(
+        np.asarray(net_list, dtype=np.float64),
+        optimisation_metric=optimisation_metric,
+        trade_events=float(trade_count),
+    )
 
 
 def score_pairs_signals(
@@ -1126,6 +2253,7 @@ def score_pairs_signals(
     cost_rate: float,
     *,
     end: int | None = None,
+    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
 ) -> dict[str, float]:
     """Score pairs trading leg weights using fixed-share accounting.
 
@@ -1137,14 +2265,22 @@ def score_pairs_signals(
         precomputed: Precomputed pair asset returns bundle.
         cost_rate: Combined transaction cost and slippage rate in decimal form.
         end: Optional prefix length to evaluate.
+        optimisation_metric: Objective metric name to compute alongside
+            ``Total Return``, ``Sharpe Ratio``, and ``Trade Events``.
 
     Returns:
-        A dictionary containing ``Total Return`` and ``Sharpe Ratio``.
+        A dictionary containing ``Total Return``, ``Sharpe Ratio``,
+        ``Trade Events``, and the requested ``optimisation_metric``.
     """
+    validate_optimisation_options(optimisation_metric)
     n_rows = len(leg_1_weights) if end is None else min(end, len(leg_1_weights))
     if n_rows <= 0:
-        return {"Total Return": float("nan"), "Sharpe Ratio": float("nan")}
-    net_list = _simulate_pairs_net_returns(
+        return score_optimisation_returns(
+            np.empty(0, dtype=np.float64),
+            optimisation_metric=optimisation_metric,
+            trade_events=0.0,
+        )
+    net_list, trade_count = _simulate_pairs_net_returns(
         leg_1_weights,
         leg_2_weights,
         leg_1_weight_changes,
@@ -1154,7 +2290,11 @@ def score_pairs_signals(
         cost_rate,
         n_rows,
     )
-    return score_optimisation_returns(np.asarray(net_list, dtype=np.float64))
+    return score_optimisation_returns(
+        np.asarray(net_list, dtype=np.float64),
+        optimisation_metric=optimisation_metric,
+        trade_events=float(trade_count),
+    )
 
 
 TRADE_LEDGER_SCHEMA = {
@@ -1174,6 +2314,9 @@ TRADE_LEDGER_SCHEMA = {
     "Leg 1 Weight": pl.Float64,
     "Leg 2 Weight": pl.Float64,
     "Z-Score": pl.Float64,
+    "Execution Price": pl.Float64,
+    "Execution Price 1": pl.Float64,
+    "Execution Price 2": pl.Float64,
 }
 
 
@@ -1212,15 +2355,48 @@ def build_trade_ledger(results: pl.DataFrame) -> pl.DataFrame:
     previous_signal = 0.0
     bankrupt = False
 
-    for row in results.iter_rows(named=True):
+    has_decision_z_score = "decision_z_score" in results.columns
+
+    for row_idx, row in enumerate(results.iter_rows(named=True)):
         if bankrupt:
             break
 
-        signal = float(row["signal"] or 0.0)
-        position_change = float(row["position_change"] or 0.0)
+        sig_opt = _optional_finite_float(row["signal"])
+        signal = 0.0 if sig_opt is None else sig_opt
+        pos_change_opt = _optional_finite_float(row["position_change"])
+        position_change = 0.0 if pos_change_opt is None else pos_change_opt
         turnover = float(row["trade_turnover"] or 0.0)
         equity_value = row["equity_curve"]
         row_is_bankrupt = equity_value is not None and float(equity_value) <= 0.0
+
+        if bool(row.get("_omitted_bankruptcy_attribution")):
+            previous_signal = signal
+            if row_is_bankrupt:
+                bankrupt = True
+            continue
+
+        # Recover previous_signal on every row with an explicit position or
+        # leg-weight change so boundary rows and sparse validation gaps never
+        # misclassify flips as rebalances.
+        inferred_prev: float | None = None
+        if sig_opt is not None and pos_change_opt is not None:
+            raw_prev = signal - pos_change_opt
+            inferred_prev = 0.0 if abs(raw_prev) <= 1e-12 else raw_prev
+        elif (
+            row.get("leg_1_weight") is not None
+            and row.get("leg_1_weight_change") is not None
+        ):
+            w1_opt = _optional_finite_float(row.get("leg_1_weight"))
+            dw1_opt = _optional_finite_float(row.get("leg_1_weight_change"))
+            if w1_opt is not None and dw1_opt is not None:
+                prev_w1 = w1_opt - dw1_opt
+                inferred_prev = (
+                    0.0 if abs(prev_w1) <= 1e-12 else (1.0 if prev_w1 > 0.0 else -1.0)
+                )
+        if inferred_prev is not None:
+            if row_idx > 0 and abs(inferred_prev - previous_signal) > 1e-12:
+                position_start_date = None
+            previous_signal = inferred_prev
 
         if turnover <= 0 and abs(position_change) <= 0:
             previous_signal = signal
@@ -1251,7 +2427,20 @@ def build_trade_ledger(results: pl.DataFrame) -> pl.DataFrame:
                 "Holding Period Days": holding_period_days,
                 "Leg 1 Weight": _optional_float(row, "leg_1_weight"),
                 "Leg 2 Weight": _optional_float(row, "leg_2_weight"),
-                "Z-Score": _optional_float(row, "z_score"),
+                "Z-Score": (
+                    _optional_float(row, "decision_z_score")
+                    if has_decision_z_score
+                    else _optional_float(row, "z_score")
+                ),
+                "Execution Price": _optional_float(row, "execution_fill_price")
+                if row.get("execution_fill_price") is not None
+                else _optional_float(row, "Close"),
+                "Execution Price 1": _optional_float(row, "execution_fill_price_1")
+                if row.get("execution_fill_price_1") is not None
+                else _optional_float(row, "Close_1"),
+                "Execution Price 2": _optional_float(row, "execution_fill_price_2")
+                if row.get("execution_fill_price_2") is not None
+                else _optional_float(row, "Close_2"),
             }
         )
 
@@ -1316,6 +2505,33 @@ def _resolve_initial_bar_entry_equity(
     return eq_open
 
 
+def _infer_previous_signal_sign(
+    idx: int,
+    sig_val: float | None,
+    position_changes: Sequence[Any] | None,
+    leg_1_weights: Sequence[Any] | None,
+    leg_1_weight_changes: Sequence[Any] | None,
+) -> tuple[bool, int]:
+    """Infer prior directional sign from explicit position or leg changes."""
+    pos_change = (
+        _optional_finite_float(position_changes[idx])
+        if position_changes is not None
+        else None
+    )
+    if pos_change is not None and sig_val is not None:
+        prev_sig = sig_val - pos_change
+        prev_sign = 0 if abs(prev_sig) <= 1e-12 else (1 if prev_sig > 0.0 else -1)
+        return True, prev_sign
+    if leg_1_weights is not None and leg_1_weight_changes is not None:
+        w1 = _optional_finite_float(leg_1_weights[idx])
+        dw1 = _optional_finite_float(leg_1_weight_changes[idx])
+        if w1 is not None and dw1 is not None:
+            prev_w1 = w1 - dw1
+            prev_sign = 0 if abs(prev_w1) <= 1e-12 else (1 if prev_w1 > 0.0 else -1)
+            return True, prev_sign
+    return False, 0
+
+
 def calculate_round_trip_trade_analytics(
     results: pl.DataFrame,
     initial_capital: float | None = None,
@@ -1339,6 +2555,15 @@ def calculate_round_trip_trade_analytics(
       ``equity_curve <= 0.0``) while a trade is open, that trade closes on the
       wipeout bar with return ``-1.0`` and processing stops immediately so
       post-bankruptcy bars are never counted.
+    - For ``next_open`` results (when open-phase equity columns
+      ``open_pre_trade_equity``, ``open_exit_equity``, and
+      ``open_post_trade_equity`` are present), each bar is processed in strict
+      chronological order: overnight bankruptcy at ``Open_t``, open-phase
+      exits/flips/entries at ``Open_t`` (closing prior positions at
+      ``open_exit_equity`` before any new intraday exposure), and post-cost
+      open or intraday bankruptcy at ``Close_t`` (closing even a same-bar
+      opening position with return ``-1.0`` and holding period
+      ``max(idx - open_idx, 1)``).
     - Any open (unclosed) trade still active on the final bar is excluded.
 
     Args:
@@ -1376,6 +2601,51 @@ def calculate_round_trip_trade_analytics(
         if "strategy_returns" in results.columns
         else None
     )
+    position_changes = (
+        results["position_change"].cast(pl.Float64).to_list()
+        if "position_change" in results.columns
+        else None
+    )
+    leg_1_weights = (
+        results["leg_1_weight"].cast(pl.Float64).to_list()
+        if "leg_1_weight" in results.columns
+        else None
+    )
+    leg_1_weight_changes = (
+        results["leg_1_weight_change"].cast(pl.Float64).to_list()
+        if "leg_1_weight_change" in results.columns
+        else None
+    )
+    omitted_bankruptcy_flags = (
+        results["_omitted_bankruptcy_attribution"].to_list()
+        if "_omitted_bankruptcy_attribution" in results.columns
+        else None
+    )
+    omitted_bankruptcy_signals = (
+        results["_omitted_bankruptcy_signal"].cast(pl.Float64).to_list()
+        if "_omitted_bankruptcy_signal" in results.columns
+        else None
+    )
+    has_next_open_equity = (
+        "open_pre_trade_equity" in results.columns
+        and "open_exit_equity" in results.columns
+        and "open_post_trade_equity" in results.columns
+    )
+    open_pre_equities = (
+        results["open_pre_trade_equity"].cast(pl.Float64).to_list()
+        if has_next_open_equity
+        else None
+    )
+    open_exit_equities = (
+        results["open_exit_equity"].cast(pl.Float64).to_list()
+        if has_next_open_equity
+        else None
+    )
+    open_post_equities = (
+        results["open_post_trade_equity"].cast(pl.Float64).to_list()
+        if has_next_open_equity
+        else None
+    )
 
     open_idx: int | None = None
     open_sign = 0
@@ -1391,6 +2661,196 @@ def calculate_round_trip_trade_analytics(
         )
         cum_val = _optional_finite_float(cum_returns[idx])
         eq_val = _optional_finite_float(equities[idx])
+
+        if (
+            open_pre_equities is not None
+            and open_exit_equities is not None
+            and open_post_equities is not None
+        ):
+            open_pre_eq = _optional_finite_float(open_pre_equities[idx])
+            open_exit_eq = _optional_finite_float(open_exit_equities[idx])
+            open_post_eq = _optional_finite_float(open_post_equities[idx])
+            is_omitted_bankruptcy = (
+                bool(omitted_bankruptcy_flags[idx])
+                if omitted_bankruptcy_flags is not None
+                else False
+            )
+            omitted_sig_val = (
+                _optional_finite_float(omitted_bankruptcy_signals[idx])
+                if is_omitted_bankruptcy and omitted_bankruptcy_signals is not None
+                else None
+            )
+            close_bankrupt = (cum_val is not None and cum_val <= 0.0) or (
+                eq_val is not None and eq_val <= 0.0
+            )
+            has_known_prev = False
+            prev_sign = 0
+            if not is_omitted_bankruptcy:
+                has_known_prev, prev_sign = _infer_previous_signal_sign(
+                    idx,
+                    sig_val,
+                    position_changes,
+                    leg_1_weights,
+                    leg_1_weight_changes,
+                )
+
+            # 1. Overnight bankruptcy at Open_idx before open-phase trades.
+            if open_pre_eq is not None and open_pre_eq <= 0.0:
+                if open_idx is not None:
+                    trade_returns.append(-1.0)
+                    holding_periods.append(max(idx - open_idx, 1))
+                elif idx == 0 and (not has_known_prev or prev_sign != 0):
+                    trade_returns.append(-1.0)
+                    holding_periods.append(1)
+                break
+
+            if is_omitted_bankruptcy and omitted_sig_val is None:
+                if open_idx is not None:
+                    trade_returns.append(-1.0)
+                    holding_periods.append(max(idx - open_idx, 1))
+                elif idx == 0 and curr_sign != 0:
+                    trade_returns.append(-1.0)
+                    holding_periods.append(1)
+                break
+
+            if is_omitted_bankruptcy and omitted_sig_val is not None:
+                target_sign = (
+                    0
+                    if omitted_sig_val == 0.0
+                    else (1 if omitted_sig_val > 0.0 else -1)
+                )
+            else:
+                target_sign = curr_sign
+
+            # 2. Trade execution at Open_idx (entries, exits, and flips).
+            if open_idx is None:
+                if target_sign != 0:
+                    if has_known_prev and prev_sign != 0 and prev_sign != target_sign:
+                        # Boundary or post-gap flip from an opposite carried
+                        # position: exclude prior exit cost from the new trade.
+                        if open_exit_eq is not None and open_exit_eq <= 0.0:
+                            if idx == 0:
+                                trade_returns.append(-1.0)
+                                holding_periods.append(1)
+                            break
+                        open_idx = idx
+                        open_sign = target_sign
+                        if open_exit_eq is not None and open_exit_eq > 0.0:
+                            entry_equity = open_exit_eq
+                        elif open_pre_eq is not None and open_pre_eq > 0.0:
+                            entry_equity = open_pre_eq
+                        else:
+                            entry_equity = _resolve_initial_bar_entry_equity(
+                                equities,
+                                cum_returns,
+                                strategy_returns,
+                                initial_capital,
+                                open_idx=idx,
+                            )
+                    elif idx == 0 and has_known_prev and prev_sign == target_sign:
+                        # Carried-in hold on bar 0: anchor to pre-bar-0
+                        # capital so bar-0 overnight PnL is preserved.
+                        open_idx = idx
+                        open_sign = target_sign
+                        resolved_initial = _resolve_initial_bar_entry_equity(
+                            equities,
+                            cum_returns,
+                            strategy_returns,
+                            initial_capital,
+                            open_idx=idx,
+                        )
+                        if resolved_initial is not None and resolved_initial > 0.0:
+                            entry_equity = resolved_initial
+                        elif open_pre_eq is not None and open_pre_eq > 0.0:
+                            entry_equity = open_pre_eq
+                        else:
+                            entry_equity = last_valid_equity
+                    else:
+                        open_idx = idx
+                        open_sign = target_sign
+                        if open_pre_eq is not None and open_pre_eq > 0.0:
+                            entry_equity = open_pre_eq
+                        elif last_valid_equity is not None:
+                            entry_equity = last_valid_equity
+                        else:
+                            entry_equity = _resolve_initial_bar_entry_equity(
+                                equities,
+                                cum_returns,
+                                strategy_returns,
+                                initial_capital,
+                                open_idx=idx,
+                            )
+            elif target_sign == 0:
+                close_eq = open_post_eq if open_post_eq is not None else open_exit_eq
+                if (close_eq is not None and close_eq <= 0.0) or close_bankrupt:
+                    trade_returns.append(-1.0)
+                    holding_periods.append(max(idx - open_idx, 1))
+                    break
+                if (
+                    entry_equity is not None
+                    and entry_equity > 0.0
+                    and close_eq is not None
+                ):
+                    trade_returns.append(close_eq / entry_equity - 1.0)
+                    holding_periods.append(idx - open_idx)
+                open_idx = None
+                open_sign = 0
+                entry_equity = None
+            elif target_sign != open_sign:
+                if open_exit_eq is not None and open_exit_eq <= 0.0:
+                    trade_returns.append(-1.0)
+                    holding_periods.append(max(idx - open_idx, 1))
+                    break
+                if (
+                    entry_equity is not None
+                    and entry_equity > 0.0
+                    and open_exit_eq is not None
+                ):
+                    trade_returns.append(open_exit_eq / entry_equity - 1.0)
+                    holding_periods.append(idx - open_idx)
+                open_idx = idx
+                open_sign = target_sign
+                entry_equity = (
+                    open_exit_eq
+                    if open_exit_eq is not None and open_exit_eq > 0.0
+                    else None
+                )
+            elif has_known_prev and prev_sign != target_sign:
+                # Sparse gap omitted an intervening transition so this bar's
+                # executed flip or re-entry lands back on open_sign.
+                close_eq = open_exit_eq if prev_sign != 0 else open_pre_eq
+                if close_eq is not None and close_eq <= 0.0:
+                    trade_returns.append(-1.0)
+                    holding_periods.append(max(idx - open_idx, 1))
+                    break
+                if (
+                    entry_equity is not None
+                    and entry_equity > 0.0
+                    and close_eq is not None
+                ):
+                    trade_returns.append(close_eq / entry_equity - 1.0)
+                    holding_periods.append(idx - open_idx)
+                open_idx = idx
+                open_sign = target_sign
+                entry_equity = (
+                    close_eq if close_eq is not None and close_eq > 0.0 else None
+                )
+
+            # 3. Post-cost open or intraday bankruptcy at Close_idx.
+            post_open_bankrupt = open_post_eq is not None and open_post_eq <= 0.0
+            if post_open_bankrupt or close_bankrupt or is_omitted_bankruptcy:
+                if open_idx is not None:
+                    trade_returns.append(-1.0)
+                    holding_periods.append(max(idx - open_idx, 1))
+                elif idx == 0 and has_known_prev and prev_sign != 0:
+                    trade_returns.append(-1.0)
+                    holding_periods.append(1)
+                break
+
+            if eq_val is not None and eq_val > 0.0:
+                last_valid_equity = eq_val
+            continue
+
         is_bankrupt = (cum_val is not None and cum_val <= 0.0) or (
             eq_val is not None and eq_val <= 0.0
         )
@@ -1400,6 +2860,14 @@ def calculate_round_trip_trade_analytics(
                 trade_returns.append(-1.0)
                 holding_periods.append(idx - open_idx)
             break
+
+        has_known_prev, prev_sign = _infer_previous_signal_sign(
+            idx,
+            sig_val,
+            position_changes,
+            leg_1_weights,
+            leg_1_weight_changes,
+        )
 
         if open_idx is None:
             if curr_sign != 0:
@@ -1432,6 +2900,22 @@ def calculate_round_trip_trade_analytics(
             open_idx = idx
             open_sign = curr_sign
             entry_equity = eq_val if eq_val is not None and eq_val > 0.0 else None
+        elif has_known_prev and prev_sign != curr_sign:
+            close_eq = (
+                eq_val
+                if prev_sign != 0
+                else (
+                    _optional_finite_float(equities[idx - 1])
+                    if idx > 0
+                    else last_valid_equity
+                )
+            )
+            if entry_equity is not None and entry_equity > 0.0 and close_eq is not None:
+                trade_returns.append(close_eq / entry_equity - 1.0)
+                holding_periods.append(idx - open_idx)
+            open_idx = idx
+            open_sign = curr_sign
+            entry_equity = close_eq if close_eq is not None and close_eq > 0.0 else None
 
         if eq_val is not None and eq_val > 0.0:
             last_valid_equity = eq_val
@@ -1488,7 +2972,7 @@ def _classify_trade_reason(row: dict[str, Any], action: str) -> str:
     """Return the signal reason for a trade ledger row."""
     if action == "Rebalance":
         return "Leg weights changed"
-    if row.get("z_score") is not None:
+    if row.get("decision_z_score") is not None or row.get("z_score") is not None:
         return "Pairs z-score signal"
 
     return "Strategy signal changed"
@@ -1545,7 +3029,9 @@ def _calculate_sharpe_ratio(excess_returns: list[float]) -> float:
         (return_value - returns_mean) ** 2 for return_value in excess_returns
     ) / (len(excess_returns) - 1)
     returns_std = math.sqrt(returns_variance)
-    if not math.isfinite(returns_std) or math.isclose(returns_std, 0.0, abs_tol=1e-12):
+    if not math.isfinite(returns_std) or math.isclose(
+        returns_std, 0.0, abs_tol=_METRIC_DENOM_EPS
+    ):
         return float("nan")
 
     return float((TRADING_DAYS_PER_YEAR**0.5) * returns_mean / returns_std)
@@ -1560,7 +3046,9 @@ def _calculate_sortino_ratio(excess_returns: list[float]) -> float:
         sum(min(return_value, 0.0) ** 2 for return_value in excess_returns)
         / len(excess_returns)
     )
-    if not downside_deviation or not math.isfinite(downside_deviation):
+    if not math.isfinite(downside_deviation) or math.isclose(
+        downside_deviation, 0.0, abs_tol=_METRIC_DENOM_EPS
+    ):
         return float("nan")
 
     returns_mean = sum(excess_returns) / len(excess_returns)
@@ -1596,7 +3084,7 @@ def _calculate_calmar_ratio(
         or total_return <= -1
         or not math.isfinite(total_return)
         or not math.isfinite(max_drawdown)
-        or math.isclose(max_drawdown, 0.0)
+        or math.isclose(max_drawdown, 0.0, abs_tol=_METRIC_DENOM_EPS)
     ):
         return float("nan")
 
@@ -1615,7 +3103,7 @@ def _with_cumulative_columns(
     """Compute cumulative return, equity curve, and cumulative cost columns."""
     gross_growth = (1 + pl.col("gross_strategy_returns")).clip(lower_bound=0.0)
     net_growth = (1 + pl.col("strategy_returns")).clip(lower_bound=0.0)
-    return results.with_columns(
+    enriched = results.with_columns(
         [
             gross_growth.cum_prod().alias("gross_cumulative_returns"),
             net_growth.cum_prod().alias("cumulative_returns"),
@@ -1623,6 +3111,42 @@ def _with_cumulative_columns(
             pl.col("transaction_costs").cum_sum().alias("cumulative_transaction_costs"),
         ]
     )
+    if (
+        "open_pre_trade_returns" in enriched.columns
+        and "open_exit_returns" in enriched.columns
+        and "open_post_trade_returns" in enriched.columns
+    ):
+        prev_equity = (
+            pl.col("cumulative_returns")
+            .cast(pl.Float64)
+            .forward_fill()
+            .shift(1, fill_value=1.0)
+            .fill_null(1.0)
+            * initial_capital
+        )
+        enriched = enriched.with_columns(
+            [
+                (
+                    prev_equity
+                    * (1.0 + pl.col("open_pre_trade_returns").cast(pl.Float64)).clip(
+                        lower_bound=0.0
+                    )
+                ).alias("open_pre_trade_equity"),
+                (
+                    prev_equity
+                    * (1.0 + pl.col("open_exit_returns").cast(pl.Float64)).clip(
+                        lower_bound=0.0
+                    )
+                ).alias("open_exit_equity"),
+                (
+                    prev_equity
+                    * (1.0 + pl.col("open_post_trade_returns").cast(pl.Float64)).clip(
+                        lower_bound=0.0
+                    )
+                ).alias("open_post_trade_equity"),
+            ]
+        )
+    return enriched
 
 
 def _prior_alive_expr() -> pl.Expr:
@@ -1681,6 +3205,9 @@ def freeze_post_bankruptcy_results(
             "effective_leg_2_weight",
             "net_exposure",
             "gross_exposure",
+            "open_pre_trade_returns",
+            "open_exit_returns",
+            "open_post_trade_returns",
         )
         if col in result.columns
     ]
@@ -1852,6 +3379,7 @@ class Backtester:
         transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
         slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
         tickers: str | list[str] | None = None,
+        execution_price: str = DEFAULT_EXECUTION_PRICE,
     ) -> None:
         if not math.isfinite(initial_capital) or initial_capital <= 0:
             raise ValueError("initial_capital must be finite and greater than 0")
@@ -1859,12 +3387,14 @@ class Backtester:
             raise ValueError("transaction_cost_bps must be finite and non-negative")
         if not math.isfinite(slippage_bps) or slippage_bps < 0:
             raise ValueError("slippage_bps must be finite and non-negative")
+        validate_execution_price(execution_price)
 
         self.data = data
         self.strategy = strategy
         self.initial_capital = initial_capital
         self.transaction_cost_bps = transaction_cost_bps
         self.slippage_bps = slippage_bps
+        self.execution_price = execution_price
         self.results: None | pl.DataFrame = None
         self.tickers = tickers
 
@@ -1948,6 +3478,115 @@ class Backtester:
         prev_close = close.shift(1)
         asset_returns = (close - prev_close) / prev_close
         cost_rate = (self.transaction_cost_bps + self.slippage_bps) / 10_000
+
+        if self.execution_price == "next_open":
+            _validate_positive_finite_price_column(self.data, "Open")
+            _validate_positive_finite_price_column(self.data, "Close")
+            open_prices = self.data["Open"].cast(pl.Float64)
+            overnight_returns = (open_prices - prev_close) / prev_close
+            intraday_returns = (close - open_prices) / open_prices
+            raw_signals = signals["signal"].cast(pl.Float64).to_list()
+            raw_pos_changes = signals["position_change"].cast(pl.Float64).to_list()
+            accounting = simulate_single_asset_next_open_positions(
+                raw_signals,
+                raw_pos_changes,
+                overnight_returns.to_list(),
+                intraday_returns.to_list(),
+                cost_rate,
+                close_returns=asset_returns.to_list(),
+                freeze_post_bankruptcy=freeze_post_bankruptcy,
+            )
+            executed_signals = [0.0, *raw_signals[:-1]] if raw_signals else []
+            executed_pos_changes: list[float | None] = (
+                [0.0, *raw_pos_changes[:-1]] if raw_pos_changes else []
+            )
+            seen_initial_single = False
+            prev_exec_sig = 0.0
+            for exec_idx in range(1, len(executed_signals)):
+                sig_val = _parse_finite_optional(executed_signals[exec_idx])
+                chg_val = _parse_finite_optional(executed_pos_changes[exec_idx])
+                is_init_single = not seen_initial_single and sig_val is not None
+                if is_init_single:
+                    seen_initial_single = True
+                if (
+                    sig_val is not None
+                    and sig_val != 0.0
+                    and (
+                        (is_init_single and (chg_val is None or chg_val == 0.0))
+                        or (
+                            executed_pos_changes[exec_idx] is None
+                            and prev_exec_sig == 0.0
+                        )
+                    )
+                ):
+                    executed_pos_changes[exec_idx] = sig_val
+                prev_exec_sig = 0.0 if sig_val is None else sig_val
+            portfolio = signals.with_columns(
+                [
+                    open_prices.alias("Open"),
+                    open_prices.alias("execution_fill_price"),
+                    pl.Series("signal", executed_signals, dtype=pl.Float64),
+                    pl.Series(
+                        "position_change", executed_pos_changes, dtype=pl.Float64
+                    ),
+                    asset_returns.cast(pl.Float64).alias("asset_returns"),
+                    overnight_returns.cast(pl.Float64).alias("overnight_returns"),
+                    intraday_returns.cast(pl.Float64).alias("intraday_returns"),
+                    pl.Series(
+                        "gross_strategy_returns",
+                        accounting.gross_strategy_returns,
+                        dtype=pl.Float64,
+                    ),
+                    pl.Series(
+                        "trade_turnover",
+                        accounting.trade_turnover,
+                        dtype=pl.Float64,
+                    ),
+                    pl.Series(
+                        "transaction_costs",
+                        accounting.transaction_costs,
+                        dtype=pl.Float64,
+                    ),
+                    pl.Series(
+                        "strategy_returns",
+                        accounting.strategy_returns,
+                        dtype=pl.Float64,
+                    ),
+                    pl.Series(
+                        "effective_weight",
+                        accounting.effective_weight,
+                        dtype=pl.Float64,
+                    ),
+                    pl.Series(
+                        "net_exposure",
+                        accounting.net_exposure,
+                        dtype=pl.Float64,
+                    ),
+                    pl.Series(
+                        "gross_exposure",
+                        accounting.gross_exposure,
+                        dtype=pl.Float64,
+                    ),
+                    pl.Series(
+                        "open_pre_trade_returns",
+                        accounting.open_pre_trade_returns,
+                        dtype=pl.Float64,
+                    ),
+                    pl.Series(
+                        "open_exit_returns",
+                        accounting.open_exit_returns,
+                        dtype=pl.Float64,
+                    ),
+                    pl.Series(
+                        "open_post_trade_returns",
+                        accounting.open_post_trade_returns,
+                        dtype=pl.Float64,
+                    ),
+                ]
+            )
+            return self._add_cumulative_returns(
+                portfolio, freeze_post_bankruptcy=freeze_post_bankruptcy
+            )
 
         if _can_use_vectorised_long_only(signals, asset_returns, cost_rate):
             portfolio = _calculate_vectorised_long_only_portfolio(
@@ -2047,6 +3686,181 @@ class Backtester:
         prev_close_2 = close_2.shift(1)
         asset_2_returns = (close_2 - prev_close_2) / prev_close_2
         cost_rate = (self.transaction_cost_bps + self.slippage_bps) / 10_000
+
+        if self.execution_price == "next_open":
+            _validate_positive_finite_price_column(self.data, "Open_1")
+            _validate_positive_finite_price_column(self.data, "Open_2")
+            _validate_positive_finite_price_column(self.data, "Close_1")
+            _validate_positive_finite_price_column(self.data, "Close_2")
+            open_1 = self.data["Open_1"].cast(pl.Float64)
+            open_2 = self.data["Open_2"].cast(pl.Float64)
+            overnight_1_returns = (open_1 - prev_close_1) / prev_close_1
+            overnight_2_returns = (open_2 - prev_close_2) / prev_close_2
+            intraday_1_returns = (close_1 - open_1) / open_1
+            intraday_2_returns = (close_2 - open_2) / open_2
+            raw_signals = signals["signal"].cast(pl.Float64).to_list()
+            raw_pos_changes = signals["position_change"].cast(pl.Float64).to_list()
+            raw_w1 = signals["leg_1_weight"].cast(pl.Float64).to_list()
+            raw_w2 = signals["leg_2_weight"].cast(pl.Float64).to_list()
+            raw_dw1 = signals["leg_1_weight_change"].cast(pl.Float64).to_list()
+            raw_dw2 = signals["leg_2_weight_change"].cast(pl.Float64).to_list()
+            accounting = simulate_pairs_next_open_positions(
+                raw_w1,
+                raw_w2,
+                raw_dw1,
+                raw_dw2,
+                overnight_1_returns.to_list(),
+                overnight_2_returns.to_list(),
+                intraday_1_returns.to_list(),
+                intraday_2_returns.to_list(),
+                cost_rate,
+                close_1_returns=asset_1_returns.to_list(),
+                close_2_returns=asset_2_returns.to_list(),
+                freeze_post_bankruptcy=freeze_post_bankruptcy,
+            )
+            executed_signals = [0.0, *raw_signals[:-1]] if raw_signals else []
+            executed_pos_changes: list[float | None] = (
+                [0.0, *raw_pos_changes[:-1]] if raw_pos_changes else []
+            )
+            executed_w1 = [0.0, *raw_w1[:-1]] if raw_w1 else []
+            executed_w2 = [0.0, *raw_w2[:-1]] if raw_w2 else []
+            executed_dw1: list[float | None] = [0.0, *raw_dw1[:-1]] if raw_dw1 else []
+            executed_dw2: list[float | None] = [0.0, *raw_dw2[:-1]] if raw_dw2 else []
+            seen_initial_pairs = False
+            prev_exec_w1 = 0.0
+            prev_exec_w2 = 0.0
+            for exec_idx in range(1, len(executed_w1)):
+                w1_val = _parse_finite_optional(executed_w1[exec_idx])
+                w2_val = _parse_finite_optional(executed_w2[exec_idx])
+                dw1_val = _parse_finite_optional(executed_dw1[exec_idx])
+                dw2_val = _parse_finite_optional(executed_dw2[exec_idx])
+                has_both_legs = w1_val is not None and w2_val is not None
+                is_init_pairs = not seen_initial_pairs and has_both_legs
+                if is_init_pairs:
+                    seen_initial_pairs = True
+                if has_both_legs and (w1_val != 0.0 or w2_val != 0.0):
+                    missing_leg_chg = (
+                        executed_dw1[exec_idx] is None or executed_dw2[exec_idx] is None
+                    )
+                    zero_init_chg = (dw1_val is None or dw1_val == 0.0) and (
+                        dw2_val is None or dw2_val == 0.0
+                    )
+                    if (is_init_pairs and zero_init_chg) or (
+                        missing_leg_chg and prev_exec_w1 == 0.0 and prev_exec_w2 == 0.0
+                    ):
+                        executed_dw1[exec_idx] = w1_val
+                        executed_dw2[exec_idx] = w2_val
+                        sig_val = _parse_finite_optional(executed_signals[exec_idx])
+                        pos_val = _parse_finite_optional(executed_pos_changes[exec_idx])
+                        if (
+                            sig_val is not None
+                            and sig_val != 0.0
+                            and (pos_val is None or pos_val == 0.0)
+                        ):
+                            executed_pos_changes[exec_idx] = sig_val
+                if has_both_legs:
+                    assert w1_val is not None and w2_val is not None
+                    prev_exec_w1 = w1_val
+                    prev_exec_w2 = w2_val
+                else:
+                    prev_exec_w1 = 0.0
+                    prev_exec_w2 = 0.0
+            pairs_open_columns: list[pl.Expr | pl.Series] = [
+                open_1.alias("Open_1"),
+                open_2.alias("Open_2"),
+                open_1.alias("execution_fill_price_1"),
+                open_2.alias("execution_fill_price_2"),
+                pl.Series("signal", executed_signals, dtype=pl.Float64),
+                pl.Series("position_change", executed_pos_changes, dtype=pl.Float64),
+                pl.Series("leg_1_weight", executed_w1, dtype=pl.Float64),
+                pl.Series("leg_2_weight", executed_w2, dtype=pl.Float64),
+                pl.Series("leg_1_weight_change", executed_dw1, dtype=pl.Float64),
+                pl.Series("leg_2_weight_change", executed_dw2, dtype=pl.Float64),
+                asset_1_returns.cast(pl.Float64).alias("asset_1_returns"),
+                asset_2_returns.cast(pl.Float64).alias("asset_2_returns"),
+                overnight_1_returns.cast(pl.Float64).alias("overnight_1_returns"),
+                overnight_2_returns.cast(pl.Float64).alias("overnight_2_returns"),
+                intraday_1_returns.cast(pl.Float64).alias("intraday_1_returns"),
+                intraday_2_returns.cast(pl.Float64).alias("intraday_2_returns"),
+            ]
+            if "z_score" in signals.columns:
+                pairs_open_columns.append(
+                    pl.col("z_score")
+                    .cast(pl.Float64)
+                    .shift(1)
+                    .alias("decision_z_score")
+                )
+            portfolio = signals.with_columns(pairs_open_columns).with_columns(
+                [
+                    (
+                        pl.col("leg_1_weight") * pl.col("asset_1_returns")
+                        + pl.col("leg_2_weight") * pl.col("asset_2_returns")
+                    ).alias("asset_returns"),
+                    pl.Series(
+                        "gross_strategy_returns",
+                        accounting.gross_strategy_returns,
+                        dtype=pl.Float64,
+                    ),
+                    pl.Series(
+                        "trade_turnover",
+                        accounting.trade_turnover,
+                        dtype=pl.Float64,
+                    ),
+                    pl.Series(
+                        "pair_turnover",
+                        accounting.trade_turnover,
+                        dtype=pl.Float64,
+                    ),
+                    pl.Series(
+                        "transaction_costs",
+                        accounting.transaction_costs,
+                        dtype=pl.Float64,
+                    ),
+                    pl.Series(
+                        "strategy_returns",
+                        accounting.strategy_returns,
+                        dtype=pl.Float64,
+                    ),
+                    pl.Series(
+                        "effective_leg_1_weight",
+                        accounting.effective_leg_1_weight,
+                        dtype=pl.Float64,
+                    ),
+                    pl.Series(
+                        "effective_leg_2_weight",
+                        accounting.effective_leg_2_weight,
+                        dtype=pl.Float64,
+                    ),
+                    pl.Series(
+                        "net_exposure",
+                        accounting.net_exposure,
+                        dtype=pl.Float64,
+                    ),
+                    pl.Series(
+                        "gross_exposure",
+                        accounting.gross_exposure,
+                        dtype=pl.Float64,
+                    ),
+                    pl.Series(
+                        "open_pre_trade_returns",
+                        accounting.open_pre_trade_returns,
+                        dtype=pl.Float64,
+                    ),
+                    pl.Series(
+                        "open_exit_returns",
+                        accounting.open_exit_returns,
+                        dtype=pl.Float64,
+                    ),
+                    pl.Series(
+                        "open_post_trade_returns",
+                        accounting.open_post_trade_returns,
+                        dtype=pl.Float64,
+                    ),
+                ]
+            )
+            return self._add_cumulative_returns(
+                portfolio, freeze_post_bankruptcy=freeze_post_bankruptcy
+            )
 
         accounting = simulate_pairs_positions(
             signals["leg_1_weight"].cast(pl.Float64).to_list(),
@@ -2165,15 +3979,19 @@ class Backtester:
         if self.results is None or self.results.is_empty():
             return None
 
-        total_return = (
-            float(self.results["cumulative_returns"].cast(pl.Float64).tail(1).item())
-            - 1
-        )
+        raw_cum = self.results["cumulative_returns"].cast(pl.Float64)
+        raw_gross_cum = self.results["gross_cumulative_returns"].cast(pl.Float64)
+        has_bankruptcy = (raw_cum <= 0.0).fill_null(False).any()
+        last_cum = raw_cum.tail(1).item()
+        if has_bankruptcy:
+            total_return = -1.0
+        elif last_cum is None:
+            total_return = float("nan")
+        else:
+            total_return = float(last_cum) - 1.0
+        last_gross_cum = raw_gross_cum.tail(1).item()
         gross_total_return = (
-            float(
-                self.results["gross_cumulative_returns"].cast(pl.Float64).tail(1).item()
-            )
-            - 1
+            float("nan") if last_gross_cum is None else float(last_gross_cum) - 1.0
         )
         prior_alive = self.results.select(_prior_alive_expr().alias("_prior_alive"))[
             "_prior_alive"
@@ -2212,7 +4030,10 @@ class Backtester:
         equity_curve = self.results["equity_curve"].cast(pl.Float64)
         running_peak = equity_curve.cum_max().clip(lower_bound=self.initial_capital)
         drawdowns = equity_curve / running_peak - 1
-        max_drawdown = cast(float, drawdowns.cast(pl.Float64).min())
+        raw_max_drawdown = drawdowns.cast(pl.Float64).min()
+        max_drawdown = (
+            0.0 if raw_max_drawdown is None else float(cast(float, raw_max_drawdown))
+        )
         max_drawdown_duration = _calculate_max_drawdown_duration(
             drawdowns.cast(pl.Float64)
         )
@@ -2277,23 +4098,32 @@ class Backtester:
         self,
         risk_free_return_rate_annual: float = 0.0,
         include_initial_period: bool = False,
+        *,
+        optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
+        include_trade_events: bool = False,
     ) -> dict[str, float] | None:
-        """Calculate lightweight ranking metrics (Total Return and Sharpe Ratio).
+        """Calculate lightweight ranking metrics for candidate optimisation.
 
-        Skips drawdown duration, Sortino, Calmar, turnover, and exposure
-        aggregations so grid-search candidate scoring matches
-        ``get_performance_metrics`` on ``Total Return`` and ``Sharpe Ratio``
-        (including bankruptcy invalidation) with minimal overhead.
+        Matches ``get_performance_metrics`` on ``Total Return``,
+        ``Sharpe Ratio``, ``Sortino Ratio``, ``Calmar Ratio``, and optionally
+        ``Trade Events`` (including bankruptcy invalidation) with minimal
+        overhead.
 
         Args:
             risk_free_return_rate_annual: Annualised risk-free return rate.
             include_initial_period: Whether row 0 represents a full return
                 period rather than a cold-start row.
+            optimisation_metric: Primary objective metric name to compute.
+            include_trade_events: Whether to compute and include
+                ``Trade Events`` over alive bars.
 
         Returns:
-            A dictionary with ``Total Return`` and ``Sharpe Ratio``, or None
-            if the backtest has not been run yet or produced empty results.
+            A dictionary with ``Total Return``, ``Sharpe Ratio``, the
+            requested ``optimisation_metric`` when distinct, and
+            ``Trade Events`` when requested, or None if the backtest has not
+            been run yet or produced empty results.
         """
+        validate_optimisation_options(optimisation_metric)
         if self.results is None or self.results.is_empty():
             return None
 
@@ -2311,11 +4141,24 @@ class Backtester:
             .to_numpy()
             .astype(np.float64, copy=False)
         )
+        trade_events: float | None = None
+        if include_trade_events:
+            prior_alive = self.results.select(
+                _prior_alive_expr().alias("_prior_alive")
+            )["_prior_alive"]
+            alive_results = (
+                self.results if prior_alive.all() else self.results.filter(prior_alive)
+            )
+            trade_events = float(
+                alive_results.filter(pl.col("trade_turnover") > 0).height
+            )
         return score_optimisation_returns(
             strategy_returns,
             cumulative_returns=cumulative_returns,
             risk_free_return_rate_annual=risk_free_return_rate_annual,
             include_initial_period=include_initial_period,
+            optimisation_metric=optimisation_metric,
+            trade_events=trade_events,
         )
 
     def build_strategy_record(
@@ -2362,6 +4205,8 @@ class Backtester:
             strategy_params["transaction_cost_bps"] = self.transaction_cost_bps
         if self.slippage_bps != DEFAULT_SLIPPAGE_BPS:
             strategy_params["slippage_bps"] = self.slippage_bps
+        if self.execution_price != DEFAULT_EXECUTION_PRICE:
+            strategy_params["execution_price"] = self.execution_price
         if extra_parameters is not None:
             strategy_params.update(copy.deepcopy(extra_parameters))
         strategy_name = self.strategy.__class__.__name__

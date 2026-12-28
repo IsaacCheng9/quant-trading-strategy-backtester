@@ -28,6 +28,9 @@ class _FakeStreamlitHarness:
         initial_capital: float = DEFAULT_INITIAL_CAPITAL,
         transaction_cost_bps: float = DEFAULT_TRANSACTION_COST_BPS,
         slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+        execution_price_label: str = "Close",
+        optimisation_metric: str = "Sharpe Ratio",
+        min_trades: int = 0,
         text_inputs: dict[str, str] | None = None,
     ) -> None:
         self.strategy_type = strategy_type
@@ -38,6 +41,9 @@ class _FakeStreamlitHarness:
         self.initial_capital = initial_capital
         self.transaction_cost_bps = transaction_cost_bps
         self.slippage_bps = slippage_bps
+        self.execution_price_label = execution_price_label
+        self.optimisation_metric = optimisation_metric
+        self.min_trades = min_trades
         self.text_inputs = text_inputs or {}
         self.in_form = False
         self.form_keys: list[str] = []
@@ -64,10 +70,20 @@ class _FakeStreamlitHarness:
         else:
             self.outside_widgets.append(label)
 
-    def selectbox(self, label: str, options: list[str], index: int = 0) -> str:
+    def selectbox(
+        self, label: str, options: list[str], index: int = 0, **_kwargs: Any
+    ) -> str:
         self._record(label)
-        assert self.strategy_type in options
-        return self.strategy_type
+        if label == "Strategy Type":
+            assert self.strategy_type in options
+            return self.strategy_type
+        if label == "Execution Price":
+            assert self.execution_price_label in options
+            return self.execution_price_label
+        if label == "Optimisation Metric":
+            assert self.optimisation_metric in options
+            return self.optimisation_metric
+        return options[index]
 
     def checkbox(self, label: str, **kwargs: Any) -> bool:
         self._record(label)
@@ -96,7 +112,7 @@ class _FakeStreamlitHarness:
     def subheader(self, label: str) -> None:
         self._record(label)
 
-    def number_input(self, label: str, **kwargs: Any) -> float:
+    def number_input(self, label: str, **kwargs: Any) -> int | float:
         self._record(label)
         self.number_input_defaults[label] = float(kwargs["value"])
         if label == "Initial Capital ($)":
@@ -105,6 +121,8 @@ class _FakeStreamlitHarness:
             return self.transaction_cost_bps
         if label == "Slippage (bps)":
             return self.slippage_bps
+        if label == "Minimum Trades":
+            return self.min_trades
         raise AssertionError(f"Unexpected number_input: {label}")
 
     def form_submit_button(self, label: str) -> bool:
@@ -146,6 +164,7 @@ def test_get_sidebar_inputs_separates_dynamic_controls_and_form_fields(
         "Initial Capital ($)",
         "Transaction Cost (bps)",
         "Slippage (bps)",
+        "Execution Price",
         "Benchmark Ticker",
         "Run Backtest",
     ]
@@ -160,6 +179,9 @@ def test_get_sidebar_inputs_separates_dynamic_controls_and_form_fields(
     assert config.initial_capital == 250_000.0
     assert config.transaction_cost_bps == 12.5
     assert config.slippage_bps == 4.0
+    assert config.execution_price == "close"
+    assert config.optimisation_metric == "Sharpe Ratio"
+    assert config.min_trades == 0
 
 
 def test_get_sidebar_inputs_forces_walk_forward_false_when_auto_selecting(
@@ -356,3 +378,77 @@ def test_get_sidebar_inputs_normalises_benchmark_ticker_and_blank_fallback(
     monkeypatch.setattr(streamlit_ui, "st", blank_harness)
     blank_config, _ = streamlit_ui.get_sidebar_inputs()
     assert blank_config.benchmark_ticker == "SPY"
+
+
+def test_get_sidebar_inputs_exposes_execution_price_metric_and_min_trades(
+    monkeypatch,
+) -> None:
+    """Verify execution price, optimisation metric, and min_trades visibility."""
+    opt_harness = _FakeStreamlitHarness(
+        strategy_type="Mean Reversion",
+        auto_select_tickers=False,
+        optimise=True,
+        execution_price_label="Next Open",
+        optimisation_metric="Calmar Ratio",
+        min_trades=5,
+    )
+    monkeypatch.setattr(streamlit_ui, "st", opt_harness)
+    opt_config, _ = streamlit_ui.get_sidebar_inputs()
+
+    assert "Optimisation Metric" in opt_harness.inside_widgets
+    assert "Minimum Trades" in opt_harness.inside_widgets
+    assert "Execution Price" in opt_harness.inside_widgets
+    assert opt_config.execution_price == "next_open"
+    assert opt_config.optimisation_metric == "Calmar Ratio"
+    assert opt_config.min_trades == 5
+
+    # Auto-select without parameter optimisation shows metric but not min_trades.
+    auto_harness = _FakeStreamlitHarness(
+        strategy_type="Buy and Hold",
+        auto_select_tickers=True,
+        optimise=False,
+        execution_price_label="Close",
+        optimisation_metric="Total Return",
+    )
+    monkeypatch.setattr(streamlit_ui, "st", auto_harness)
+    auto_config, _ = streamlit_ui.get_sidebar_inputs()
+
+    assert "Optimisation Metric" in auto_harness.inside_widgets
+    assert "Minimum Trades" not in auto_harness.inside_widgets
+    assert auto_config.execution_price == "close"
+    assert auto_config.optimisation_metric == "Total Return"
+    assert auto_config.min_trades == 0
+
+
+def test_apptest_sidebar_execution_price_and_optimisation_controls() -> None:
+    """Verify AppTest sidebar form preserves execution price, metric, and min_trades."""
+    app_test = AppTest.from_function(_render_sidebar_for_apptest).run()
+    app_test.sidebar.selectbox[0].select("Mean Reversion").run()
+    # Enable "Optimise Strategy Parameters" checkbox (second checkbox outside form).
+    opt_checkbox = next(
+        cb
+        for cb in app_test.sidebar.checkbox
+        if cb.label == "Optimise Strategy Parameters"
+    )
+    opt_checkbox.set_value(True).run()
+
+    metric_box = next(
+        sb for sb in app_test.sidebar.selectbox if sb.label == "Optimisation Metric"
+    )
+    exec_box = next(
+        sb for sb in app_test.sidebar.selectbox if sb.label == "Execution Price"
+    )
+    min_trades_input = next(
+        ni for ni in app_test.sidebar.number_input if ni.label == "Minimum Trades"
+    )
+
+    metric_box.select("Sortino Ratio")
+    exec_box.select("Next Open")
+    min_trades_input.set_value(3)
+    app_test.sidebar.button[0].click().run()
+
+    last_config = app_test.session_state["last_config"]
+    assert app_test.session_state["last_submitted"] is True
+    assert last_config.execution_price == "next_open"
+    assert last_config.optimisation_metric == "Sortino Ratio"
+    assert last_config.min_trades == 3

@@ -10,7 +10,10 @@ import plotly.graph_objects as go
 import polars as pl
 import streamlit as st
 
-from quant_trading_strategy_backtester.backtester import build_trade_ledger
+from quant_trading_strategy_backtester.backtester import (
+    OPTIMISATION_METRICS,
+    build_trade_ledger,
+)
 
 _PARAM_LABELS: dict[str, str] = {
     "short_window": "Short Window",
@@ -20,7 +23,7 @@ _PARAM_LABELS: dict[str, str] = {
     "entry_z_score": "Entry Z-Score",
     "exit_z_score": "Exit Z-Score",
 }
-_HEATMAP_METRIC_KEYS = frozenset({"Total Return", "Sharpe Ratio"})
+_HEATMAP_METRIC_KEYS = frozenset(OPTIMISATION_METRICS)
 
 
 def _format_metric(value: float, format_spec: str) -> str:
