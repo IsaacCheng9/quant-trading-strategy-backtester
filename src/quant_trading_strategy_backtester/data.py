@@ -349,11 +349,6 @@ def _select_price_series(
     return data[matches[0]]
 
 
-def _select_close_series(data: pd.DataFrame, ticker: str) -> pd.Series:
-    """Select a ticker's close series from either yfinance MultiIndex layout."""
-    return _select_price_series(data, ticker, "Close")
-
-
 def _empty_two_ticker_data(*, include_open: bool = False) -> pl.DataFrame:
     """Return the empty schema expected by pairs-trading callers."""
     if include_open:
