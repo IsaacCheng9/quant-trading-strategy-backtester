@@ -5285,9 +5285,13 @@ def test_next_open_two_row_truncated_warmup_single_and_pairs_no_crash() -> None:
     )
     guarded_metrics = bt_null_guard.get_performance_metrics()
     assert guarded_metrics is not None
-    assert guarded_metrics["Total Return"] == pytest.approx(0.0)
-    assert guarded_metrics["Gross Total Return"] == pytest.approx(0.0)
+    assert math.isnan(guarded_metrics["Total Return"])
+    assert math.isnan(guarded_metrics["Gross Total Return"])
     assert guarded_metrics["Max Drawdown"] == pytest.approx(0.0)
+    guarded_opt = bt_null_guard.get_optimisation_metrics()
+    assert guarded_opt is not None
+    assert math.isnan(guarded_opt["Total Return"])
+    assert math.isnan(guarded_opt["Sharpe Ratio"])
 
 
 def test_next_open_overnight_and_open_cost_bankruptcy_branches() -> None:
@@ -5408,3 +5412,323 @@ def test_next_open_overnight_and_open_cost_bankruptcy_branches() -> None:
     assert stats_flip_cost["Win Rate"] == pytest.approx(0.0)
     assert stats_flip_cost["Average Loss"] == pytest.approx(-1.0)
     assert stats_flip_cost["Median Holding Period (Bars)"] == pytest.approx(1.0)
+
+
+def test_next_open_unchanged_close_zero_fp_noise_and_metric_eps_parity() -> None:
+    """Verify unchanged closes yield 0.0 return and NaN Sortino/Calmar."""
+    dates = [datetime.date(2024, 6, d) for d in range(1, 5)]
+    df_split = pl.DataFrame(
+        {
+            "Date": dates,
+            "Open": [100.0, 100.0, 90.34, 100.0],
+            "Close": [100.0, 100.0, 100.0, 101.0],
+        }
+    )
+    df_flat = pl.DataFrame(
+        {
+            "Date": dates,
+            "Open": [100.0, 100.0, 100.0, 100.0],
+            "Close": [100.0, 100.0, 100.0, 101.0],
+        }
+    )
+
+    for df in (df_split, df_flat):
+        bt = Backtester(
+            df,
+            BuyAndHoldStrategy({}),
+            transaction_cost_bps=0.0,
+            slippage_bps=0.0,
+            execution_price="next_open",
+        )
+        res = bt.run()
+        assert res["gross_strategy_returns"][2] == 0.0
+        assert res["strategy_returns"][2] == 0.0
+        full = bt.get_performance_metrics()
+        assert full is not None
+        assert math.isnan(full["Sortino Ratio"])
+        assert math.isnan(full["Calmar Ratio"])
+        for metric in ("Sortino Ratio", "Calmar Ratio"):
+            opt = bt.get_optimisation_metrics(optimisation_metric=metric)
+            assert opt is not None
+            assert math.isnan(opt[metric])
+
+    # Pairs equivalent with non-trivial Open gap on an unchanged Close bar.
+    pair_df = pl.DataFrame(
+        {
+            "Date": dates,
+            "Open_1": [100.0, 100.0, 90.34, 100.0],
+            "Close_1": [100.0, 100.0, 100.0, 102.0],
+            "Open_2": [100.0, 100.0, 107.13, 100.0],
+            "Close_2": [100.0, 100.0, 100.0, 100.0],
+        }
+    )
+
+    class ConstantPairsEntryStrategy(BaseStrategy):
+        def __init__(self, params: dict[str, Any]) -> None:
+            super().__init__(params)
+
+        def generate_signals(self, data: pl.DataFrame) -> pl.DataFrame:
+            n = data.height
+            return data.select(
+                [pl.col("Date"), pl.col("Close_1"), pl.col("Close_2")]
+            ).with_columns(
+                [
+                    pl.Series("signal", [1.0] * n, dtype=pl.Float64),
+                    pl.Series(
+                        "position_change", [1.0, *([0.0] * (n - 1))], dtype=pl.Float64
+                    ),
+                    pl.Series("leg_1_weight", [0.5] * n, dtype=pl.Float64),
+                    pl.Series("leg_2_weight", [-0.5] * n, dtype=pl.Float64),
+                    pl.Series(
+                        "leg_1_weight_change",
+                        [0.5, *([0.0] * (n - 1))],
+                        dtype=pl.Float64,
+                    ),
+                    pl.Series(
+                        "leg_2_weight_change",
+                        [-0.5, *([0.0] * (n - 1))],
+                        dtype=pl.Float64,
+                    ),
+                ]
+            )
+
+    p_bt = Backtester(
+        pair_df,
+        ConstantPairsEntryStrategy({}),
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        execution_price="next_open",
+    )
+    p_res = p_bt.run()
+    assert p_res["gross_strategy_returns"][2] == 0.0
+    assert p_res["strategy_returns"][2] == 0.0
+    p_full = p_bt.get_performance_metrics()
+    assert p_full is not None
+    assert math.isnan(p_full["Sortino Ratio"])
+    assert math.isnan(p_full["Calmar Ratio"])
+    for metric in ("Sortino Ratio", "Calmar Ratio"):
+        p_opt = p_bt.get_optimisation_metrics(optimisation_metric=metric)
+        assert p_opt is not None
+        assert math.isnan(p_opt[metric])
+
+    # Microscopic negative dust below 1e-12 is treated as zero denominator.
+    dust_returns = np.array([0.0, 0.0, -1.11e-16, 0.01], dtype=np.float64)
+    dust_sortino = score_optimisation_returns(
+        dust_returns, optimisation_metric="Sortino Ratio"
+    )
+    dust_calmar = score_optimisation_returns(
+        dust_returns, optimisation_metric="Calmar Ratio"
+    )
+    assert math.isnan(dust_sortino["Sortino Ratio"])
+    assert math.isnan(dust_calmar["Calmar Ratio"])
+
+
+def test_next_open_first_warmup_position_charges_costs_turnover_and_ledger() -> None:
+    """Verify first warm-up entry incurs costs, turnover, and ledger fill."""
+    dates = [datetime.date(2024, 7, d) for d in range(1, 4)]
+    single_df = pl.DataFrame(
+        {
+            "Date": dates,
+            "Open": [90.0, 100.0, 100.0],
+            "Close": [90.0, 100.0, 110.0],
+        }
+    )
+
+    class RollingMeanDiffStrategy(BaseStrategy):
+        def __init__(self, params: dict[str, Any]) -> None:
+            super().__init__(params)
+
+        def generate_signals(self, data: pl.DataFrame) -> pl.DataFrame:
+            signal = (
+                (pl.col("Close") > pl.col("Close").rolling_mean(2))
+                .cast(pl.Float64)
+                .alias("signal")
+            )
+            return (
+                data.select([pl.col("Date"), pl.col("Close")])
+                .with_columns(signal)
+                .with_columns(pl.col("signal").diff().alias("position_change"))
+            )
+
+    bt = Backtester(
+        single_df,
+        RollingMeanDiffStrategy({}),
+        initial_capital=10_000.0,
+        transaction_cost_bps=100.0,
+        slippage_bps=0.0,
+        execution_price="next_open",
+    )
+    res = bt.run()
+    metrics = bt.get_performance_metrics()
+    assert metrics is not None
+    expected_return = (1.0 - 0.01) * (110.0 / 100.0) - 1.0
+    assert metrics["Total Return"] == pytest.approx(expected_return)
+    assert res["trade_turnover"][2] == pytest.approx(1.0)
+    assert res["position_change"][2] == pytest.approx(1.0)
+    assert res["transaction_costs"][2] == pytest.approx(0.10 - expected_return)
+    ledger = build_trade_ledger(res)
+    assert ledger.height == 1
+    assert ledger["Date"][0] == dates[2]
+    assert ledger["Action"][0] == "Enter Long"
+    assert ledger["Previous Signal"][0] == pytest.approx(0.0)
+    assert ledger["Signal"][0] == pytest.approx(1.0)
+    assert ledger["Position Change"][0] == pytest.approx(1.0)
+    assert ledger["Turnover"][0] == pytest.approx(1.0)
+
+    # Pairs warm-up diff() strategy also charges entry cost and records ledger.
+    pair_df = pl.DataFrame(
+        {
+            "Date": dates,
+            "Open_1": [90.0, 100.0, 100.0],
+            "Close_1": [90.0, 100.0, 110.0],
+            "Open_2": [100.0, 100.0, 100.0],
+            "Close_2": [100.0, 100.0, 100.0],
+        }
+    )
+
+    class RollingMeanDiffPairsStrategy(BaseStrategy):
+        def __init__(self, params: dict[str, Any]) -> None:
+            super().__init__(params)
+
+        def generate_signals(self, data: pl.DataFrame) -> pl.DataFrame:
+            signal = (
+                (pl.col("Close_1") > pl.col("Close_1").rolling_mean(2))
+                .cast(pl.Float64)
+                .alias("signal")
+            )
+            return (
+                data.select([pl.col("Date"), pl.col("Close_1"), pl.col("Close_2")])
+                .with_columns(signal)
+                .with_columns(
+                    [
+                        (pl.col("signal") * 0.5).alias("leg_1_weight"),
+                        (pl.col("signal") * -0.5).alias("leg_2_weight"),
+                    ]
+                )
+                .with_columns(
+                    [
+                        pl.col("signal").diff().alias("position_change"),
+                        pl.col("leg_1_weight").diff().alias("leg_1_weight_change"),
+                        pl.col("leg_2_weight").diff().alias("leg_2_weight_change"),
+                    ]
+                )
+            )
+
+    p_bt = Backtester(
+        pair_df,
+        RollingMeanDiffPairsStrategy({}),
+        initial_capital=10_000.0,
+        transaction_cost_bps=100.0,
+        slippage_bps=0.0,
+        execution_price="next_open",
+    )
+    p_res = p_bt.run()
+    p_metrics = p_bt.get_performance_metrics()
+    assert p_metrics is not None
+    expected_pair_ret = (1.0 - 0.01) * 1.05 - 1.0
+    assert p_metrics["Total Return"] == pytest.approx(expected_pair_ret)
+    assert p_res["trade_turnover"][2] == pytest.approx(1.0)
+    assert p_res["position_change"][2] == pytest.approx(1.0)
+    assert p_res["leg_1_weight_change"][2] == pytest.approx(0.5)
+    assert p_res["leg_2_weight_change"][2] == pytest.approx(-0.5)
+    p_ledger = build_trade_ledger(p_res)
+    assert p_ledger.height == 1
+    assert p_ledger["Date"][0] == dates[2]
+    assert p_ledger["Action"][0] == "Enter Long"
+    assert p_ledger["Turnover"][0] == pytest.approx(1.0)
+
+
+def test_close_mode_two_row_terminal_null_metrics_parity() -> None:
+    """Verify full and optimisation metrics agree on 2-row terminal nulls."""
+    dates = [datetime.date(2024, 8, 1), datetime.date(2024, 8, 2)]
+    df = pl.DataFrame({"Date": dates, "Close": [90.0, 100.0]})
+
+    class TwoRowCloseNullStrategy(BaseStrategy):
+        def __init__(self, params: dict[str, Any]) -> None:
+            super().__init__(params)
+
+        def generate_signals(self, data: pl.DataFrame) -> pl.DataFrame:
+            return data.select([pl.col("Date"), pl.col("Close")]).with_columns(
+                [
+                    pl.Series("signal", [None, 1.0], dtype=pl.Float64),
+                    pl.Series("position_change", [None, None], dtype=pl.Float64),
+                ]
+            )
+
+    bt = Backtester(df, TwoRowCloseNullStrategy({}), execution_price="close")
+    bt.run()
+    full = bt.get_performance_metrics()
+    assert full is not None
+    assert math.isnan(full["Total Return"])
+    assert math.isnan(full["Sharpe Ratio"])
+    assert math.isnan(full["Sortino Ratio"])
+    assert math.isnan(full["Calmar Ratio"])
+
+    for metric in OPTIMISATION_METRICS:
+        opt = bt.get_optimisation_metrics(optimisation_metric=metric)
+        assert opt is not None
+        assert math.isnan(opt["Total Return"])
+        assert math.isnan(opt["Sharpe Ratio"])
+        assert math.isnan(opt[metric])
+
+
+def test_next_open_unfrozen_recovery_and_pairs_flip_exit_cost_bankruptcy() -> None:
+    """Cover unfrozen recovery and pairs flip-exit cost bankruptcy."""
+    # 1. Unfrozen single-asset open-cost bankruptcy recovery (100% entry fee).
+    single_cost_unfrozen = simulate_single_asset_next_open_positions(
+        signals=[1.0, 1.0, 1.0],
+        position_changes=[1.0, 0.0, 0.0],
+        overnight_returns=[None, 0.0, 0.10],
+        intraday_returns=[0.0, 0.10, 0.10],
+        cost_rate=1.0,
+        freeze_post_bankruptcy=False,
+    )
+    assert single_cost_unfrozen.strategy_returns[1] == pytest.approx(-1.0)
+    assert single_cost_unfrozen.effective_weight[1] == 0.0
+    assert single_cost_unfrozen.open_post_trade_returns is not None
+    assert single_cost_unfrozen.open_post_trade_returns[1] == pytest.approx(-1.0)
+    assert single_cost_unfrozen.strategy_returns[2] == pytest.approx(0.21)
+    assert single_cost_unfrozen.effective_weight[2] == pytest.approx(1.0)
+
+    # 2. Unfrozen pairs overnight bankruptcy recovery (200% adverse overnight).
+    pairs_on_unfrozen = simulate_pairs_next_open_positions(
+        leg_1_weights=[0.5, 0.5, 0.5, 0.5],
+        leg_2_weights=[-0.5, -0.5, -0.5, -0.5],
+        leg_1_weight_changes=[0.5, 0.0, 0.0, 0.0],
+        leg_2_weight_changes=[-0.5, 0.0, 0.0, 0.0],
+        overnight_1_returns=[None, 0.0, 0.0, 0.20],
+        overnight_2_returns=[None, 0.0, 2.0, 0.0],
+        intraday_1_returns=[0.0, 0.0, 0.0, 0.0],
+        intraday_2_returns=[0.0, 0.0, 0.0, 0.0],
+        cost_rate=0.0,
+        freeze_post_bankruptcy=False,
+    )
+    assert pairs_on_unfrozen.strategy_returns[2] == pytest.approx(-1.0)
+    assert pairs_on_unfrozen.effective_leg_1_weight[2] == 0.0
+    assert pairs_on_unfrozen.effective_leg_2_weight[2] == 0.0
+    assert pairs_on_unfrozen.open_exit_returns is not None
+    assert pairs_on_unfrozen.open_exit_returns[2] == pytest.approx(-1.0)
+    assert pairs_on_unfrozen.strategy_returns[3] == pytest.approx(0.10)
+    assert pairs_on_unfrozen.effective_leg_1_weight[3] == pytest.approx(0.6 / 1.1)
+    assert pairs_on_unfrozen.effective_leg_2_weight[3] == pytest.approx(-0.5 / 1.1)
+
+    # 3. Pairs flip-exit cost bankruptcy (198% adverse overnight + flip fee).
+    pairs_flip_exit_wipeout = simulate_pairs_next_open_positions(
+        leg_1_weights=[0.5, -0.5, -0.5],
+        leg_2_weights=[-0.5, 0.5, 0.5],
+        leg_1_weight_changes=[0.5, -1.0, 0.0],
+        leg_2_weight_changes=[-0.5, 1.0, 0.0],
+        overnight_1_returns=[None, 0.0, 0.0],
+        overnight_2_returns=[None, 0.0, 1.98],
+        intraday_1_returns=[0.0, 0.0, 0.0],
+        intraday_2_returns=[0.0, 0.0, 0.0],
+        cost_rate=0.01,
+    )
+    assert pairs_flip_exit_wipeout.open_pre_trade_returns is not None
+    assert pairs_flip_exit_wipeout.open_exit_returns is not None
+    assert pairs_flip_exit_wipeout.open_post_trade_returns is not None
+    assert pairs_flip_exit_wipeout.open_pre_trade_returns[2] == pytest.approx(-0.99)
+    assert pairs_flip_exit_wipeout.open_exit_returns[2] == pytest.approx(-1.0)
+    assert pairs_flip_exit_wipeout.open_post_trade_returns[2] == pytest.approx(-1.0)
+    assert pairs_flip_exit_wipeout.effective_leg_1_weight[2] == 0.0
+    assert pairs_flip_exit_wipeout.effective_leg_2_weight[2] == 0.0

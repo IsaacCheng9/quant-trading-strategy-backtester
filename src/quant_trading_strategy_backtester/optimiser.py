@@ -993,15 +993,18 @@ def _gather_non_contiguous_validation_results(
             None,
         )
         if first_dead_pos is not None:
-            # Carry the omitted wipeout bar's return, cost, and turnover
-            # attribution onto the first gathered post-bankruptcy row while
-            # keeping its frozen zero exposures and positions intact.
+            # Carry the omitted wipeout bar's return, cost, turnover,
+            # open-phase return, and signal attribution onto the first
+            # gathered post-bankruptcy row while keeping exposures frozen.
             attribution_cols = (
                 "gross_strategy_returns",
                 "transaction_costs",
                 "strategy_returns",
                 "trade_turnover",
                 "pair_turnover",
+                "open_pre_trade_returns",
+                "open_exit_returns",
+                "open_post_trade_returns",
             )
             updates: list[pl.Series] = []
             for col in attribution_cols:
@@ -1019,6 +1022,22 @@ def _gather_non_contiguous_validation_results(
                     "_omitted_bankruptcy_attribution",
                     omitted_flags,
                     dtype=pl.Boolean,
+                )
+            )
+            omitted_signals: list[float | None] = [None] * gathered.height
+            if "signal" in contiguous_frozen.columns:
+                raw_omitted_signal = contiguous_frozen["signal"].cast(pl.Float64)[
+                    first_dead_rel_idx
+                ]
+                if raw_omitted_signal is not None and math.isfinite(
+                    float(raw_omitted_signal)
+                ):
+                    omitted_signals[first_dead_pos] = float(raw_omitted_signal)
+            updates.append(
+                pl.Series(
+                    "_omitted_bankruptcy_signal",
+                    omitted_signals,
+                    dtype=pl.Float64,
                 )
             )
             gathered = gathered.with_columns(updates)
@@ -1405,6 +1424,12 @@ def _reconcile_fold_transition(
                 validation_results["intraday_1_returns"].cast(pl.Float64).to_list(),
                 validation_results["intraday_2_returns"].cast(pl.Float64).to_list(),
                 cost_rate,
+                close_1_returns=(
+                    validation_results["asset_1_returns"].cast(pl.Float64).to_list()
+                ),
+                close_2_returns=(
+                    validation_results["asset_2_returns"].cast(pl.Float64).to_list()
+                ),
                 initial_effective_weights=(
                     prior_position.effective_leg_1_weight,
                     prior_position.effective_leg_2_weight,
@@ -1583,6 +1608,9 @@ def _reconcile_fold_transition(
             validation_results["overnight_returns"].cast(pl.Float64).to_list(),
             validation_results["intraday_returns"].cast(pl.Float64).to_list(),
             cost_rate,
+            close_returns=(
+                validation_results["asset_returns"].cast(pl.Float64).to_list()
+            ),
             initial_effective_weight=prior_effective_weight,
             signals_already_shifted=True,
             freeze_post_bankruptcy=False,
@@ -3157,8 +3185,9 @@ def optimise_pairs_trading_tickers(
             and batch_data is not None
             and not batch_data.is_empty()
             and not any(
-                _batch_open_column_name(ticker.strip().upper()) in batch_data.columns
-                for ticker in unique_tickers
+                _batch_open_column_name(t1.strip().upper()) in batch_data.columns
+                and _batch_open_column_name(t2.strip().upper()) in batch_data.columns
+                for t1, t2 in ticker_pairs
             )
         ):
             raise ValueError(
@@ -3440,6 +3469,15 @@ def stitch_walk_forward_oos_results(
             if "_omitted_bankruptcy_attribution" in frame.columns
             else frame.with_columns(
                 pl.lit(False).alias("_omitted_bankruptcy_attribution")
+            )
+            for frame in oos_frames
+        ]
+    if any("_omitted_bankruptcy_signal" in frame.columns for frame in oos_frames):
+        oos_frames = [
+            frame
+            if "_omitted_bankruptcy_signal" in frame.columns
+            else frame.with_columns(
+                pl.lit(None, dtype=pl.Float64).alias("_omitted_bankruptcy_signal")
             )
             for frame in oos_frames
         ]

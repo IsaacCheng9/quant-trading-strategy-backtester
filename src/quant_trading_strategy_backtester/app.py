@@ -1643,10 +1643,16 @@ def prepare_single_ticker_strategy_with_optimisation(
             cutoff_callback(cutoff_date)
 
     # Optimise ticker selection.
+    # For next-open execution with optimise=True (non-Buy-and-Hold), screen
+    # tickers on close-price batch data without rejecting candidates on
+    # close-only trade counts, then re-optimise the selected ticker under
+    # next_open execution once Open prices are loaded.
     single_extra: dict[str, Any] = {}
     if optimisation_metric != DEFAULT_OPTIMISATION_METRIC:
         single_extra["optimisation_metric"] = optimisation_metric
-    if min_trades != 0:
+    if min_trades != 0 and not (
+        include_open and optimise and strategy_type != "Buy and Hold"
+    ):
         single_extra["min_trades"] = min_trades
     with _streamlit_progress() as progress_callback:
         best_ticker = optimise_single_ticker_strategy_ticker(

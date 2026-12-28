@@ -8211,3 +8211,317 @@ def test_next_open_keyword_only_include_open_custom_loaders(
     assert best_params == {"window": 10, "entry_z_score": 1.0, "exit_z_score": 0.2}
     assert math.isfinite(best_metrics["Total Return"])
     assert pair_calls == [("AAA", "BBB", True)]
+
+
+def test_omitted_next_open_bankruptcy_preserves_flip_attribution_and_stitch() -> None:
+    """Verify omitted bankruptcy preserves open-phase flip attribution."""
+    params = {"window": 2, "std_dev": 0.5}
+    dates = [datetime.date(2024, 7, d) for d in range(1, 7)]
+    df = pl.DataFrame(
+        {
+            "Date": dates,
+            "Open": [100.0, 90.0, 100.0, 110.0, 250.0, 250.0],
+            "Close": [100.0, 90.0, 110.0, 240.0, 250.0, 250.0],
+        }
+    )
+
+    contig_res, contig_metrics = evaluate_validation_period(
+        df,
+        df[1:],
+        "Mean Reversion",
+        params,
+        "SYN",
+        initial_capital=10_000.0,
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        execution_price="next_open",
+    )
+    sparse_res, sparse_metrics = evaluate_validation_period(
+        df,
+        df[[1, 2, 4, 5]],
+        "Mean Reversion",
+        params,
+        "SYN",
+        initial_capital=10_000.0,
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        execution_price="next_open",
+    )
+    assert contig_metrics["Total Return"] == pytest.approx(-1.0)
+    assert sparse_metrics["Total Return"] == pytest.approx(-1.0)
+
+    contig_stats = calculate_round_trip_trade_analytics(
+        contig_res, initial_capital=10_000.0
+    )
+    sparse_stats = calculate_round_trip_trade_analytics(
+        sparse_res, initial_capital=10_000.0
+    )
+    for stats in (contig_stats, sparse_stats):
+        assert stats["Closed Trades"] == 2.0
+        assert stats["Win Rate"] == pytest.approx(0.5)
+        assert stats["Average Win"] == pytest.approx(0.10)
+        assert stats["Average Loss"] == pytest.approx(-1.0)
+
+    # Ledger still suppresses fabricated fills on the omitted-bankruptcy row.
+    sparse_ledger = build_trade_ledger(sparse_res)
+    assert sparse_ledger["Date"].to_list() == [dates[2]]
+    assert sparse_ledger["Action"].to_list() == ["Enter Long"]
+
+    # Stitching a fold with _omitted_bankruptcy_signal and a normal fold works.
+    normal_dates = [datetime.date(2024, 7, d) for d in range(10, 14)]
+    normal_df = pl.DataFrame(
+        {
+            "Date": normal_dates,
+            "Open": [100.0, 101.0, 102.0, 103.0],
+            "Close": [100.0, 101.0, 102.0, 103.0],
+        }
+    )
+    normal_res, _ = evaluate_validation_period(
+        normal_df,
+        normal_df[1:],
+        "Mean Reversion",
+        params,
+        "SYN",
+        initial_capital=10_000.0,
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        execution_price="next_open",
+    )
+    assert "_omitted_bankruptcy_signal" in sparse_res.columns
+    assert "_omitted_bankruptcy_signal" not in normal_res.columns
+    stitched_res, stitched_metrics = stitch_walk_forward_oos_results(
+        [
+            {"fold": 1, "oos_results": sparse_res},
+            {"fold": 2, "oos_results": normal_res},
+        ],
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    assert "_omitted_bankruptcy_signal" in stitched_res.columns
+    assert stitched_metrics["Total Return"] == pytest.approx(-1.0)
+
+
+def test_next_open_first_validation_bar_overnight_bankruptcy_records_trade() -> None:
+    """Verify bar-0 overnight bankruptcy records the carried losing trade."""
+    params = {"window": 2, "std_dev": 0.5}
+    dates = [datetime.date(2024, 8, d) for d in range(1, 6)]
+    df = pl.DataFrame(
+        {
+            "Date": dates,
+            "Open": [90.0, 100.0, 100.0, 210.0, 205.0],
+            "Close": [90.0, 100.0, 110.0, 210.0, 205.0],
+        }
+    )
+
+    val_res, val_metrics = evaluate_validation_period(
+        df,
+        df[3:],
+        "Mean Reversion",
+        params,
+        "SYN",
+        initial_capital=10_000.0,
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        execution_price="next_open",
+    )
+    assert val_metrics["Total Return"] == pytest.approx(-1.0)
+    stats = calculate_round_trip_trade_analytics(val_res, initial_capital=10_000.0)
+    assert stats["Closed Trades"] == 1.0
+    assert stats["Win Rate"] == pytest.approx(0.0)
+    assert stats["Average Loss"] == pytest.approx(-1.0)
+    assert stats["Median Holding Period (Bars)"] == pytest.approx(1.0)
+
+    # Genuinely flat validation slice reports zero closed trades.
+    flat_df = pl.DataFrame(
+        {
+            "Date": dates,
+            "Open": [100.0] * 5,
+            "Close": [100.0] * 5,
+        }
+    )
+    flat_res, _ = evaluate_validation_period(
+        flat_df,
+        flat_df[3:],
+        "Mean Reversion",
+        params,
+        "SYN",
+        initial_capital=10_000.0,
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        execution_price="next_open",
+    )
+    flat_stats = calculate_round_trip_trade_analytics(
+        flat_res, initial_capital=10_000.0
+    )
+    assert flat_stats["Closed Trades"] == 0.0
+
+
+def test_next_open_unchanged_close_optimisation_no_sortino_calmar_winner_flip() -> None:
+    """Verify Sortino and Calmar winners ignore flat-bar Open gaps."""
+    dates = [datetime.date(2024, 9, d) for d in range(1, 7)]
+    # Training slice (first 4 rows) has unchanged Close[2]==Close[1]==100.
+    # Ticker AAA has zero real drawdown (Sortino/Calmar NaN); Ticker BBB has a
+    # real small dip and strong gain so BBB must win regardless of Open[2].
+    frames_split = {
+        "AAA": pl.DataFrame(
+            {
+                "Date": dates,
+                "Open": [100.0, 100.0, 90.34, 100.0, 101.0, 102.0],
+                "Close": [100.0, 100.0, 100.0, 101.0, 102.0, 103.0],
+            }
+        ),
+        "BBB": pl.DataFrame(
+            {
+                "Date": dates,
+                "Open": [100.0, 100.0, 99.0, 99.0, 105.0, 106.0],
+                "Close": [100.0, 100.0, 99.0, 105.0, 106.0, 107.0],
+            }
+        ),
+    }
+    frames_flat = {
+        "AAA": frames_split["AAA"].with_columns(
+            pl.Series("Open", [100.0, 100.0, 100.0, 100.0, 101.0, 102.0])
+        ),
+        "BBB": frames_split["BBB"],
+    }
+    companies = [("AAA", 2.0), ("BBB", 1.0)]
+
+    for metric in ("Sortino Ratio", "Calmar Ratio"):
+        winner_split, _, _ = optimise_buy_and_hold_ticker(
+            companies,
+            dates[0],
+            dates[-1],
+            load_one_ticker=lambda t, _s, _e, *, include_open=False: frames_split[t],
+            transaction_cost_bps=0.0,
+            slippage_bps=0.0,
+            optimisation_metric=metric,
+            execution_price="next_open",
+        )
+        winner_flat, _, _ = optimise_buy_and_hold_ticker(
+            companies,
+            dates[0],
+            dates[-1],
+            load_one_ticker=lambda t, _s, _e, *, include_open=False: frames_flat[t],
+            transaction_cost_bps=0.0,
+            slippage_bps=0.0,
+            optimisation_metric=metric,
+            execution_price="next_open",
+        )
+        assert winner_split == "BBB"
+        assert winner_flat == "BBB"
+
+
+def test_sparse_next_open_validation_classifies_post_gap_flip() -> None:
+    """Verify sparse validation after row 0 classifies post-gap flips."""
+    params = {"window": 2, "std_dev": 0.5}
+    dates = [datetime.date(2024, 10, d) for d in range(1, 7)]
+    df = pl.DataFrame(
+        {
+            "Date": dates,
+            "Open": [90.0, 100.0, 100.0, 90.0, 110.0, 100.0],
+            "Close": [90.0, 100.0, 90.0, 110.0, 100.0, 120.0],
+        }
+    )
+
+    val_res, _ = evaluate_validation_period(
+        df,
+        df[[1, 2, 4, 5]],
+        "Mean Reversion",
+        params,
+        "SYN",
+        initial_capital=10_000.0,
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        execution_price="next_open",
+    )
+    ledger = build_trade_ledger(val_res)
+    row_4 = ledger.filter(pl.col("Date") == dates[4])
+    assert row_4.height == 1
+    assert row_4["Action"][0] == "Flip Long To Short"
+    assert row_4["Previous Signal"][0] == pytest.approx(1.0)
+    assert row_4["Signal"][0] == pytest.approx(-1.0)
+    assert row_4["Position Change"][0] == pytest.approx(-2.0)
+
+    stats = calculate_round_trip_trade_analytics(val_res, initial_capital=10_000.0)
+    assert stats["Closed Trades"] == 2.0
+
+
+def test_next_open_missing_open_error_dispatch_single_and_pairs_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify missing-Open errors survive min_trades and partial batches."""
+    n_rows = 40
+    dates = [
+        datetime.date(2024, 1, 1) + datetime.timedelta(days=i) for i in range(n_rows)
+    ]
+    closes_a = [100.0 + 0.2 * i + 4.0 * math.sin(i / 3.0) for i in range(n_rows)]
+    closes_b = [90.0 + 0.15 * i + 3.0 * math.cos(i / 3.0) for i in range(n_rows)]
+    companies = [("AAA", 2.0), ("BBB", 1.0)]
+
+    # 1. Close-only individual single-ticker loader with min_trades=1 raises
+    # missing-Open ValueError rather than _MinTradesNotMetError.
+    close_only_single = {
+        "AAA": pl.DataFrame({"Date": dates, "Close": closes_a}),
+        "BBB": pl.DataFrame({"Date": dates, "Close": closes_b}),
+    }
+    with pytest.raises(ValueError, match="requires 'Open' column"):
+        optimise_single_ticker_strategy_ticker(
+            companies,
+            dates[0],
+            dates[-1],
+            "Mean Reversion",
+            {"window": 5, "std_dev": 1.0},
+            load_one_ticker=lambda t, _s, _e: close_only_single[t],
+            optimise=False,
+            min_trades=1,
+            execution_price="next_open",
+        )
+
+    # 2. Close-only batched pairs loader with min_trades=1 raises missing-Open.
+    close_only_batch = pl.DataFrame({"Date": dates, "AAA": closes_a, "BBB": closes_b})
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "quant_trading_strategy_backtester.optimiser.evaluate_cointegration",
+            lambda *_a, **_k: _cointegration_result(True),
+        )
+        with pytest.raises(
+            ValueError,
+            match="Next-open execution requires 'Open_1' and 'Open_2' columns",
+        ):
+            optimise_pairs_trading_tickers(
+                companies,
+                dates[0],
+                dates[-1],
+                {"window": 5, "entry_z_score": 1.0, "exit_z_score": 0.2},
+                optimise=False,
+                load_many_tickers=lambda _ts, _s, _e: close_only_batch,
+                same_company_check=lambda *_: False,
+                min_trades=1,
+                execution_price="next_open",
+            )
+
+        # 3. Partial-Open batched pairs loader (only AAA has Open__) raises.
+        partial_open_batch = pl.DataFrame(
+            {
+                "Date": dates,
+                "AAA": closes_a,
+                "BBB": closes_b,
+                "Open__AAA": closes_a,
+            }
+        )
+        with pytest.raises(
+            ValueError,
+            match="Next-open execution requires 'Open_1' and 'Open_2' columns",
+        ):
+            optimise_pairs_trading_tickers(
+                companies,
+                dates[0],
+                dates[-1],
+                {"window": 5, "entry_z_score": 1.0, "exit_z_score": 0.2},
+                optimise=False,
+                load_many_tickers=lambda _ts, _s, _e, *, include_open=False: (
+                    partial_open_batch
+                ),
+                same_company_check=lambda *_: False,
+                execution_price="next_open",
+            )

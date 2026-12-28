@@ -6143,3 +6143,117 @@ def test_prepare_pairs_auto_select_next_open_reoptimises_params_and_grid(
     assert len(captured_grids) == 1
     assert captured_grids[0] == expected_grid[0]
     assert captured_grids[0] != close_grid[0]
+
+
+def test_prepare_auto_select_min_trades_alignment_single_and_close_pairs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify min_trades alignment for single-ticker and close-mode pairs."""
+    dates = [datetime.date(2023, 1, 2) + datetime.timedelta(days=i) for i in range(20)]
+    cutoff = dates[12]
+    one_open_df = pl.DataFrame(
+        {
+            "Date": dates,
+            "Open": [100.0 + i for i in range(20)],
+            "Close": [100.5 + i for i in range(20)],
+        }
+    )
+    two_close_df = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close_1": [100.5 + i for i in range(20)],
+            "Close_2": [200.5 + i for i in range(20)],
+        }
+    )
+    single_opt_captured: dict[str, Any] = {}
+    run_opt_captured: dict[str, Any] = {}
+    pairs_opt_captured: dict[str, Any] = {}
+
+    def fake_opt_single(*_a: Any, **kwargs: Any):
+        single_opt_captured.clear()
+        single_opt_captured.update(kwargs)
+        cb = kwargs.get("cutoff_callback")
+        if callable(cb):
+            cb(cutoff)
+        return "AAPL"
+
+    def fake_run_opt_ui(*_a: Any, **kwargs: Any):
+        run_opt_captured.clear()
+        run_opt_captured.update(kwargs)
+        return {"window": 5, "std_dev": 1.5}, {"Calmar Ratio": 1.2}
+
+    def fake_opt_pairs(*_a: Any, **kwargs: Any):
+        pairs_opt_captured.clear()
+        pairs_opt_captured.update(kwargs)
+        cb = kwargs.get("cutoff_callback")
+        if callable(cb):
+            cb(cutoff)
+        return (
+            ("AAPL", "MSFT"),
+            {"window": 10, "entry_z_score": 2.0, "exit_z_score": 0.5},
+            {"Sharpe Ratio": 1.3},
+        )
+
+    monkeypatch.setattr(
+        app,
+        "_cached_get_top_sp500_companies",
+        lambda _n: [("AAPL", 2.0), ("MSFT", 1.0)],
+    )
+    monkeypatch.setattr(app, "optimise_single_ticker_strategy_ticker", fake_opt_single)
+    monkeypatch.setattr(app, "optimise_pairs_trading_tickers", fake_opt_pairs)
+    monkeypatch.setattr(app, "_run_optimisation_with_ui", fake_run_opt_ui)
+    monkeypatch.setattr(
+        app,
+        "load_yfinance_data_one_ticker",
+        lambda _t, _s, _e, *, include_open=False: (
+            one_open_df if include_open else one_open_df.select(["Date", "Close"])
+        ),
+    )
+    monkeypatch.setattr(
+        app,
+        "load_yfinance_data_two_tickers",
+        lambda *_a, **_k: two_close_df,
+    )
+    monkeypatch.setattr(app, "_display_cointegration_result", lambda *_a, **_k: None)
+    app._cached_load_yfinance_data_one_ticker.clear()
+    app._cached_load_yfinance_data_two_tickers.clear()
+
+    # 1. Single-ticker auto-select + optimise + next_open omits min_trades
+    # during close-price screening and enforces it during next_open re-opt.
+    app.prepare_single_ticker_strategy_with_optimisation(
+        dates[0],
+        dates[-1],
+        "Mean Reversion",
+        {"window": [5, 10], "std_dev": [1.5]},
+        optimise=True,
+        optimisation_metric="Calmar Ratio",
+        min_trades=3,
+        execution_price="next_open",
+    )
+    assert "min_trades" not in single_opt_captured
+    assert run_opt_captured["min_trades"] == 3
+    assert run_opt_captured["execution_price"] == "next_open"
+
+    # 2. Single-ticker auto-select + optimise + close forwards min_trades.
+    app._cached_load_yfinance_data_one_ticker.clear()
+    app.prepare_single_ticker_strategy_with_optimisation(
+        dates[0],
+        dates[-1],
+        "Mean Reversion",
+        {"window": [5, 10], "std_dev": [1.5]},
+        optimise=True,
+        min_trades=3,
+        execution_price="close",
+    )
+    assert single_opt_captured["min_trades"] == 3
+
+    # 3. Pairs auto-select + close forwards min_trades to pair optimisation.
+    app.prepare_pairs_trading_strategy_with_optimisation(
+        dates[0],
+        dates[-1],
+        {"window": [10], "entry_z_score": [2.0], "exit_z_score": [0.5]},
+        optimise=True,
+        min_trades=3,
+        execution_price="close",
+    )
+    assert pairs_opt_captured["min_trades"] == 3
