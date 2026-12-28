@@ -1519,3 +1519,122 @@ def test_load_yfinance_data_two_tickers_include_open(
     close_only = load_yfinance_data_two_tickers("AAPL", "MSFT", start, end)
     assert close_only.columns == ["Date", "Close_1", "Close_2"]
     assert len(close_only) == 4
+
+
+def test_load_many_tickers_and_extractors_include_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify batched loader and extractors support optional Open columns."""
+    start = datetime.date(2020, 1, 1)
+    end = datetime.date(2020, 1, 5)
+    dates = pd.to_datetime(["2020-01-01", "2020-01-02", "2020-01-03", "2020-01-03"])
+
+    # MultiIndex with AAPL + MSFT having Open & Close, and NVDA missing Open.
+    mi_cols = pd.MultiIndex.from_tuples(
+        [
+            ("Close", "AAPL"),
+            ("Open", "AAPL"),
+            ("Close", "MSFT"),
+            ("Open", "MSFT"),
+            ("Close", "NVDA"),
+        ]
+    )
+    monkeypatch.setattr(
+        "yfinance.download",
+        lambda *_a, **_k: pd.DataFrame(
+            [
+                [100.0, 99.0, 200.0, 198.0, 50.0],
+                [101.0, float("nan"), 202.0, 201.0, 51.0],
+                [103.0, 102.0, 204.0, 203.0, 52.0],
+                [103.5, 102.5, 204.5, 203.5, 52.5],
+            ],
+            index=dates,
+            columns=mi_cols,
+        ),
+    )
+
+    batch_open = load_yfinance_data_many_tickers(
+        ["AAPL", "MSFT", "NVDA"], start, end, include_open=True
+    )
+    assert "AAPL" in batch_open.columns
+    assert "Open__AAPL" in batch_open.columns
+    assert "MSFT" in batch_open.columns
+    assert "Open__MSFT" in batch_open.columns
+    # NVDA lacked Open so it is skipped when include_open=True.
+    assert "NVDA" not in batch_open.columns
+
+    # Default close-only extractors stay backwards-compatible on open batches.
+    aapl_close = extract_ticker_close_data(batch_open, "AAPL")
+    assert aapl_close.columns == ["Date", "Close"]
+    assert len(aapl_close) == 3
+
+    # include_open=True drops NaN Open row and deduplicates last by Date.
+    aapl_open = extract_ticker_close_data(batch_open, "AAPL", include_open=True)
+    assert aapl_open.columns == ["Date", "Open", "Close"]
+    assert aapl_open["Date"].dt.date().to_list() == [
+        datetime.date(2020, 1, 1),
+        datetime.date(2020, 1, 3),
+    ]
+    assert aapl_open["Open"].to_list() == [99.0, 102.5]
+    assert aapl_open["Close"].to_list() == [100.0, 103.5]
+
+    pair_open = extract_pair_close_data(batch_open, "AAPL", "MSFT", include_open=True)
+    assert pair_open.columns == ["Date", "Open_1", "Open_2", "Close_1", "Close_2"]
+    assert pair_open["Date"].dt.date().to_list() == [
+        datetime.date(2020, 1, 1),
+        datetime.date(2020, 1, 3),
+    ]
+    assert pair_open["Open_1"].to_list() == [99.0, 102.5]
+    assert pair_open["Open_2"].to_list() == [198.0, 203.5]
+    assert pair_open["Close_1"].to_list() == [100.0, 103.5]
+    assert pair_open["Close_2"].to_list() == [200.0, 204.5]
+
+    # Missing Open column returns typed empty frames.
+    close_only_batch = load_yfinance_data_many_tickers(["AAPL", "MSFT"], start, end)
+    empty_single = extract_ticker_close_data(
+        close_only_batch, "AAPL", include_open=True
+    )
+    assert empty_single.is_empty()
+    assert empty_single.columns == ["Date", "Open", "Close"]
+    empty_pair = extract_pair_close_data(
+        close_only_batch, "AAPL", "MSFT", include_open=True
+    )
+    assert empty_pair.is_empty()
+    assert empty_pair.columns == ["Date", "Open_1", "Open_2", "Close_1", "Close_2"]
+
+    # Single-ticker flat DataFrame supports include_open=True and validates Open.
+    monkeypatch.setattr(
+        "yfinance.download",
+        lambda *_a, **_k: pd.DataFrame(
+            {"Open": [99.0, 100.0], "Close": [100.0, 101.0]},
+            index=dates[:2],
+        ),
+    )
+    flat_batch = load_yfinance_data_many_tickers(
+        ["AAPL"], start, end, include_open=True
+    )
+    assert extract_ticker_close_data(flat_batch, "AAPL", include_open=True)[
+        "Open"
+    ].to_list() == [99.0, 100.0]
+
+    monkeypatch.setattr(
+        "yfinance.download",
+        lambda *_a, **_k: pd.DataFrame({"Close": [100.0, 101.0]}, index=dates[:2]),
+    )
+    with pytest.raises(ValueError, match="Expected Open column for single-ticker"):
+        load_yfinance_data_many_tickers(["AAPL"], start, end, include_open=True)
+
+    # Duplicate Open columns raise ValueError.
+    dup_open_cols = pd.MultiIndex.from_tuples(
+        [("Close", "AAPL"), ("Open", "AAPL"), ("Open", "AAPL")]
+    )
+    monkeypatch.setattr(
+        "yfinance.download",
+        lambda *_a, **_k: pd.DataFrame(
+            [[100.0, 99.0, 99.5], [101.0, 100.0, 100.5]],
+            index=dates[:2],
+            columns=dup_open_cols,
+        ),
+    )
+    with pytest.raises(ValueError, match="Expected at most one Open column for AAPL"):
+        load_yfinance_data_many_tickers(["AAPL"], start, end, include_open=True)

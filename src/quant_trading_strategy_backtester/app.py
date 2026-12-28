@@ -31,7 +31,6 @@ import streamlit as st
 from quant_trading_strategy_backtester.backtester import (
     DEFAULT_EXECUTION_PRICE,
     DEFAULT_OPTIMISATION_METRIC,
-    OPTIMISATION_METRICS,
     TRADING_DAYS_PER_YEAR,
     build_trade_ledger,
     calculate_round_trip_trade_analytics,
@@ -1412,19 +1411,8 @@ def _render_parameter_sensitivity_diagnostics(
     dsr_col.metric("Deflated Sharpe Ratio", dsr_text)
     trials_col.metric("Evaluated Parameter Trials", f"{len(grid_results)}")
 
-    # Strip auxiliary metric columns (such as Trade Events) so heatmap axis
-    # inference sees only strategy parameters plus the plotted metric.
-    strip_keys = (set(OPTIMISATION_METRICS) | {"Trade Events"}) - {
-        "Total Return",
-        "Sharpe Ratio",
-        optimisation_metric,
-    }
-    heatmap_rows = [
-        {key: val for key, val in row.items() if key not in strip_keys}
-        for row in grid_results
-    ]
     heatmap_fig = plot_parameter_sensitivity_heatmap(
-        heatmap_rows,
+        grid_results,
         strategy_type=strategy_type,
         metric=optimisation_metric,
         best_params=best_params,
@@ -1813,17 +1801,21 @@ def prepare_pairs_trading_strategy_with_optimisation(
             cutoff_callback(cutoff_date)
 
     # Optimise ticker pair selection and strategy parameters.
+    # For next-open execution with optimise=True, screen pairs on close-price
+    # batch data without capturing the close-price grid or rejecting pairs on
+    # close-only trade counts, then re-optimise the winning pair's parameters
+    # under next_open execution once Open prices are loaded.
     captured_pair_batches: list[pl.DataFrame] = []
     captured_grid_results = _ACTIVE_GRID_RESULTS_CAPTURE.get()
     grid_results_callback = (
         captured_grid_results.append
-        if optimise and captured_grid_results is not None
+        if optimise and not include_open and captured_grid_results is not None
         else None
     )
     pair_extra: dict[str, Any] = {}
     if optimisation_metric != DEFAULT_OPTIMISATION_METRIC:
         pair_extra["optimisation_metric"] = optimisation_metric
-    if min_trades != 0:
+    if min_trades != 0 and not (include_open and optimise):
         pair_extra["min_trades"] = min_trades
     pair_batch_token = _ACTIVE_PAIR_BATCH_CAPTURE.set(captured_pair_batches)
     try:
@@ -1866,11 +1858,10 @@ def prepare_pairs_trading_strategy_with_optimisation(
                 ticker1, ticker2, start_date, end_date
             )
     ticker_display = f"{ticker1} vs. {ticker2}"
-    strategy_params = selected_strategy_params
     if not _has_valid_two_ticker_frame(
         data, include_open=include_open
     ) or not _has_held_out_validation_rows(data, selection_cutoff_date):
-        return data, ticker_display, strategy_params
+        return data, ticker_display, selected_strategy_params
 
     _display_cointegration_result(
         get_training_data(data, walk_forward=False, cutoff_date=selection_cutoff_date),
@@ -1884,6 +1875,26 @@ def prepare_pairs_trading_strategy_with_optimisation(
             "be partially in-sample. Enable walk-forward validation "
             "for more robust out-of-sample evaluation."
         )
+        if include_open:
+            next_open_params, _ = _run_optimisation_with_ui(
+                data,
+                "Pairs Trading",
+                strategy_params,
+                start_date,
+                end_date,
+                [ticker1, ticker2],
+                walk_forward=False,
+                initial_capital=initial_capital,
+                transaction_cost_bps=transaction_cost_bps,
+                slippage_bps=slippage_bps,
+                cutoff_date=selection_cutoff_date,
+                optimisation_metric=optimisation_metric,
+                min_trades=min_trades,
+                execution_price=execution_price,
+            )
+            selected_strategy_params = cast(dict[str, int | float], next_open_params)
+
+    strategy_params = selected_strategy_params
 
     # Calculate and display the time taken for optimisation.
     end_time = time.time()

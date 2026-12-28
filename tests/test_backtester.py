@@ -4787,3 +4787,398 @@ def test_next_open_bankruptcy_overnight_cost_and_intraday() -> None:
     )
     assert single_shifted.strategy_returns[0] == pytest.approx(1.05 * 1.01 - 1.0)
     assert single_shifted.strategy_returns[1] == pytest.approx(1.02 * 0.99 - 1.0)
+
+
+def test_next_open_null_warmup_preserves_first_intraday_return_single_and_pairs() -> (
+    None
+):
+    """Verify null warm-up changes never discard the opening intraday return."""
+    dates = [datetime.date(2024, 4, d) for d in range(1, 5)]
+    closes = [90.0, 100.0, 110.0, 121.0]
+    opens = [90.0, 100.0, 100.0, 110.0]
+    single_df = pl.DataFrame({"Date": dates, "Open": opens, "Close": closes})
+
+    class WarmupSingleStrategy(BaseStrategy):
+        def __init__(self, params: dict[str, Any]) -> None:
+            super().__init__(params)
+
+        def generate_signals(self, data: pl.DataFrame) -> pl.DataFrame:
+            n = data.height
+            sigs = [None, *[1.0] * (n - 1)]
+            chgs = [None, None, *[0.0] * max(n - 2, 0)][:n]
+            return data.select([pl.col("Date"), pl.col("Close")]).with_columns(
+                [
+                    pl.Series("signal", sigs, dtype=pl.Float64),
+                    pl.Series("position_change", chgs, dtype=pl.Float64),
+                ]
+            )
+
+    bt_4 = Backtester(
+        single_df,
+        WarmupSingleStrategy({}),
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        execution_price="next_open",
+    )
+    bt_4.run()
+    m_4 = bt_4.get_performance_metrics()
+    assert m_4 is not None
+    assert m_4["Total Return"] == pytest.approx(0.21)
+
+    bt_4_close = Backtester(
+        single_df,
+        WarmupSingleStrategy({}),
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        execution_price="close",
+    )
+    bt_4_close.run()
+    m_4_close = bt_4_close.get_performance_metrics()
+    assert m_4_close is not None
+    assert m_4["Total Return"] == pytest.approx(m_4_close["Total Return"])
+
+    # Truncated 3-row warm-up frame must return valid finite metrics (no TypeError).
+    bt_3 = Backtester(
+        single_df[:3],
+        WarmupSingleStrategy({}),
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        execution_price="next_open",
+    )
+    bt_3.run()
+    m_3 = bt_3.get_performance_metrics()
+    assert m_3 is not None
+    assert math.isfinite(m_3["Total Return"])
+    assert m_3["Total Return"] == pytest.approx(0.10)
+
+    # Pairs equivalent with null warm-up leg weight changes.
+    c1 = [90.0, 100.0, 110.0, 121.0]
+    o1 = [90.0, 100.0, 100.0, 110.0]
+    c2 = [100.0, 100.0, 100.0, 100.0]
+    o2 = [100.0, 100.0, 100.0, 100.0]
+    pair_df = pl.DataFrame(
+        {"Date": dates, "Open_1": o1, "Open_2": o2, "Close_1": c1, "Close_2": c2}
+    )
+
+    class WarmupPairsStrategy(BaseStrategy):
+        def __init__(self, params: dict[str, Any]) -> None:
+            super().__init__(params)
+
+        def generate_signals(self, data: pl.DataFrame) -> pl.DataFrame:
+            n = data.height
+            sigs = [None, *[1.0] * (n - 1)]
+            w1 = [None, *[0.5] * (n - 1)]
+            w2 = [None, *[-0.5] * (n - 1)]
+            chgs = [None, None, *[0.0] * max(n - 2, 0)][:n]
+            return data.select(
+                [pl.col("Date"), pl.col("Close_1"), pl.col("Close_2")]
+            ).with_columns(
+                [
+                    pl.Series("signal", sigs, dtype=pl.Float64),
+                    pl.Series("position_change", chgs, dtype=pl.Float64),
+                    pl.Series("leg_1_weight", w1, dtype=pl.Float64),
+                    pl.Series("leg_2_weight", w2, dtype=pl.Float64),
+                    pl.Series("leg_1_weight_change", chgs, dtype=pl.Float64),
+                    pl.Series("leg_2_weight_change", chgs, dtype=pl.Float64),
+                ]
+            )
+
+    p_open_4 = Backtester(
+        pair_df,
+        WarmupPairsStrategy({}),
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        execution_price="next_open",
+    )
+    p_open_4.run()
+    pm_open_4 = p_open_4.get_performance_metrics()
+    p_close_4 = Backtester(
+        pair_df,
+        WarmupPairsStrategy({}),
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        execution_price="close",
+    )
+    p_close_4.run()
+    pm_close_4 = p_close_4.get_performance_metrics()
+    assert pm_open_4 is not None and pm_close_4 is not None
+    assert pm_open_4["Total Return"] == pytest.approx(pm_close_4["Total Return"])
+
+    p_open_3 = Backtester(
+        pair_df[:3],
+        WarmupPairsStrategy({}),
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        execution_price="next_open",
+    )
+    p_open_3.run()
+    pm_open_3 = p_open_3.get_performance_metrics()
+    assert pm_open_3 is not None
+    assert math.isfinite(pm_open_3["Total Return"])
+    assert pm_open_3["Total Return"] == pytest.approx(0.05)
+
+
+def test_next_open_round_trip_analytics_flip_and_same_day_intraday_bankruptcy() -> None:
+    """Verify next_open round-trip analytics isolate flip PnL and intraday wipeout."""
+    dates = [datetime.date(2024, 5, d) for d in range(1, 5)]
+    # Bar 1 Close=90 triggers long (+1); Bar 2 Open=100->Close=110 (+10%) triggers
+    # short (-1); Bar 3 Open=110 closes long at +10% and opens short which earns
+    # +20% intraday to Close=88 (still open at final bar -> excluded).
+    flip_df = pl.DataFrame(
+        {
+            "Date": dates,
+            "Open": [100.0, 90.0, 100.0, 110.0],
+            "Close": [100.0, 90.0, 110.0, 88.0],
+        }
+    )
+    bt_flip = Backtester(
+        flip_df,
+        MeanReversionStrategy({"window": 2, "std_dev": 0.5}),
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        execution_price="next_open",
+    )
+    bt_flip.run()
+    flip_stats = bt_flip.get_trade_analytics()
+    assert flip_stats is not None
+    assert flip_stats["Closed Trades"] == 1.0
+    assert flip_stats["Win Rate"] == pytest.approx(1.0)
+    assert flip_stats["Average Win"] == pytest.approx(0.10)
+    assert flip_stats["Median Holding Period (Bars)"] == pytest.approx(1.0)
+
+    # With transaction costs on flip, old trade pays its own entry+exit costs
+    # and does not include the new short's intraday gain.
+    bt_flip_cost = Backtester(
+        flip_df,
+        MeanReversionStrategy({"window": 2, "std_dev": 0.5}),
+        transaction_cost_bps=100.0,
+        slippage_bps=0.0,
+        execution_price="next_open",
+    )
+    bt_flip_cost.run()
+    cost_stats = bt_flip_cost.get_trade_analytics()
+    assert cost_stats is not None
+    assert cost_stats["Closed Trades"] == 1.0
+    # Long enters at Open_2=100 (1% cost), gains +10% to Close_2=110, exits at
+    # Open_3=110 (1% exit cost on weight 1.0): (1 - 0.01) * 1.10 * (1 - 0.01) - 1.
+    expected_cost_win = 0.99 * 1.10 * 0.99 - 1.0
+    assert cost_stats["Average Win"] == pytest.approx(expected_cost_win)
+
+    # Same-day intraday short wipeout: entered at Open_2=100, wiped out at Close_2=240.
+    wipeout_df = pl.DataFrame(
+        {
+            "Date": dates,
+            "Open": [100.0, 100.0, 100.0, 240.0],
+            "Close": [100.0, 100.0, 240.0, 100.0],
+        }
+    )
+    bt_wipe = Backtester(
+        wipeout_df,
+        MockHoldingStrategy({"signals": [0.0, -1.0, -1.0, 0.0]}),
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        execution_price="next_open",
+    )
+    bt_wipe.run()
+    wipe_stats = bt_wipe.get_trade_analytics()
+    assert wipe_stats is not None
+    assert wipe_stats["Closed Trades"] == 1.0
+    assert wipe_stats["Win Rate"] == pytest.approx(0.0)
+    assert wipe_stats["Average Loss"] == pytest.approx(-1.0)
+    assert wipe_stats["Median Holding Period (Bars)"] == pytest.approx(1.0)
+
+
+def test_next_open_pairs_ledger_uses_prior_bar_decision_z_score() -> None:
+    """Verify next_open pairs ledger records decision z_score without look-ahead."""
+    n_rows = 30
+    dates = [
+        datetime.date(2023, 6, 1) + datetime.timedelta(days=i) for i in range(n_rows)
+    ]
+    c2 = [90.0 + 0.3 * i + 3.0 * math.cos(i / 4.0) for i in range(n_rows)]
+    c1 = [10.0 + 1.5 * c2[i] + 6.0 * math.sin(i / 3.0) for i in range(n_rows)]
+    o1 = [c1[0]] + [c1[i - 1] * 1.005 for i in range(1, n_rows)]
+    o2 = [c2[0]] + [c2[i - 1] * 0.995 for i in range(1, n_rows)]
+    pair_df = pl.DataFrame(
+        {"Date": dates, "Open_1": o1, "Open_2": o2, "Close_1": c1, "Close_2": c2}
+    )
+
+    strat = PairsTradingStrategy(
+        {"window": 8, "entry_z_score": 1.0, "exit_z_score": 0.2}
+    )
+    raw_signals = strat.generate_signals(pair_df)
+    res = Backtester(
+        pair_df,
+        strat,
+        transaction_cost_bps=8.0,
+        slippage_bps=2.0,
+        execution_price="next_open",
+    ).run()
+
+    # Contemporaneous z_score column remains untouched for spread plotting.
+    assert res["z_score"].to_list() == raw_signals["z_score"].to_list()
+    assert "decision_z_score" in res.columns
+
+    # Every ledger fill records Close_{t-1}'s z_score (strictly causal).
+    ledger = build_trade_ledger(res)
+    assert not ledger.is_empty()
+    date_to_idx = {d: idx for idx, d in enumerate(dates)}
+    raw_z = raw_signals["z_score"].to_list()
+    differs_from_contemporaneous = False
+    for row in ledger.iter_rows(named=True):
+        idx = date_to_idx[row["Date"]]
+        assert idx >= 1
+        assert row["Reason"] == "Pairs z-score signal"
+        assert row["Z-Score"] == pytest.approx(raw_z[idx - 1])
+        if raw_z[idx] is not None and not math.isclose(
+            float(row["Z-Score"]), float(raw_z[idx])
+        ):
+            differs_from_contemporaneous = True
+    assert differs_from_contemporaneous
+
+
+def test_next_open_bankruptcy_tolerance_snaps_and_pairs_phases() -> None:
+    """Cover single-asset tolerance snaps and pairs open/cost/intraday wipeouts."""
+    # 1. Single-asset overnight tolerance snap (0 < open_equity <= open_tol).
+    single_on_tol = simulate_single_asset_next_open_positions(
+        [0.0, -1.0, -1.0, 1.0, 1.0],
+        [0.0, -1.0, 0.0, 2.0, 0.0],
+        [None, 0.0, 0.0, 1.0 - 1e-13, -0.5],
+        [0.0, 0.0, 0.0, -0.5, 0.5],
+        0.0,
+    )
+    assert single_on_tol.gross_strategy_returns[3] == pytest.approx(-1.0)
+    assert single_on_tol.strategy_returns[3] == pytest.approx(-1.0)
+    assert single_on_tol.effective_weight[3] == 0.0
+    assert single_on_tol.strategy_returns[4] == pytest.approx(0.0)
+    assert single_on_tol.trade_turnover[4] == pytest.approx(0.0)
+
+    # 2. Single-asset post-cost open tolerance snap (0 < raw_post_open_eq <= open_tol).
+    single_cost_tol = simulate_single_asset_next_open_positions(
+        [1.0, 1.0, 1.0],
+        [1.0, 0.0, 0.0],
+        [None, 0.0, 0.5],
+        [0.0, 0.5, 0.5],
+        1.0 - 1e-13,
+    )
+    assert single_cost_tol.strategy_returns[1] == pytest.approx(-1.0)
+    assert single_cost_tol.effective_weight[1] == 0.0
+    assert single_cost_tol.strategy_returns[2] == pytest.approx(0.0)
+    assert single_cost_tol.trade_turnover[2] == pytest.approx(0.0)
+
+    # 3. Pairs overnight tolerance snap and exact wipeout with freeze vs unfreeze.
+    pairs_on_tol = simulate_pairs_next_open_positions(
+        [0.0, -1.0, -1.0, 1.0, 1.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0, 2.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0],
+        [None, 0.0, 0.0, 1.0 - 1e-13, -0.5],
+        [None, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, -0.5, 0.5],
+        [0.0, 0.0, 0.0, 0.0, 0.0],
+        0.0,
+    )
+    assert pairs_on_tol.gross_strategy_returns[3] == pytest.approx(-1.0)
+    assert pairs_on_tol.strategy_returns[3] == pytest.approx(-1.0)
+    assert pairs_on_tol.effective_leg_1_weight[3] == 0.0
+    assert pairs_on_tol.strategy_returns[4] == pytest.approx(0.0)
+    assert pairs_on_tol.trade_turnover[4] == pytest.approx(0.0)
+
+    # 4. Pairs post-cost open bankruptcy: exact negative and tolerance snap.
+    pairs_cost_exact = simulate_pairs_next_open_positions(
+        [0.6, 0.6, 0.6],
+        [-0.4, -0.4, -0.4],
+        [0.6, 0.0, 0.0],
+        [-0.4, 0.0, 0.0],
+        [None, 0.0, 0.5],
+        [None, 0.0, -0.5],
+        [0.0, 0.5, 0.5],
+        [0.0, -0.5, -0.5],
+        1.1,
+    )
+    assert pairs_cost_exact.strategy_returns[1] is not None
+    assert pairs_cost_exact.strategy_returns[1] <= -1.0
+    assert pairs_cost_exact.effective_leg_1_weight[1] == 0.0
+    assert pairs_cost_exact.effective_leg_2_weight[1] == 0.0
+    assert pairs_cost_exact.strategy_returns[2] == pytest.approx(0.0)
+    assert pairs_cost_exact.trade_turnover[2] == pytest.approx(0.0)
+
+    pairs_cost_tol = simulate_pairs_next_open_positions(
+        [0.6, 0.6, 0.6],
+        [-0.4, -0.4, -0.4],
+        [0.6, 0.0, 0.0],
+        [-0.4, 0.0, 0.0],
+        [None, 0.0, 0.5],
+        [None, 0.0, -0.5],
+        [0.0, 0.5, 0.5],
+        [0.0, -0.5, -0.5],
+        1.0 - 1e-13,
+    )
+    assert pairs_cost_tol.strategy_returns[1] == pytest.approx(-1.0)
+    assert pairs_cost_tol.effective_leg_1_weight[1] == 0.0
+    assert pairs_cost_tol.strategy_returns[2] == pytest.approx(0.0)
+
+    pairs_cost_unfrozen = simulate_pairs_next_open_positions(
+        [0.6, 0.6, 0.6],
+        [-0.4, -0.4, -0.4],
+        [0.6, 0.0, 0.0],
+        [-0.4, 0.0, 0.0],
+        [None, 0.0, 0.1],
+        [None, 0.0, -0.1],
+        [0.0, 0.1, 0.1],
+        [0.0, -0.1, -0.1],
+        1.0,
+        freeze_post_bankruptcy=False,
+    )
+    assert pairs_cost_unfrozen.strategy_returns[1] == pytest.approx(-1.0)
+    assert pairs_cost_unfrozen.strategy_returns[2] is not None
+    assert pairs_cost_unfrozen.strategy_returns[2] > 0.0
+
+    # 5. Pairs intraday bankruptcy: exact wipeout (trade & hold) and tolerance snap.
+    pairs_id_trade = simulate_pairs_next_open_positions(
+        [0.0, -1.0, -1.0, 1.0],
+        [0.0, 0.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0, 2.0],
+        [0.0, 0.0, 0.0, 0.0],
+        [None, 0.0, 0.0, -0.5],
+        [None, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.5, -0.5],
+        [0.0, 0.0, 0.0, 0.0],
+        0.001,
+    )
+    assert pairs_id_trade.strategy_returns[2] is not None
+    assert pairs_id_trade.strategy_returns[2] <= -1.0
+    assert pairs_id_trade.effective_leg_1_weight[2] == 0.0
+    assert pairs_id_trade.strategy_returns[3] == pytest.approx(0.0)
+    assert pairs_id_trade.trade_turnover[3] == pytest.approx(0.0)
+
+    pairs_id_tol = simulate_pairs_next_open_positions(
+        [0.0, -1.0, -1.0, 1.0],
+        [0.0, 0.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0, 2.0],
+        [0.0, 0.0, 0.0, 0.0],
+        [None, 0.0, 0.0, 0.0],
+        [None, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0 - 1e-13, -0.5],
+        [0.0, 0.0, 0.0, 0.0],
+        0.0,
+    )
+    assert pairs_id_tol.gross_strategy_returns[2] == pytest.approx(-1.0)
+    assert pairs_id_tol.strategy_returns[2] == pytest.approx(-1.0)
+    assert pairs_id_tol.effective_leg_1_weight[2] == 0.0
+    assert pairs_id_tol.strategy_returns[3] == pytest.approx(0.0)
+
+    pairs_id_unfrozen = simulate_pairs_next_open_positions(
+        [0.0, -1.0, -1.0, 1.0],
+        [0.0, 0.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0, 2.0],
+        [0.0, 0.0, 0.0, 0.0],
+        [None, 0.0, 0.0, 0.0],
+        [None, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.2, 0.2],
+        [0.0, 0.0, 0.0, 0.0],
+        0.0,
+        freeze_post_bankruptcy=False,
+    )
+    assert pairs_id_unfrozen.strategy_returns[2] is not None
+    assert pairs_id_unfrozen.strategy_returns[2] <= -1.0
+    assert pairs_id_unfrozen.strategy_returns[3] == pytest.approx(-0.2)

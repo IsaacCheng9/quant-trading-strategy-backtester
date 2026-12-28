@@ -5773,6 +5773,16 @@ def test_prepare_pairs_auto_select_next_open_loads_open_prices(
         two_loader_calls.append(include_open)
         return pair_open_df
 
+    run_opt_captured: dict[str, Any] = {}
+
+    def fake_run_opt_ui(*args: Any, **kwargs: Any):
+        run_opt_captured["data"] = args[0]
+        run_opt_captured.update(kwargs)
+        return (
+            {"window": 10, "entry_z_score": 2.0, "exit_z_score": 0.5},
+            {"Calmar Ratio": 1.4},
+        )
+
     monkeypatch.setattr(
         app,
         "_cached_get_top_sp500_companies",
@@ -5780,6 +5790,7 @@ def test_prepare_pairs_auto_select_next_open_loads_open_prices(
     )
     monkeypatch.setattr(app, "optimise_pairs_trading_tickers", fake_opt_pairs)
     monkeypatch.setattr(app, "load_yfinance_data_two_tickers", fake_load_two)
+    monkeypatch.setattr(app, "_run_optimisation_with_ui", fake_run_opt_ui)
     monkeypatch.setattr(
         app,
         "_display_cointegration_result",
@@ -5797,7 +5808,13 @@ def test_prepare_pairs_auto_select_next_open_loads_open_prices(
     )
 
     assert opt_captured["optimisation_metric"] == "Calmar Ratio"
-    assert opt_captured["min_trades"] == 3
+    assert opt_captured.get("grid_results_callback") is None
+    assert "min_trades" not in opt_captured
+    assert run_opt_captured["execution_price"] == "next_open"
+    assert run_opt_captured["optimisation_metric"] == "Calmar Ratio"
+    assert run_opt_captured["min_trades"] == 3
+    assert run_opt_captured["cutoff_date"] == cutoff
+    assert "Open_1" in run_opt_captured["data"].columns
     assert two_loader_calls == [True]
     assert "Open_1" in loaded_df.columns
     assert "Open_2" in loaded_df.columns
@@ -6020,3 +6037,109 @@ def test_prepare_helpers_forward_next_open_metric_and_min_trades(
     assert "Open_1" in pairs_df.columns
     assert "Open_2" in pairs_df.columns
     assert pairs_display == "AAPL vs. MSFT"
+
+
+def test_prepare_pairs_auto_select_next_open_reoptimises_params_and_grid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify auto-select pairs + optimise + next_open uses next_open grid."""
+    n_rows = 60
+    dates = [
+        datetime.date(2023, 1, 2) + datetime.timedelta(days=i) for i in range(n_rows)
+    ]
+    cutoff = dates[42]
+    c2 = [100.0 + 0.1 * i + 2.0 * math.cos(i / 4.0) for i in range(n_rows)]
+    c1 = [10.0 + 1.3 * c2[i] + 7.0 * math.sin(i / 2.5) for i in range(n_rows)]
+    # Introduce deliberate overnight gaps so next_open metrics differ from close.
+    o1 = [c1[0]] + [
+        c1[i - 1] * (1.03 if i % 2 == 0 else 0.97) for i in range(1, n_rows)
+    ]
+    o2 = [c2[0]] + [
+        c2[i - 1] * (0.98 if i % 2 == 0 else 1.02) for i in range(1, n_rows)
+    ]
+    pair_open_df = pl.DataFrame(
+        {"Date": dates, "Open_1": o1, "Open_2": o2, "Close_1": c1, "Close_2": c2}
+    )
+    param_ranges: dict[str, range | list[int | float]] = {
+        "window": [6, 10],
+        "entry_z_score": [0.8, 1.4],
+        "exit_z_score": [0.2],
+    }
+
+    # Compute ground-truth next_open params & grid on the exact training split.
+    train_df = optimiser.get_training_data(
+        pair_open_df, walk_forward=False, cutoff_date=cutoff
+    )
+    expected_grid: list[list[dict[str, Any]]] = []
+    expected_params, _ = optimiser.optimise_strategy_params(
+        train_df,
+        "Pairs Trading",
+        param_ranges,
+        ["AAPL", "MSFT"],
+        optimisation_metric="Sharpe Ratio",
+        min_trades=2,
+        execution_price="next_open",
+        grid_results_callback=expected_grid.append,
+    )
+    close_grid: list[list[dict[str, Any]]] = []
+    optimiser.optimise_strategy_params(
+        train_df,
+        "Pairs Trading",
+        param_ranges,
+        ["AAPL", "MSFT"],
+        optimisation_metric="Sharpe Ratio",
+        min_trades=2,
+        execution_price="close",
+        grid_results_callback=close_grid.append,
+    )
+
+    def fake_opt_pairs(*_a: Any, **kwargs: Any):
+        cb = kwargs.get("cutoff_callback")
+        if callable(cb):
+            cb(cutoff)
+        assert kwargs.get("grid_results_callback") is None
+        assert "min_trades" not in kwargs
+        # Deliberately return a different (close-screened) param choice.
+        return (
+            ("AAPL", "MSFT"),
+            {"window": 999, "entry_z_score": 9.0, "exit_z_score": 0.1},
+            {"Sharpe Ratio": 9.9},
+        )
+
+    monkeypatch.setattr(
+        app,
+        "_cached_get_top_sp500_companies",
+        lambda _n: [("AAPL", 2.0), ("MSFT", 1.0)],
+    )
+    monkeypatch.setattr(app, "optimise_pairs_trading_tickers", fake_opt_pairs)
+    monkeypatch.setattr(
+        app,
+        "load_yfinance_data_two_tickers",
+        lambda *_a, **_k: pair_open_df,
+    )
+    monkeypatch.setattr(app, "_display_cointegration_result", lambda *_a, **_k: None)
+    app._cached_load_yfinance_data_two_tickers.clear()
+
+    captured_grids: list[list[dict[str, Any]]] = []
+    token = app._ACTIVE_GRID_RESULTS_CAPTURE.set(captured_grids)
+    try:
+        loaded_df, display, final_params = (
+            app.prepare_pairs_trading_strategy_with_optimisation(
+                dates[0],
+                dates[-1],
+                param_ranges,
+                optimise=True,
+                optimisation_metric="Sharpe Ratio",
+                min_trades=2,
+                execution_price="next_open",
+            )
+        )
+    finally:
+        app._ACTIVE_GRID_RESULTS_CAPTURE.reset(token)
+
+    assert display == "AAPL vs. MSFT"
+    assert "Open_1" in loaded_df.columns
+    assert final_params == expected_params
+    assert len(captured_grids) == 1
+    assert captured_grids[0] == expected_grid[0]
+    assert captured_grids[0] != close_grid[0]

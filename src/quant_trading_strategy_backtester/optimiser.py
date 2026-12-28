@@ -4,6 +4,7 @@ parameters and ticker pairs.
 """
 
 import datetime
+import inspect
 import itertools
 import math
 import time
@@ -31,6 +32,7 @@ from quant_trading_strategy_backtester.cointegration import (
     evaluate_cointegration,
 )
 from quant_trading_strategy_backtester.data import (
+    _batch_open_column_name,
     extract_pair_close_data,
     extract_ticker_close_data,
     get_top_sp500_companies,
@@ -147,6 +149,24 @@ def validate_optimisation_options(
         raise ValueError("min_trades must be a non-negative integer")
 
 
+class _MinTradesNotMetError(ValueError):
+    """Signal that no candidate met the minimum trade requirement."""
+
+
+def _supports_keyword_arg(func: Callable[..., Any], keyword: str) -> bool:
+    """Return True when ``func`` accepts the named keyword argument."""
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    if keyword in params:
+        return params[keyword].kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    return any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
+
+
 def _meets_min_trades(metrics: Mapping[str, float], min_trades: int) -> bool:
     """Return True when candidate metrics satisfy the minimum trade count."""
     if min_trades <= 0:
@@ -167,7 +187,6 @@ def _build_grid_result_row(
         **params,
         "Total Return": float(metrics.get("Total Return", float("nan"))),
         "Sharpe Ratio": float(metrics.get("Sharpe Ratio", float("nan"))),
-        "Trade Events": float(metrics.get("Trade Events", 0.0)),
     }
     if optimisation_metric not in row:
         row[optimisation_metric] = float(metrics.get(optimisation_metric, float("nan")))
@@ -284,24 +303,40 @@ def _valid_price_expr(column: str) -> pl.Expr:
 def _batch_calendar_frame(
     batch_data: pl.DataFrame | None,
     candidate_tickers: Sequence[str],
+    *,
+    include_open: bool = False,
 ) -> pl.DataFrame | None:
     """Return a single-column Date frame for active rows in a batched table."""
     if batch_data is None or batch_data.is_empty() or "Date" not in batch_data.columns:
         return None
 
+    available_columns = set(batch_data.columns)
     normalised_columns = list(
         dict.fromkeys(
             cleaned
             for ticker in candidate_tickers
-            if (cleaned := ticker.strip().upper()) in batch_data.columns
+            if (cleaned := ticker.strip().upper()) in available_columns
+            and (
+                not include_open
+                or _batch_open_column_name(cleaned) in available_columns
+            )
         )
     )
     if not normalised_columns:
         return None
 
-    has_any_price = pl.any_horizontal(
-        [_valid_price_expr(column) for column in normalised_columns]
-    )
+    if include_open:
+        has_any_price = pl.any_horizontal(
+            [
+                _valid_price_expr(column)
+                & _valid_price_expr(_batch_open_column_name(column))
+                for column in normalised_columns
+            ]
+        )
+    else:
+        has_any_price = pl.any_horizontal(
+            [_valid_price_expr(column) for column in normalised_columns]
+        )
     active_dates = batch_data.filter(
         pl.col("Date").is_not_null() & has_any_price
     ).select(["Date"])
@@ -311,21 +346,26 @@ def _batch_calendar_frame(
 def _batch_pair_calendar_frame(
     batch_data: pl.DataFrame | None,
     ticker_pairs: Sequence[tuple[str, str]],
+    *,
+    include_open: bool = False,
 ) -> pl.DataFrame | None:
     """Return a single-column Date frame for rows valid for any candidate pair.
 
     Filter ``batch_data`` to rows where ``Date`` is non-null and at least one
     candidate pair ``(ticker1, ticker2)`` has both normalised close columns
-    present and non-null/non-NaN on the same row.
+    (and open columns when ``include_open`` is True) present and
+    non-null/non-NaN on the same row.
 
     Args:
-        batch_data: Wide batched close-price table containing ``Date`` and
-            per-ticker close columns, or None.
+        batch_data: Wide batched price table containing ``Date`` and
+            per-ticker close (and optional open) columns, or None.
         ticker_pairs: Candidate ``(ticker1, ticker2)`` pairs.
+        include_open: If True, also require valid ``Open__<TICKER>`` columns
+            for both legs of a pair on each active row.
 
     Returns:
         A single-column ``Date`` DataFrame of active pair rows, or None when
-        no candidate pair has valid simultaneous closes.
+        no candidate pair has valid simultaneous prices.
     """
     if batch_data is None or batch_data.is_empty() or "Date" not in batch_data.columns:
         return None
@@ -338,6 +378,13 @@ def _batch_pair_calendar_frame(
             if (col1 := ticker1.strip().upper()) in available_columns
             and (col2 := ticker2.strip().upper()) in available_columns
             and col1 != col2
+            and (
+                not include_open
+                or (
+                    _batch_open_column_name(col1) in available_columns
+                    and _batch_open_column_name(col2) in available_columns
+                )
+            )
         )
     )
     if not valid_pairs:
@@ -346,7 +393,16 @@ def _batch_pair_calendar_frame(
     pair_columns = list(
         dict.fromkeys(column for pair in valid_pairs for column in pair)
     )
-    valid_exprs = {column: _valid_price_expr(column) for column in pair_columns}
+    if include_open:
+        valid_exprs = {
+            column: (
+                _valid_price_expr(column)
+                & _valid_price_expr(_batch_open_column_name(column))
+            )
+            for column in pair_columns
+        }
+    else:
+        valid_exprs = {column: _valid_price_expr(column) for column in pair_columns}
     has_any_pair = pl.any_horizontal(
         [valid_exprs[col1] & valid_exprs[col2] for col1, col2 in valid_pairs]
     )
@@ -995,6 +1051,15 @@ def _gather_non_contiguous_validation_results(
                     first_dead_rel_idx
                 ]
                 updates.append(pl.Series(col, values, dtype=pl.Float64))
+            omitted_flags = [False] * gathered.height
+            omitted_flags[first_dead_pos] = True
+            updates.append(
+                pl.Series(
+                    "_omitted_bankruptcy_attribution",
+                    omitted_flags,
+                    dtype=pl.Boolean,
+                )
+            )
             gathered = gathered.with_columns(updates)
 
     return _reset_cumulative_result_columns(gathered, initial_capital)
@@ -1107,6 +1172,7 @@ def evaluate_validation_period(
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
             execution_price=execution_price,
+            has_prior_context=reconcile_start > 0,
         )
     else:
         contiguous_results = _normalise_transition_column_dtypes(contiguous_slice)
@@ -1226,6 +1292,9 @@ def _normalise_transition_column_dtypes(results: pl.DataFrame) -> pl.DataFrame:
         "effective_leg_2_weight",
         "net_exposure",
         "gross_exposure",
+        "open_pre_trade_returns",
+        "open_exit_returns",
+        "open_post_trade_returns",
     )
     casts = [
         pl.col(column).cast(pl.Float64)
@@ -1244,6 +1313,7 @@ def _reconcile_fold_transition(
     slippage_bps: float,
     *,
     execution_price: str = DEFAULT_EXECUTION_PRICE,
+    has_prior_context: bool = True,
 ) -> pl.DataFrame:
     """Reconcile validation results against the prior fold's drifted position.
 
@@ -1251,7 +1321,10 @@ def _reconcile_fold_transition(
     ``prior_position``, then replay fixed-share accounting across the
     validation slice from the prior fold's drifted effective weights so
     carried positions continue seamlessly without a phantom boundary rebalance
-    and subsequent exits or flips unwind the true drifted weights.
+    and subsequent exits or flips unwind the true drifted weights. Under
+    ``next_open`` when ``has_prior_context`` is False (validation starts at
+    context row 0 with no prior-bar close decision), carry ``prior_position``
+    unchanged across bar 0 and apply bar 0's close decision at ``Open_1``.
 
     Args:
         validation_results: Validation-period backtest results.
@@ -1259,6 +1332,8 @@ def _reconcile_fold_transition(
         transaction_cost_bps: Transaction cost per trade in basis points.
         slippage_bps: Slippage per trade in basis points.
         execution_price: Execution price mode (``close`` or ``next_open``).
+        has_prior_context: Whether a preceding context bar exists before
+            validation row 0.
 
     Returns:
         Validation results reconciled with Float64 dtypes preserved.
@@ -1325,9 +1400,33 @@ def _reconcile_fold_transition(
             validation_results["leg_2_weight_change"].cast(pl.Float64).to_list()
         )
 
-        pos_changes[0] = _finite_float(signals_list[0]) - prior_position.signal
-        leg_1_changes[0] = _finite_float(leg_1_weights[0]) - prior_position.leg_1_weight
-        leg_2_changes[0] = _finite_float(leg_2_weights[0]) - prior_position.leg_2_weight
+        if execution_price == "next_open" and not has_prior_context:
+            signals_list[0] = prior_position.signal
+            leg_1_weights[0] = prior_position.leg_1_weight
+            leg_2_weights[0] = prior_position.leg_2_weight
+            pos_changes[0] = 0.0
+            leg_1_changes[0] = 0.0
+            leg_2_changes[0] = 0.0
+            if (
+                len(signals_list) >= 2
+                and leg_1_weights[1] is not None
+                and leg_2_weights[1] is not None
+            ):
+                pos_changes[1] = _finite_float(signals_list[1]) - prior_position.signal
+                leg_1_changes[1] = (
+                    _finite_float(leg_1_weights[1]) - prior_position.leg_1_weight
+                )
+                leg_2_changes[1] = (
+                    _finite_float(leg_2_weights[1]) - prior_position.leg_2_weight
+                )
+        else:
+            pos_changes[0] = _finite_float(signals_list[0]) - prior_position.signal
+            leg_1_changes[0] = (
+                _finite_float(leg_1_weights[0]) - prior_position.leg_1_weight
+            )
+            leg_2_changes[0] = (
+                _finite_float(leg_2_weights[0]) - prior_position.leg_2_weight
+            )
 
         if execution_price == "next_open":
             pairs_accounting = _backtester.simulate_pairs_next_open_positions(
@@ -1394,6 +1493,14 @@ def _reconcile_fold_transition(
                 dtype=pl.Float64,
             ),
         ]
+        if execution_price == "next_open" and not has_prior_context:
+            updates.extend(
+                [
+                    pl.Series("signal", signals_list, dtype=pl.Float64),
+                    pl.Series("leg_1_weight", leg_1_weights, dtype=pl.Float64),
+                    pl.Series("leg_2_weight", leg_2_weights, dtype=pl.Float64),
+                ]
+            )
         if "pair_turnover" in validation_results.columns:
             updates.append(
                 pl.Series(
@@ -1434,6 +1541,31 @@ def _reconcile_fold_transition(
                     dtype=pl.Float64,
                 )
             )
+        if (
+            execution_price == "next_open"
+            and pairs_accounting.open_pre_trade_returns is not None
+            and pairs_accounting.open_exit_returns is not None
+            and pairs_accounting.open_post_trade_returns is not None
+        ):
+            updates.extend(
+                [
+                    pl.Series(
+                        "open_pre_trade_returns",
+                        pairs_accounting.open_pre_trade_returns,
+                        dtype=pl.Float64,
+                    ),
+                    pl.Series(
+                        "open_exit_returns",
+                        pairs_accounting.open_exit_returns,
+                        dtype=pl.Float64,
+                    ),
+                    pl.Series(
+                        "open_post_trade_returns",
+                        pairs_accounting.open_post_trade_returns,
+                        dtype=pl.Float64,
+                    ),
+                ]
+            )
         return validation_results.with_columns(updates)
 
     if (
@@ -1465,7 +1597,14 @@ def _reconcile_fold_transition(
     signals_list = validation_results["signal"].cast(pl.Float64).to_list()
     pos_changes = validation_results["position_change"].cast(pl.Float64).to_list()
 
-    pos_changes[0] = _finite_float(signals_list[0]) - prior_position.signal
+    if execution_price == "next_open" and not has_prior_context:
+        signals_list[0] = prior_position.signal
+        pos_changes[0] = 0.0
+        if len(signals_list) >= 2 and signals_list[1] is not None:
+            pos_changes[1] = _finite_float(signals_list[1]) - prior_position.signal
+    else:
+        pos_changes[0] = _finite_float(signals_list[0]) - prior_position.signal
+
     prior_effective_weight = (
         prior_position.effective_weight
         if prior_position.effective_weight is not None
@@ -1516,6 +1655,8 @@ def _reconcile_fold_transition(
             dtype=pl.Float64,
         ),
     ]
+    if execution_price == "next_open" and not has_prior_context:
+        single_updates.append(pl.Series("signal", signals_list, dtype=pl.Float64))
     if "effective_weight" in validation_results.columns:
         single_updates.append(
             pl.Series(
@@ -1539,6 +1680,31 @@ def _reconcile_fold_transition(
                 single_accounting.gross_exposure,
                 dtype=pl.Float64,
             )
+        )
+    if (
+        execution_price == "next_open"
+        and single_accounting.open_pre_trade_returns is not None
+        and single_accounting.open_exit_returns is not None
+        and single_accounting.open_post_trade_returns is not None
+    ):
+        single_updates.extend(
+            [
+                pl.Series(
+                    "open_pre_trade_returns",
+                    single_accounting.open_pre_trade_returns,
+                    dtype=pl.Float64,
+                ),
+                pl.Series(
+                    "open_exit_returns",
+                    single_accounting.open_exit_returns,
+                    dtype=pl.Float64,
+                ),
+                pl.Series(
+                    "open_post_trade_returns",
+                    single_accounting.open_post_trade_returns,
+                    dtype=pl.Float64,
+                ),
+            ]
         )
     return validation_results.with_columns(single_updates)
 
@@ -1912,7 +2078,7 @@ def _optimise_strategy_params_for_ranking(
             best_metrics = metrics
 
     if min_trades > 0 and qualified_candidates == 0:
-        raise ValueError(
+        raise _MinTradesNotMetError(
             "No valid parameter combinations met the minimum trade "
             f"requirement ({min_trades})"
         )
@@ -2102,7 +2268,7 @@ def run_optimisation(
     cutoff_date: datetime.date | None = None,
     cutoff_callback: CutoffCallback | None = None,
     grid_results_callback: GridResultsCallback | None = None,
-    optimisation_metric: str = DEFAULT_OPTIMISATION_METRIC,
+    optimisation_metric: str | None = None,
     min_trades: int = 0,
     execution_price: str = DEFAULT_EXECUTION_PRICE,
 ) -> tuple[dict[str, Any], dict[str, float]]:
@@ -2136,7 +2302,8 @@ def run_optimisation(
             selection to capture its shared calendar cutoff date.
         grid_results_callback: Optional callback invoked once with the
             in-sample parameter grid evaluation records.
-        optimisation_metric: Metric used to rank candidates.
+        optimisation_metric: Metric used to rank candidates. Defaults to
+            ``Total Return`` for Buy and Hold and ``Sharpe Ratio`` otherwise.
         min_trades: Minimum number of trade events required per candidate.
         execution_price: Execution price mode (``close`` or ``next_open``).
 
@@ -2145,7 +2312,16 @@ def run_optimisation(
             - Optimised strategy parameters or selected ticker parameters.
             - Performance metrics for the optimised strategy.
     """
-    validate_optimisation_options(optimisation_metric, min_trades)
+    resolved_metric = (
+        optimisation_metric
+        if optimisation_metric is not None
+        else (
+            "Total Return"
+            if strategy_type == "Buy and Hold"
+            else DEFAULT_OPTIMISATION_METRIC
+        )
+    )
+    validate_optimisation_options(resolved_metric, min_trades)
     validate_execution_price(execution_price)
     if strategy_type == "Buy and Hold":
         top_companies_loader = (
@@ -2163,7 +2339,7 @@ def run_optimisation(
             "slippage_bps": slippage_bps,
             "load_many_tickers": load_many_tickers,
             "cutoff_callback": cutoff_callback,
-            "optimisation_metric": optimisation_metric,
+            "optimisation_metric": resolved_metric,
             "min_trades": min_trades,
         }
         if execution_price != DEFAULT_EXECUTION_PRICE:
@@ -2188,7 +2364,7 @@ def run_optimisation(
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
             grid_results_callback=grid_results_callback,
-            optimisation_metric=optimisation_metric,
+            optimisation_metric=resolved_metric,
             min_trades=min_trades,
             execution_price=execution_price,
         )
@@ -2216,7 +2392,7 @@ def run_optimisation(
             transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps,
             grid_results_callback=grid_results_callback,
-            optimisation_metric=optimisation_metric,
+            optimisation_metric=resolved_metric,
             min_trades=min_trades,
             execution_price=execution_price,
         )
@@ -2235,6 +2411,8 @@ def _load_single_ticker_candidates(
     ]
     | None = None,
     progress_callback: ProgressCallback | None = None,
+    *,
+    include_open: bool = False,
 ) -> tuple[dict[str, pl.DataFrame | None], _SharedCalendarSplit | None]:
     """Load single-ticker candidates and compute a shared calendar split."""
     unique_tickers = tuple(dict.fromkeys(ticker for ticker, _ in top_companies))
@@ -2243,6 +2421,9 @@ def _load_single_ticker_candidates(
 
     if load_one_ticker is not None:
         total_unique = len(unique_tickers)
+        one_supports_open = include_open and _supports_keyword_arg(
+            load_one_ticker, "include_open"
+        )
         loaded: dict[str, pl.DataFrame | None] = {}
         for i, ticker in enumerate(unique_tickers):
             if progress_callback is not None:
@@ -2251,7 +2432,12 @@ def _load_single_ticker_candidates(
                     total_unique,
                     f"Loading ticker {i + 1} / {total_unique}: {ticker}",
                 )
-            loaded[ticker] = load_one_ticker(ticker, start_date, end_date)
+            if one_supports_open:
+                loaded[ticker] = cast(Any, load_one_ticker)(
+                    ticker, start_date, end_date, include_open=True
+                )
+            else:
+                loaded[ticker] = load_one_ticker(ticker, start_date, end_date)
         non_empty = [
             frame
             for frame in loaded.values()
@@ -2265,16 +2451,29 @@ def _load_single_ticker_candidates(
         if load_many_tickers is not None
         else load_yfinance_data_many_tickers
     )
-    batch_data = batch_loader(unique_tickers, start_date, end_date)
+    if include_open and _supports_keyword_arg(batch_loader, "include_open"):
+        batch_data = cast(Any, batch_loader)(
+            unique_tickers, start_date, end_date, include_open=True
+        )
+    else:
+        batch_data = batch_loader(unique_tickers, start_date, end_date)
     if batch_data is None or batch_data.is_empty():
         return dict.fromkeys(unique_tickers, None), None
 
-    calendar_frame = _batch_calendar_frame(batch_data, unique_tickers)
+    if include_open and not any(
+        _batch_open_column_name(ticker.strip().upper()) in batch_data.columns
+        for ticker in unique_tickers
+    ):
+        raise ValueError("Next-open execution requires 'Open' column in price data")
+
+    calendar_frame = _batch_calendar_frame(
+        batch_data, unique_tickers, include_open=include_open
+    )
     calendar_split = (
         _shared_calendar_split([calendar_frame]) if calendar_frame is not None else None
     )
     loaded_batch: dict[str, pl.DataFrame | None] = {
-        ticker: extract_ticker_close_data(batch_data, ticker)
+        ticker: extract_ticker_close_data(batch_data, ticker, include_open=include_open)
         for ticker in unique_tickers
     }
     return loaded_batch, calendar_split
@@ -2343,6 +2542,8 @@ def optimise_buy_and_hold_ticker(
     best_rank: tuple[int, float] | None = None
     evaluated_tickers = 0
     qualified_tickers = 0
+    min_trades_rejections = 0
+    last_candidate_error: ValueError | None = None
     total_tickers = len(top_companies)
 
     candidate_data, calendar_split = _load_single_ticker_candidates(
@@ -2352,6 +2553,7 @@ def optimise_buy_and_hold_ticker(
         load_one_ticker=load_one_ticker,
         load_many_tickers=load_many_tickers,
         progress_callback=progress_callback,
+        include_open=execution_price == "next_open",
     )
     if cutoff_callback is not None and calendar_split is not None:
         cutoff_callback(calendar_split.cutoff_date)
@@ -2393,12 +2595,14 @@ def optimise_buy_and_hold_ticker(
                 if Backtester is _DEFAULT_BACKTESTER
                 else backtester.get_performance_metrics()
             )
-        except ValueError:
+        except ValueError as exc:
+            last_candidate_error = exc
             continue
 
         if train_metrics is None:
             continue
         if not _meets_min_trades(train_metrics, min_trades):
+            min_trades_rejections += 1
             continue
         qualified_tickers += 1
 
@@ -2415,12 +2619,16 @@ def optimise_buy_and_hold_ticker(
             "the held-out test split."
         )
 
-    if min_trades > 0 and evaluated_tickers > 0 and qualified_tickers == 0:
-        raise ValueError(
+    if min_trades > 0 and min_trades_rejections > 0 and qualified_tickers == 0:
+        raise _MinTradesNotMetError(
             "No valid parameter combinations met the minimum trade "
             f"requirement ({min_trades})"
         )
     if not best_ticker or best_test_data is None:
+        if last_candidate_error is not None:
+            raise ValueError(
+                f"Buy and Hold optimisation failed: {last_candidate_error}"
+            ) from last_candidate_error
         raise ValueError("Buy and Hold optimisation failed")
 
     eval_bt_kwargs: dict[str, Any] = {
@@ -2529,6 +2737,8 @@ def optimise_single_ticker_strategy_ticker(
     best_rank: tuple[int, float] | None = None
     evaluated_tickers = 0
     qualified_tickers = 0
+    min_trades_rejections = 0
+    last_candidate_error: ValueError | None = None
     total_tickers = len(top_companies)
 
     candidate_data, calendar_split = _load_single_ticker_candidates(
@@ -2538,6 +2748,7 @@ def optimise_single_ticker_strategy_ticker(
         load_one_ticker=load_one_ticker,
         load_many_tickers=load_many_tickers,
         progress_callback=progress_callback,
+        include_open=execution_price == "next_open",
     )
     if cutoff_callback is not None and calendar_split is not None:
         cutoff_callback(calendar_split.cutoff_date)
@@ -2590,10 +2801,15 @@ def optimise_single_ticker_strategy_ticker(
                     include_trade_events=min_trades > 0,
                     execution_price=execution_price,
                 )
-        except ValueError:
+        except _MinTradesNotMetError:
+            min_trades_rejections += 1
+            continue
+        except ValueError as exc:
+            last_candidate_error = exc
             continue
 
         if not _meets_min_trades(train_metrics, min_trades):
+            min_trades_rejections += 1
             continue
         qualified_tickers += 1
 
@@ -2609,12 +2825,17 @@ def optimise_single_ticker_strategy_ticker(
             "the validation split."
         )
 
-    if min_trades > 0 and evaluated_tickers > 0 and qualified_tickers == 0:
-        raise ValueError(
+    if min_trades > 0 and min_trades_rejections > 0 and qualified_tickers == 0:
+        raise _MinTradesNotMetError(
             "No valid parameter combinations met the minimum trade "
             f"requirement ({min_trades})"
         )
     if not best_ticker:
+        if last_candidate_error is not None:
+            raise ValueError(
+                "Single ticker strategy ticker optimisation failed: "
+                f"{last_candidate_error}"
+            ) from last_candidate_error
         raise ValueError("Single ticker strategy ticker optimisation failed")
 
     return best_ticker
@@ -2736,7 +2957,7 @@ def optimise_strategy_params(
                 best_params = current_params
 
         if min_trades > 0 and qualified_candidates == 0:
-            raise ValueError(
+            raise _MinTradesNotMetError(
                 "No valid parameter combinations met the minimum trade "
                 f"requirement ({min_trades})"
             )
@@ -2810,7 +3031,7 @@ def optimise_strategy_params(
             best_metrics = metrics
 
     if min_trades > 0 and qualified_candidates == 0:
-        raise ValueError(
+        raise _MinTradesNotMetError(
             "No valid parameter combinations met the minimum trade "
             f"requirement ({min_trades})"
         )
@@ -2921,6 +3142,9 @@ def optimise_pairs_trading_tickers(
     best_grid_results: list[dict[str, Any]] | None = None
     evaluated_pairs = 0
     qualified_pairs = 0
+    min_trades_rejections = 0
+    last_candidate_error: ValueError | None = None
+    include_open = execution_price == "next_open"
 
     parameter_combinations = 0
     optimisation_parameter_ranges = None
@@ -2956,8 +3180,28 @@ def optimise_pairs_trading_tickers(
             if load_many_tickers is not None
             else load_yfinance_data_many_tickers
         )
-        batch_data = batch_loader(unique_tickers, start_date, end_date)
-        calendar_frame = _batch_pair_calendar_frame(batch_data, ticker_pairs)
+        if include_open and _supports_keyword_arg(batch_loader, "include_open"):
+            batch_data = cast(Any, batch_loader)(
+                unique_tickers, start_date, end_date, include_open=True
+            )
+        else:
+            batch_data = batch_loader(unique_tickers, start_date, end_date)
+        if (
+            include_open
+            and batch_data is not None
+            and not batch_data.is_empty()
+            and not any(
+                _batch_open_column_name(ticker.strip().upper()) in batch_data.columns
+                for ticker in unique_tickers
+            )
+        ):
+            raise ValueError(
+                "Next-open execution requires 'Open_1' and 'Open_2' "
+                "columns in price data"
+            )
+        calendar_frame = _batch_pair_calendar_frame(
+            batch_data, ticker_pairs, include_open=include_open
+        )
         calendar_split = (
             _shared_calendar_split([calendar_frame])
             if calendar_frame is not None
@@ -2965,6 +3209,9 @@ def optimise_pairs_trading_tickers(
         )
     elif load_two_tickers is not None and ticker_pairs:
         pair_frames = {}
+        two_supports_open = include_open and _supports_keyword_arg(
+            load_two_tickers, "include_open"
+        )
         for i, pair in enumerate(ticker_pairs):
             if progress_callback is not None:
                 progress_callback(
@@ -2973,7 +3220,14 @@ def optimise_pairs_trading_tickers(
                     f"Loading pair {i + 1} / {total_combinations}: "
                     f"{pair[0]} vs. {pair[1]}",
                 )
-            pair_frames[pair] = load_two_tickers(pair[0], pair[1], start_date, end_date)
+            if two_supports_open:
+                pair_frames[pair] = cast(Any, load_two_tickers)(
+                    pair[0], pair[1], start_date, end_date, include_open=True
+                )
+            else:
+                pair_frames[pair] = load_two_tickers(
+                    pair[0], pair[1], start_date, end_date
+                )
         non_empty_pairs = [
             frame
             for frame in pair_frames.values()
@@ -3002,7 +3256,9 @@ def optimise_pairs_trading_tickers(
         if pair_frames is not None:
             data = pair_frames.get((ticker1, ticker2))
         elif batch_data is not None:
-            data = extract_pair_close_data(batch_data, ticker1, ticker2)
+            data = extract_pair_close_data(
+                batch_data, ticker1, ticker2, include_open=include_open
+            )
         else:
             data = None
         if data is None or data.is_empty():
@@ -3050,7 +3306,13 @@ def optimise_pairs_trading_tickers(
                     min_trades=min_trades,
                     execution_price=execution_price,
                 )
-            except ValueError:
+            except _MinTradesNotMetError:
+                min_trades_rejections += 1
+                end_time = time.time()
+                prev_pair_processing_time = end_time - start_time
+                continue
+            except ValueError as exc:
+                last_candidate_error = exc
                 end_time = time.time()
                 prev_pair_processing_time = end_time - start_time
                 continue
@@ -3070,13 +3332,15 @@ def optimise_pairs_trading_tickers(
                     include_trade_events=min_trades > 0,
                     execution_price=execution_price,
                 )
-            except ValueError:
+            except ValueError as exc:
+                last_candidate_error = exc
                 end_time = time.time()
                 prev_pair_processing_time = end_time - start_time
                 continue
             current_params = strategy_params
 
         if not _meets_min_trades(train_metrics, min_trades):
+            min_trades_rejections += 1
             end_time = time.time()
             prev_pair_processing_time = end_time - start_time
             continue
@@ -3095,8 +3359,8 @@ def optimise_pairs_trading_tickers(
         prev_pair_processing_time = end_time - start_time
 
     cointegrated_pairs = evaluated_pairs - rejected_pairs
-    if min_trades > 0 and cointegrated_pairs > 0 and qualified_pairs == 0:
-        raise ValueError(
+    if min_trades > 0 and min_trades_rejections > 0 and qualified_pairs == 0:
+        raise _MinTradesNotMetError(
             "No valid parameter combinations met the minimum trade "
             f"requirement ({min_trades})"
         )
@@ -3106,6 +3370,10 @@ def optimise_pairs_trading_tickers(
         or best_context_data is None
         or best_test_data is None
     ):
+        if last_candidate_error is not None:
+            raise ValueError(
+                f"Pairs trading optimisation failed: {last_candidate_error}"
+            ) from last_candidate_error
         raise ValueError(
             "Pairs trading optimisation failed: no cointegrated pair produced "
             f"a finite {optimisation_metric} ({rejected_pairs} pairs rejected by "
@@ -3388,7 +3656,7 @@ def walk_forward_optimise(
                 best_params = current_params
 
         if min_trades > 0 and qualified_candidates == 0:
-            raise ValueError(
+            raise _MinTradesNotMetError(
                 "No valid parameter combinations met the minimum trade "
                 f"requirement ({min_trades}) on fold {fold + 1}"
             )

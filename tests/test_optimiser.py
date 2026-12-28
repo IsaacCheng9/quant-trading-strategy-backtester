@@ -9,6 +9,7 @@ import subprocess
 import sys
 from typing import Any
 
+import pandas as pd
 import polars as pl
 import pytest
 
@@ -24,7 +25,12 @@ from quant_trading_strategy_backtester.backtester import (
     build_trade_ledger,
 )
 from quant_trading_strategy_backtester.cointegration import CointegrationResult
-from quant_trading_strategy_backtester.data import extract_pair_close_data
+from quant_trading_strategy_backtester.data import (
+    extract_pair_close_data,
+)
+from quant_trading_strategy_backtester.data import (
+    load_yfinance_data_many_tickers as _REAL_LOAD_YFINANCE_DATA_MANY_TICKERS,
+)
 from quant_trading_strategy_backtester.optimiser import (
     PortfolioPosition,
     _batch_pair_calendar_frame,
@@ -52,6 +58,9 @@ from quant_trading_strategy_backtester.optimiser import (
 )
 from quant_trading_strategy_backtester.strategies.pairs_trading import (
     PairsTradingStrategy,
+)
+from quant_trading_strategy_backtester.visualisation import (
+    plot_parameter_sensitivity_heatmap,
 )
 
 
@@ -6516,8 +6525,7 @@ def test_run_optimisation_forwards_grid_results_callback() -> None:
     assert len(standard_captures) == 1
     assert len(standard_captures[0]) == 4
     assert all(
-        {"window", "std_dev", "Total Return", "Sharpe Ratio", "Trade Events"}
-        == set(row.keys())
+        {"window", "std_dev", "Total Return", "Sharpe Ratio"} == set(row.keys())
         for row in standard_captures[0]
     )
 
@@ -6789,7 +6797,7 @@ def test_optimise_strategy_params_objectives_cached_and_fallback(
                 assert metric in row
                 assert "Sharpe Ratio" in row
                 assert "Total Return" in row
-                assert "Trade Events" in row
+                assert "Trade Events" not in row
 
     # Verify exact cached-vs-fallback parity across all 4 objectives on real data.
     real_frame = _make_parity_single_frame(120)
@@ -6834,7 +6842,8 @@ def test_optimise_strategy_params_objectives_cached_and_fallback(
         assert len(cached_grid) == 1 and len(fallback_grid) == 1
         for c_row, f_row in zip(cached_grid[0], fallback_grid[0], strict=True):
             assert c_row[metric] == pytest.approx(f_row[metric], nan_ok=True)
-            assert c_row["Trade Events"] == pytest.approx(f_row["Trade Events"])
+            assert "Trade Events" not in c_row
+            assert "Trade Events" not in f_row
 
 
 def test_min_trades_filters_candidates_and_raises_when_none_qualify(
@@ -6847,16 +6856,20 @@ def test_min_trades_filters_candidates_and_raises_when_none_qualify(
         "std_dev": [0.5, 1.5, 2.5],
     }
 
-    # Inspect trade counts across the grid first.
-    grid_rows: list[list[dict[str, Any]]] = []
-    optimise_strategy_params(
-        real_frame,
-        "Mean Reversion",
-        real_ranges,
-        "SYN",
-        grid_results_callback=grid_rows.append,
-    )
-    counts = sorted({int(row["Trade Events"]) for row in grid_rows[0]})
+    # Inspect trade counts across the grid first via direct backtests.
+    trade_counts_by_params = {
+        (w, sd): int(
+            run_backtest(
+                real_frame,
+                "Mean Reversion",
+                {"window": w, "std_dev": sd},
+                "SYN",
+            )[1]["Trade Events"]
+        )
+        for w in [5, 10, 20]
+        for sd in [0.5, 1.5, 2.5]
+    }
+    counts = sorted(set(trade_counts_by_params.values()))
     assert len(counts) >= 2
     threshold = counts[-1]
 
@@ -6870,9 +6883,9 @@ def test_min_trades_filters_candidates_and_raises_when_none_qualify(
     )
     assert filtered_metrics["Trade Events"] >= threshold
     assert filtered_params in [
-        {"window": r["window"], "std_dev": r["std_dev"]}
-        for r in grid_rows[0]
-        if int(r["Trade Events"]) >= threshold
+        {"window": w, "std_dev": sd}
+        for (w, sd), count in trade_counts_by_params.items()
+        if count >= threshold
     ]
 
     # Impossible min_trades raises a clear ValueError on both cached and fallback.
@@ -7374,3 +7387,400 @@ def test_next_open_execution_across_optimisers_and_walk_forward_carry(
         )
     assert pair_winner == ("AAA", "BBB")
     assert math.isfinite(pair_metrics["Total Return"])
+
+
+def test_run_optimisation_buy_and_hold_preserves_total_return_default() -> None:
+    """Verify run_optimisation defaults Buy and Hold to Total Return, not Sharpe."""
+    dates = [datetime.date(2023, 1, 1) + datetime.timedelta(days=i) for i in range(40)]
+    # AAA: higher total return with larger swings (lower Sharpe).
+    aaa_closes = [
+        100.0 * (1.02**i) * (1.0 + 0.08 * math.sin(i)) for i in range(len(dates))
+    ]
+    # BBB: smooth steady gain with tiny variance (higher Sharpe, lower Total Return).
+    bbb_closes = [
+        100.0 * (1.005**i) * (1.0 + 0.002 * math.sin(i)) for i in range(len(dates))
+    ]
+    frames = {
+        "AAA": pl.DataFrame({"Date": dates, "Close": aaa_closes}),
+        "BBB": pl.DataFrame({"Date": dates, "Close": bbb_closes}),
+    }
+
+    default_statuses: list[str] = []
+    run_optimisation(
+        frames["AAA"],
+        "Buy and Hold",
+        {},
+        dates[0],
+        dates[-1],
+        "AAA",
+        status_callback=default_statuses.append,
+        load_one_ticker=lambda t, _s, _e: frames[t],
+        get_top_companies=lambda _n: [("AAA", 2.0), ("BBB", 1.0)],
+    )
+    assert any("AAA" in msg for msg in default_statuses)
+
+    sharpe_statuses: list[str] = []
+    run_optimisation(
+        frames["AAA"],
+        "Buy and Hold",
+        {},
+        dates[0],
+        dates[-1],
+        "AAA",
+        status_callback=sharpe_statuses.append,
+        load_one_ticker=lambda t, _s, _e: frames[t],
+        get_top_companies=lambda _n: [("AAA", 2.0), ("BBB", 1.0)],
+        optimisation_metric="Sharpe Ratio",
+    )
+    assert any("BBB" in msg for msg in sharpe_statuses)
+
+
+def test_validation_next_open_without_prior_context_avoids_spurious_exit() -> None:
+    """Verify next_open with prior_position and no prior context keeps row 0 intact."""
+    dates = [datetime.date(2024, 1, d) for d in range(1, 6)]
+    single_df = pl.DataFrame(
+        {
+            "Date": dates,
+            "Open": [100.0, 102.0, 105.0, 108.0, 110.0],
+            "Close": [102.0, 105.0, 108.0, 110.0, 115.0],
+        }
+    )
+    val_res, val_metrics = evaluate_validation_period(
+        single_df,
+        single_df,
+        "Buy and Hold",
+        {},
+        "SYN",
+        transaction_cost_bps=25.0,
+        slippage_bps=10.0,
+        prior_position=PortfolioPosition(signal=1.0, effective_weight=1.0),
+        execution_price="next_open",
+    )
+    # Row 0 and Row 1 must preserve the carried long without exit/re-entry.
+    assert val_res["signal"][0] == pytest.approx(1.0)
+    assert val_res["position_change"][0] == pytest.approx(0.0)
+    assert val_res["trade_turnover"][0] == pytest.approx(0.0)
+    assert val_res["transaction_costs"][0] == pytest.approx(0.0)
+    assert val_res["position_change"][1] == pytest.approx(0.0)
+    assert val_res["trade_turnover"][1] == pytest.approx(0.0)
+    assert val_res["transaction_costs"][1] == pytest.approx(0.0)
+    assert val_metrics["Trade Events"] == pytest.approx(0.0)
+    assert val_metrics["Total Return"] == pytest.approx(115.0 / 100.0 - 1.0)
+
+    # Pairs equivalent without preceding context.
+    pair_df = pl.DataFrame(
+        {
+            "Date": dates,
+            "Open_1": [100.0, 102.0, 104.0, 106.0, 108.0],
+            "Close_1": [102.0, 104.0, 106.0, 108.0, 110.0],
+            "Open_2": [50.0, 50.0, 50.0, 50.0, 50.0],
+            "Close_2": [50.0, 50.0, 50.0, 50.0, 50.0],
+        }
+    )
+    prior_pair = PortfolioPosition(
+        signal=1.0,
+        leg_1_weight=0.6,
+        leg_2_weight=-0.4,
+        effective_leg_1_weight=0.62,
+        effective_leg_2_weight=-0.38,
+    )
+    pair_res, _ = evaluate_validation_period(
+        pair_df,
+        pair_df,
+        "Pairs Trading",
+        {"window": 3, "entry_z_score": 1.5, "exit_z_score": 0.2},
+        ["A", "B"],
+        transaction_cost_bps=15.0,
+        slippage_bps=5.0,
+        prior_position=prior_pair,
+        execution_price="next_open",
+    )
+    assert pair_res["signal"][0] == pytest.approx(1.0)
+    assert pair_res["leg_1_weight"][0] == pytest.approx(0.6)
+    assert pair_res["leg_2_weight"][0] == pytest.approx(-0.4)
+    assert pair_res["position_change"][0] == pytest.approx(0.0)
+    assert pair_res["trade_turnover"][0] == pytest.approx(0.0)
+    assert pair_res["transaction_costs"][0] == pytest.approx(0.0)
+
+
+def test_sparse_validation_omitted_next_open_bankruptcy_no_bogus_ledger_fill() -> None:
+    """Verify omitted next_open wipeout keeps -100% return without bogus ledger fill."""
+    dates = [datetime.date(2024, 1, d) for d in range(1, 6)]
+    # Day 0 (1 Jan): flat. Day 1 (2 Jan): decides short (-1) at Close_1=100.
+    # Day 2 (3 Jan): enters short at Open_2=100 and wipes out intraday at Close_2=240.
+    # Day 3 (4 Jan): Open=230, Close=230 (post-bankruptcy frozen).
+    # Day 4 (5 Jan): Open=220, Close=220 (post-bankruptcy frozen).
+    params = {"window": 2, "std_dev": 0.5}
+    df = pl.DataFrame(
+        {
+            "Date": dates,
+            "Open": [90.0, 100.0, 100.0, 230.0, 220.0],
+            "Close": [90.0, 100.0, 240.0, 230.0, 220.0],
+        }
+    )
+    val_subset = df[[1, 3, 4]]
+    val_res, val_metrics = evaluate_validation_period(
+        df,
+        val_subset,
+        "Mean Reversion",
+        params,
+        "SYN",
+        transaction_cost_bps=10.0,
+        slippage_bps=0.0,
+        execution_price="next_open",
+    )
+    assert val_metrics["Total Return"] == pytest.approx(-1.0)
+    assert val_metrics["Total Turnover"] == pytest.approx(1.0)
+    assert val_metrics["Trade Events"] == pytest.approx(1.0)
+    assert val_res["equity_curve"][1] == pytest.approx(0.0)
+
+    ledger = build_trade_ledger(val_res)
+    # Must NEVER emit a bogus fill on 4 Jan at Open=230.
+    for row in ledger.iter_rows(named=True):
+        assert row["Date"] != datetime.date(2024, 1, 4)
+        assert row["Execution Price"] != pytest.approx(230.0)
+
+
+def test_grid_results_callback_feeds_heatmap_directly_without_trade_events() -> None:
+    """Verify grid_results_callback output works directly with sensitivity heatmap."""
+    frame = _make_parity_single_frame(100)
+    param_ranges: dict[str, range | list[int | float]] = {
+        "window": [5, 10, 15],
+        "std_dev": [0.8, 1.5],
+    }
+    for metric in ("Sharpe Ratio", "Sortino Ratio"):
+        captured: list[list[dict[str, Any]]] = []
+        best_params, _ = optimise_strategy_params(
+            frame,
+            "Mean Reversion",
+            param_ranges,
+            "SYN",
+            optimisation_metric=metric,
+            grid_results_callback=captured.append,
+        )
+        assert len(captured) == 1
+        assert all("Trade Events" not in row for row in captured[0])
+        fig = plot_parameter_sensitivity_heatmap(
+            captured[0],
+            strategy_type="Mean Reversion",
+            metric=metric,
+            best_params=best_params,
+        )
+        assert fig is not None
+        layout = fig.to_dict()["layout"]
+        x_title = layout["xaxis"]["title"]["text"]
+        y_title = layout["yaxis"]["title"]["text"]
+        assert {x_title, y_title} == {"Window", "Standard Deviation"}
+        assert "Trade" not in x_title and "Trade" not in y_title
+
+
+def test_next_open_default_batch_loaders_and_missing_open_error_not_min_trades(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify next_open works with default loaders and reports missing Open cleanly."""
+    n_rows = 45
+    dates = [
+        datetime.date(2023, 1, 1) + datetime.timedelta(days=i) for i in range(n_rows)
+    ]
+    pd_dates = pd.to_datetime(dates)
+    c_aaa = [100.0 + 0.5 * i + 6.0 * math.sin(i / 2.5) for i in range(n_rows)]
+    o_aaa = [c_aaa[0]] + [c_aaa[i - 1] * 1.002 for i in range(1, n_rows)]
+    c_bbb = [80.0 + 0.25 * i + 2.0 * math.cos(i / 4.0) for i in range(n_rows)]
+    o_bbb = [c_bbb[0]] + [c_bbb[i - 1] * 0.999 for i in range(1, n_rows)]
+    mi_cols = pd.MultiIndex.from_tuples(
+        [
+            ("Close", "AAA"),
+            ("Open", "AAA"),
+            ("Close", "BBB"),
+            ("Open", "BBB"),
+        ]
+    )
+    yf_frame = pd.DataFrame(
+        list(zip(c_aaa, o_aaa, c_bbb, o_bbb, strict=True)),
+        index=pd_dates,
+        columns=mi_cols,
+    )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "quant_trading_strategy_backtester.optimiser.load_yfinance_data_many_tickers",
+            _REAL_LOAD_YFINANCE_DATA_MANY_TICKERS,
+        )
+        mp.setattr("yfinance.download", lambda *_a, **_k: yf_frame)
+        mp.setattr(
+            "quant_trading_strategy_backtester.optimiser.evaluate_cointegration",
+            lambda *_a, **_k: _cointegration_result(True),
+        )
+        companies = [("AAA", 2.0), ("BBB", 1.0)]
+
+        bh_winner, _, bh_metrics = optimise_buy_and_hold_ticker(
+            companies, dates[0], dates[-1], execution_price="next_open"
+        )
+        assert bh_winner in ("AAA", "BBB")
+        assert math.isfinite(bh_metrics["Total Return"])
+
+        ro_params, ro_metrics = run_optimisation(
+            pl.DataFrame(),
+            "Buy and Hold",
+            {},
+            dates[0],
+            dates[-1],
+            "AAA",
+            get_top_companies=lambda _n: companies,
+            execution_price="next_open",
+        )
+        assert ro_params == {}
+        assert math.isfinite(ro_metrics["Total Return"])
+
+        single_winner = optimise_single_ticker_strategy_ticker(
+            companies,
+            dates[0],
+            dates[-1],
+            "Mean Reversion",
+            {"window": [4, 6], "std_dev": [0.8]},
+            execution_price="next_open",
+        )
+        assert single_winner in ("AAA", "BBB")
+
+        pair_winner, pair_params, pair_metrics = optimise_pairs_trading_tickers(
+            companies,
+            dates[0],
+            dates[-1],
+            {"window": [6, 8], "entry_z_score": [0.8], "exit_z_score": [0.2]},
+            optimise=True,
+            same_company_check=lambda *_: False,
+            execution_price="next_open",
+        )
+        assert pair_winner == ("AAA", "BBB")
+        assert set(pair_params.keys()) == {"window", "entry_z_score", "exit_z_score"}
+        assert math.isfinite(pair_metrics["Total Return"])
+
+    # Missing Open with min_trades=1 must NEVER be misreported as a min_trades error.
+    close_only_one = {
+        "AAA": pl.DataFrame({"Date": dates, "Close": c_aaa}),
+        "BBB": pl.DataFrame({"Date": dates, "Close": c_bbb}),
+    }
+    close_only_batch = pl.DataFrame({"Date": dates, "AAA": c_aaa, "BBB": c_bbb})
+    close_only_pair = pl.DataFrame({"Date": dates, "Close_1": c_aaa, "Close_2": c_bbb})
+
+    with pytest.raises(ValueError, match="Open") as bh_exc:
+        optimise_buy_and_hold_ticker(
+            [("AAA", 2.0), ("BBB", 1.0)],
+            dates[0],
+            dates[-1],
+            load_one_ticker=lambda t, _s, _e: close_only_one[t],
+            min_trades=1,
+            execution_price="next_open",
+        )
+    assert "minimum trade" not in str(bh_exc.value)
+
+    with pytest.raises(ValueError, match="Open") as single_batch_exc:
+        optimise_single_ticker_strategy_ticker(
+            [("AAA", 2.0), ("BBB", 1.0)],
+            dates[0],
+            dates[-1],
+            "Mean Reversion",
+            {"window": [4, 6], "std_dev": [0.8]},
+            load_many_tickers=lambda _t, _s, _e: close_only_batch,
+            min_trades=1,
+            execution_price="next_open",
+        )
+    assert "minimum trade" not in str(single_batch_exc.value)
+
+    with (
+        monkeypatch.context() as mp,
+        pytest.raises(ValueError, match="Open") as pair_exc,
+    ):
+        mp.setattr(
+            "quant_trading_strategy_backtester.optimiser.evaluate_cointegration",
+            lambda *_a, **_k: _cointegration_result(True),
+        )
+        optimise_pairs_trading_tickers(
+            [("AAA", 2.0), ("BBB", 1.0)],
+            dates[0],
+            dates[-1],
+            {"window": [6, 8], "entry_z_score": [0.8], "exit_z_score": [0.2]},
+            optimise=True,
+            load_two_tickers=lambda _t1, _t2, _s, _e: close_only_pair,
+            same_company_check=lambda *_: False,
+            min_trades=1,
+            execution_price="next_open",
+        )
+    assert "minimum trade" not in str(pair_exc.value)
+
+
+def test_cached_ticker_and_pair_grid_min_trades_filtering_and_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise cached _optimise_strategy_params_for_ranking min_trades paths."""
+    n_rows = 100
+    dates = [
+        datetime.date(2023, 1, 1) + datetime.timedelta(days=i) for i in range(n_rows)
+    ]
+    c1 = [100.0 + 10.0 * math.sin(i / 2.5) + 0.15 * i for i in range(n_rows)]
+    c2 = [90.0 + 0.15 * i + 2.0 * math.cos(i / 5.0) for i in range(n_rows)]
+    single_batch = pl.DataFrame({"Date": dates, "AAA": c1, "BBB": c2})
+    pair_df = pl.DataFrame({"Date": dates, "Close_1": c1, "Close_2": c2})
+    companies = [("AAA", 2.0), ("BBB", 1.0)]
+
+    # Selective min_trades on real cached multi-combo single-ticker grid (no
+    # run_backtest monkeypatch).
+    single_winner = optimise_single_ticker_strategy_ticker(
+        companies,
+        dates[0],
+        dates[-1],
+        "Mean Reversion",
+        {"window": [5, 10], "std_dev": [0.5, 2.5]},
+        load_many_tickers=lambda _t, _s, _e: single_batch,
+        optimise=True,
+        min_trades=5,
+    )
+    assert single_winner in ("AAA", "BBB")
+
+    # Impossible min_trades rejects every cached combination and raises clearly.
+    with pytest.raises(ValueError, match="minimum trade requirement \\(500\\)"):
+        optimise_single_ticker_strategy_ticker(
+            companies,
+            dates[0],
+            dates[-1],
+            "Mean Reversion",
+            {"window": [5, 10], "std_dev": [0.5, 2.5]},
+            load_many_tickers=lambda _t, _s, _e: single_batch,
+            optimise=True,
+            min_trades=500,
+        )
+
+    # Same for cached multi-combo pairs selection grid.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "quant_trading_strategy_backtester.optimiser.evaluate_cointegration",
+            lambda *_a, **_k: _cointegration_result(True),
+        )
+        pair_winner, pair_params, _ = optimise_pairs_trading_tickers(
+            companies,
+            dates[0],
+            dates[-1],
+            {"window": [6, 12], "entry_z_score": [0.5, 2.5], "exit_z_score": [0.1]},
+            optimise=True,
+            load_two_tickers=lambda _t1, _t2, _s, _e: pair_df,
+            same_company_check=lambda *_: False,
+            min_trades=4,
+        )
+        assert pair_winner == ("AAA", "BBB")
+        assert set(pair_params.keys()) == {"window", "entry_z_score", "exit_z_score"}
+
+        with pytest.raises(ValueError, match="minimum trade requirement \\(500\\)"):
+            optimise_pairs_trading_tickers(
+                companies,
+                dates[0],
+                dates[-1],
+                {
+                    "window": [6, 12],
+                    "entry_z_score": [0.5, 2.5],
+                    "exit_z_score": [0.1],
+                },
+                optimise=True,
+                load_two_tickers=lambda _t1, _t2, _s, _e: pair_df,
+                same_company_check=lambda *_: False,
+                min_trades=500,
+            )
