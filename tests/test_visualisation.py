@@ -843,3 +843,74 @@ def test_plot_parameter_sensitivity_heatmap_4d_recomputes_slice_fallback() -> No
     assert z_rows[0] == pytest.approx([1.4, 1.7])
     assert math.isnan(z_rows[1][0])
     assert z_rows[1][1] == pytest.approx(1.3)
+
+
+@pytest.mark.parametrize("extra_objective", ["Sortino Ratio", "Calmar Ratio"])
+def test_plot_parameter_sensitivity_heatmap_excludes_alternative_objectives(
+    extra_objective: str,
+) -> None:
+    """Verify Sortino/Calmar columns are excluded when plotting Sharpe Ratio."""
+    one_param_grid = [
+        {
+            "window": 10,
+            "std_dev": 1.0,
+            "Total Return": 0.10,
+            "Sharpe Ratio": 0.9,
+            extra_objective: 1.2,
+        },
+        {
+            "window": 20,
+            "std_dev": 1.0,
+            "Total Return": 0.15,
+            "Sharpe Ratio": 1.1,
+            extra_objective: 1.6,
+        },
+    ]
+    assert (
+        visualisation.plot_parameter_sensitivity_heatmap(
+            one_param_grid,
+            "Mean Reversion",
+            metric="Sharpe Ratio",
+        )
+        is None
+    )
+
+    two_param_grid = [
+        {
+            "window": 10,
+            "std_dev": 1.0,
+            "Total Return": 0.10,
+            "Sharpe Ratio": 0.9,
+            extra_objective: 1.2,
+        },
+        {
+            "window": 10,
+            "std_dev": 2.0,
+            "Total Return": 0.12,
+            "Sharpe Ratio": 1.0,
+            extra_objective: 1.4,
+        },
+        {
+            "window": 20,
+            "std_dev": 1.0,
+            "Total Return": 0.14,
+            "Sharpe Ratio": 1.1,
+            extra_objective: 1.5,
+        },
+        {
+            "window": 20,
+            "std_dev": 2.0,
+            "Total Return": 0.18,
+            "Sharpe Ratio": 1.3,
+            extra_objective: 1.8,
+        },
+    ]
+    fig = visualisation.plot_parameter_sensitivity_heatmap(
+        two_param_grid,
+        "Mean Reversion",
+        metric="Sharpe Ratio",
+    )
+    assert fig is not None
+    layout = fig.to_dict()["layout"]
+    assert layout["xaxis"]["title"]["text"] == "Window"
+    assert layout["yaxis"]["title"]["text"] == "Standard Deviation"

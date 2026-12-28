@@ -224,6 +224,21 @@ class PortfolioPosition:
                 object.__setattr__(self, "effective_weight", float(self.signal))
 
 
+def _position_is_active(position: PortfolioPosition) -> bool:
+    """Return True when a carried position holds non-zero exposure."""
+    return any(
+        value is not None and value != 0.0
+        for value in (
+            position.signal,
+            position.effective_weight,
+            position.leg_1_weight,
+            position.leg_2_weight,
+            position.effective_leg_1_weight,
+            position.effective_leg_2_weight,
+        )
+    )
+
+
 def _split_data(
     data: pl.DataFrame, train_ratio: float = TRAIN_RATIO
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
@@ -1151,7 +1166,12 @@ def evaluate_validation_period(
         bt_kwargs["execution_price"] = execution_price
     backtester = Backtester(validation_data, strategy, **bt_kwargs)
     backtester.results = validation_results
-    include_initial_period = selected_indices[0] > 0
+    has_carried_next_open_return = (
+        execution_price == "next_open"
+        and prior_position is not None
+        and _position_is_active(prior_position)
+    )
+    include_initial_period = (selected_indices[0] > 0) or has_carried_next_open_return
     metrics = backtester.get_performance_metrics(
         include_initial_period=include_initial_period
     )
@@ -3413,6 +3433,26 @@ def stitch_walk_forward_oos_results(
                 ]
             )
         oos_frames.append(oos_results)
+
+    if any("_omitted_bankruptcy_attribution" in frame.columns for frame in oos_frames):
+        oos_frames = [
+            frame
+            if "_omitted_bankruptcy_attribution" in frame.columns
+            else frame.with_columns(
+                pl.lit(False).alias("_omitted_bankruptcy_attribution")
+            )
+            for frame in oos_frames
+        ]
+    if len(oos_frames) > 1:
+        canonical_columns = oos_frames[0].columns
+        canonical_column_set = set(canonical_columns)
+        oos_frames = [
+            frame.select(canonical_columns)
+            if frame.columns != canonical_columns
+            and set(frame.columns) == canonical_column_set
+            else frame
+            for frame in oos_frames
+        ]
 
     stitched_results = pl.concat(oos_frames, how="vertical_relaxed")
     if "Date" in stitched_results.columns:

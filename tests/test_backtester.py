@@ -5182,3 +5182,229 @@ def test_next_open_bankruptcy_tolerance_snaps_and_pairs_phases() -> None:
     assert pairs_id_unfrozen.strategy_returns[2] is not None
     assert pairs_id_unfrozen.strategy_returns[2] <= -1.0
     assert pairs_id_unfrozen.strategy_returns[3] == pytest.approx(-0.2)
+
+
+def test_next_open_two_row_truncated_warmup_single_and_pairs_no_crash() -> None:
+    """Verify 2-row next_open warm-up never crashes performance metrics."""
+    dates = [datetime.date(2024, 4, 1), datetime.date(2024, 4, 2)]
+    single_df = pl.DataFrame(
+        {"Date": dates, "Open": [90.0, 100.0], "Close": [90.0, 100.0]}
+    )
+
+    class TwoRowWarmupSingleStrategy(BaseStrategy):
+        def __init__(self, params: dict[str, Any]) -> None:
+            super().__init__(params)
+
+        def generate_signals(self, data: pl.DataFrame) -> pl.DataFrame:
+            return data.select([pl.col("Date"), pl.col("Close")]).with_columns(
+                [
+                    pl.Series("signal", [None, 1.0], dtype=pl.Float64),
+                    pl.Series("position_change", [None, None], dtype=pl.Float64),
+                ]
+            )
+
+    bt_single = Backtester(
+        single_df,
+        TwoRowWarmupSingleStrategy({}),
+        initial_capital=10_000.0,
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        execution_price="next_open",
+    )
+    res_single = bt_single.run()
+    metrics_single = bt_single.get_performance_metrics()
+    assert metrics_single is not None
+    assert metrics_single["Total Return"] == pytest.approx(0.0)
+    assert res_single["equity_curve"].to_list() == pytest.approx([10_000.0, 10_000.0])
+    assert res_single["cumulative_returns"].to_list() == pytest.approx([1.0, 1.0])
+
+    pair_df = pl.DataFrame(
+        {
+            "Date": dates,
+            "Open_1": [90.0, 100.0],
+            "Close_1": [90.0, 100.0],
+            "Open_2": [100.0, 100.0],
+            "Close_2": [100.0, 100.0],
+        }
+    )
+
+    class TwoRowWarmupPairsStrategy(BaseStrategy):
+        def __init__(self, params: dict[str, Any]) -> None:
+            super().__init__(params)
+
+        def generate_signals(self, data: pl.DataFrame) -> pl.DataFrame:
+            return data.select(
+                [pl.col("Date"), pl.col("Close_1"), pl.col("Close_2")]
+            ).with_columns(
+                [
+                    pl.Series("signal", [None, 1.0], dtype=pl.Float64),
+                    pl.Series("position_change", [None, None], dtype=pl.Float64),
+                    pl.Series("leg_1_weight", [None, 0.5], dtype=pl.Float64),
+                    pl.Series("leg_2_weight", [None, -0.5], dtype=pl.Float64),
+                    pl.Series("leg_1_weight_change", [None, None], dtype=pl.Float64),
+                    pl.Series("leg_2_weight_change", [None, None], dtype=pl.Float64),
+                ]
+            )
+
+    bt_pairs = Backtester(
+        pair_df,
+        TwoRowWarmupPairsStrategy({}),
+        initial_capital=10_000.0,
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        execution_price="next_open",
+    )
+    res_pairs = bt_pairs.run()
+    metrics_pairs = bt_pairs.get_performance_metrics()
+    assert metrics_pairs is not None
+    assert metrics_pairs["Total Return"] == pytest.approx(0.0)
+    assert res_pairs["equity_curve"].to_list() == pytest.approx([10_000.0, 10_000.0])
+    assert res_pairs["cumulative_returns"].to_list() == pytest.approx([1.0, 1.0])
+
+    # Defensive guard: null terminal cumulative returns never raise TypeError.
+    bt_null_guard = Backtester(single_df, BuyAndHoldStrategy({}))
+    bt_null_guard.results = pl.DataFrame(
+        {
+            "Date": dates,
+            "cumulative_returns": [None, None],
+            "gross_cumulative_returns": [None, None],
+            "strategy_returns": [None, None],
+            "transaction_costs": [None, None],
+            "trade_turnover": [None, None],
+            "equity_curve": [None, None],
+        },
+        schema={
+            "Date": pl.Date,
+            "cumulative_returns": pl.Float64,
+            "gross_cumulative_returns": pl.Float64,
+            "strategy_returns": pl.Float64,
+            "transaction_costs": pl.Float64,
+            "trade_turnover": pl.Float64,
+            "equity_curve": pl.Float64,
+        },
+    )
+    guarded_metrics = bt_null_guard.get_performance_metrics()
+    assert guarded_metrics is not None
+    assert guarded_metrics["Total Return"] == pytest.approx(0.0)
+    assert guarded_metrics["Gross Total Return"] == pytest.approx(0.0)
+    assert guarded_metrics["Max Drawdown"] == pytest.approx(0.0)
+
+
+def test_next_open_overnight_and_open_cost_bankruptcy_branches() -> None:
+    """Cover pending-trade overnight wipeouts and open-phase cost bankruptcies."""
+    dates = [datetime.date(2024, 5, d) for d in range(1, 6)]
+
+    # 1. Single-asset overnight bankruptcy with pending exit order.
+    # Day 1 decides short (-1), Day 2 executes short at Open=100 / Close=100
+    # and decides exit (0), Day 3 gaps to Open=220 (+120% -> overnight wipeout)
+    # while the exit trade is pending.
+    single_on_df = pl.DataFrame(
+        {
+            "Date": dates,
+            "Open": [100.0, 100.0, 100.0, 220.0, 210.0],
+            "Close": [100.0, 100.0, 100.0, 210.0, 200.0],
+        }
+    )
+    bt_single_on = Backtester(
+        single_on_df,
+        MockHoldingStrategy({"signals": [0.0, -1.0, 0.0, 1.0, 0.0]}),
+        transaction_cost_bps=10.0,
+        slippage_bps=0.0,
+        execution_price="next_open",
+    )
+    res_single_on = bt_single_on.run()
+    assert res_single_on["open_pre_trade_equity"][3] == pytest.approx(0.0)
+    assert res_single_on["trade_turnover"][3] == pytest.approx(1.0)
+    assert res_single_on["transaction_costs"][3] == pytest.approx(0.0)
+    assert res_single_on["equity_curve"][3] == pytest.approx(0.0)
+    ledger_single_on = build_trade_ledger(res_single_on)
+    assert ledger_single_on["Date"].to_list() == [dates[2], dates[3]]
+    assert ledger_single_on["Action"].to_list() == ["Enter Short", "Exit Short"]
+    stats_single_on = bt_single_on.get_trade_analytics()
+    assert stats_single_on is not None
+    assert stats_single_on["Closed Trades"] == 1.0
+    assert stats_single_on["Win Rate"] == pytest.approx(0.0)
+    assert stats_single_on["Average Loss"] == pytest.approx(-1.0)
+    assert stats_single_on["Median Holding Period (Bars)"] == pytest.approx(1.0)
+
+    # 2. Pairs overnight bankruptcy with pending exit order.
+    pairs_on_df = pl.DataFrame(
+        {
+            "Date": dates,
+            "Open_1": [100.0, 100.0, 100.0, 350.0, 340.0],
+            "Close_1": [100.0, 100.0, 100.0, 340.0, 330.0],
+            "Open_2": [100.0, 100.0, 100.0, 100.0, 100.0],
+            "Close_2": [100.0, 100.0, 100.0, 100.0, 100.0],
+        }
+    )
+    bt_pairs_on = Backtester(
+        pairs_on_df,
+        MockPairsWeightedStrategy(
+            {
+                "signals": [0.0, -1.0, 0.0, 1.0, 0.0],
+                "leg_1_weights": [0.0, -0.5, 0.0, 0.5, 0.0],
+                "leg_2_weights": [0.0, 0.5, 0.0, -0.5, 0.0],
+            }
+        ),
+        transaction_cost_bps=10.0,
+        slippage_bps=0.0,
+        execution_price="next_open",
+    )
+    res_pairs_on = bt_pairs_on.run()
+    assert res_pairs_on["open_pre_trade_equity"][3] == pytest.approx(0.0)
+    assert res_pairs_on["trade_turnover"][3] == pytest.approx(1.0)
+    assert res_pairs_on["transaction_costs"][3] == pytest.approx(0.0)
+    assert res_pairs_on["equity_curve"][3] == pytest.approx(0.0)
+    ledger_pairs_on = build_trade_ledger(res_pairs_on)
+    assert ledger_pairs_on["Date"].to_list() == [dates[2], dates[3]]
+    assert ledger_pairs_on["Action"].to_list() == ["Enter Short", "Exit Short"]
+    stats_pairs_on = bt_pairs_on.get_trade_analytics()
+    assert stats_pairs_on is not None
+    assert stats_pairs_on["Closed Trades"] == 1.0
+    assert stats_pairs_on["Average Loss"] == pytest.approx(-1.0)
+    assert stats_pairs_on["Median Holding Period (Bars)"] == pytest.approx(1.0)
+
+    # 3. Single-asset open exit-cost bankruptcy (survives overnight, wiped by
+    # exit cost when closing to flat at Open_3).
+    exit_cost_df = pl.DataFrame(
+        {
+            "Date": dates,
+            "Open": [100.0, 100.0, 100.0, 199.5, 190.0],
+            "Close": [100.0, 100.0, 100.0, 190.0, 185.0],
+        }
+    )
+    bt_exit_cost = Backtester(
+        exit_cost_df,
+        MockHoldingStrategy({"signals": [0.0, -1.0, 0.0, 0.0, 0.0]}),
+        transaction_cost_bps=100.0,
+        slippage_bps=0.0,
+        execution_price="next_open",
+    )
+    res_exit_cost = bt_exit_cost.run()
+    assert res_exit_cost["open_pre_trade_equity"][3] > 0.0
+    assert res_exit_cost["open_post_trade_equity"][3] == pytest.approx(0.0)
+    stats_exit_cost = bt_exit_cost.get_trade_analytics()
+    assert stats_exit_cost is not None
+    assert stats_exit_cost["Closed Trades"] == 1.0
+    assert stats_exit_cost["Win Rate"] == pytest.approx(0.0)
+    assert stats_exit_cost["Average Loss"] == pytest.approx(-1.0)
+    assert stats_exit_cost["Median Holding Period (Bars)"] == pytest.approx(1.0)
+
+    # 4. Single-asset open flip-exit-cost bankruptcy (survives overnight, wiped
+    # by the exit leg of a direction flip at Open_3).
+    bt_flip_cost = Backtester(
+        exit_cost_df,
+        MockHoldingStrategy({"signals": [0.0, -1.0, 1.0, 0.0, 0.0]}),
+        transaction_cost_bps=100.0,
+        slippage_bps=0.0,
+        execution_price="next_open",
+    )
+    res_flip_cost = bt_flip_cost.run()
+    assert res_flip_cost["open_pre_trade_equity"][3] > 0.0
+    assert res_flip_cost["open_exit_equity"][3] == pytest.approx(0.0)
+    stats_flip_cost = bt_flip_cost.get_trade_analytics()
+    assert stats_flip_cost is not None
+    assert stats_flip_cost["Closed Trades"] == 1.0
+    assert stats_flip_cost["Win Rate"] == pytest.approx(0.0)
+    assert stats_flip_cost["Average Loss"] == pytest.approx(-1.0)
+    assert stats_flip_cost["Median Holding Period (Bars)"] == pytest.approx(1.0)

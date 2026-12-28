@@ -23,6 +23,7 @@ from quant_trading_strategy_backtester.backtester import (
     TRADING_DAYS_PER_YEAR,
     Backtester,
     build_trade_ledger,
+    calculate_round_trip_trade_analytics,
 )
 from quant_trading_strategy_backtester.cointegration import CointegrationResult
 from quant_trading_strategy_backtester.data import (
@@ -55,6 +56,9 @@ from quant_trading_strategy_backtester.optimiser import (
     split_data_by_cutoff_date,
     stitch_walk_forward_oos_results,
     walk_forward_optimise,
+)
+from quant_trading_strategy_backtester.strategies.buy_and_hold import (
+    BuyAndHoldStrategy,
 )
 from quant_trading_strategy_backtester.strategies.pairs_trading import (
     PairsTradingStrategy,
@@ -7792,3 +7796,418 @@ def test_cached_ticker_and_pair_grid_min_trades_filtering_and_rejection(
                 same_company_check=lambda *_: False,
                 min_trades=500,
             )
+
+
+def test_stitch_walk_forward_handles_mixed_omitted_bankruptcy_attribution() -> None:
+    """Verify stitching normalises _omitted_bankruptcy_attribution across folds."""
+    dates = [datetime.date(2024, 1, d) for d in range(1, 8)]
+    df = pl.DataFrame(
+        {
+            "Date": dates,
+            "Close": [100.0, 100.0, 90.0, 100.0, 110.0, 240.0, 220.0],
+        }
+    )
+    params = {"window": 2, "std_dev": 0.5}
+    fold_1_res, _ = evaluate_validation_period(
+        df,
+        df[[0, 1]],
+        "Mean Reversion",
+        params,
+        "SYN",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    fold_2_res, _ = evaluate_validation_period(
+        df,
+        df[[2, 3, 4, 6]],
+        "Mean Reversion",
+        params,
+        "SYN",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    assert "_omitted_bankruptcy_attribution" not in fold_1_res.columns
+    assert "_omitted_bankruptcy_attribution" in fold_2_res.columns
+
+    stitched_res, stitched_metrics = stitch_walk_forward_oos_results(
+        [
+            {"fold": 1, "oos_results": fold_1_res, "params": params},
+            {"fold": 2, "oos_results": fold_2_res, "params": params},
+        ],
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    assert stitched_res.height == 6
+    assert stitched_metrics["Total Return"] == pytest.approx(-1.0)
+    assert stitched_res["_omitted_bankruptcy_attribution"].to_list() == [
+        False,
+        False,
+        False,
+        False,
+        False,
+        True,
+    ]
+
+    # Also exercise column-order alignment when extra fold params append after
+    # _omitted_bankruptcy_attribution on one fold and before on another.
+    pairs_style_params = {"entry_z_score": 2.0, "exit_z_score": 0.5}
+    _, reordered_metrics = stitch_walk_forward_oos_results(
+        [
+            {"fold": 1, "oos_results": fold_1_res, "params": pairs_style_params},
+            {"fold": 2, "oos_results": fold_2_res, "params": pairs_style_params},
+        ],
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+    )
+    assert reordered_metrics["Total Return"] == pytest.approx(-1.0)
+
+
+def test_omitted_next_open_bankruptcy_round_trip_analytics_records_full_loss() -> None:
+    """Verify omitted next_open wipeout bars close active trades at -100%."""
+    params = {"window": 2, "std_dev": 0.5}
+
+    # Case 1: Overnight wipeout on omitted bar 3 while short.
+    dates_1 = [datetime.date(2024, 2, d) for d in range(1, 7)]
+    df_1 = pl.DataFrame(
+        {
+            "Date": dates_1,
+            "Open": [90.0, 100.0, 100.0, 240.0, 230.0, 220.0],
+            "Close": [90.0, 100.0, 110.0, 230.0, 220.0, 210.0],
+        }
+    )
+    val_res_1, val_metrics_1 = evaluate_validation_period(
+        df_1,
+        df_1[[1, 2, 4, 5]],
+        "Mean Reversion",
+        params,
+        "SYN",
+        initial_capital=10_000.0,
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        execution_price="next_open",
+    )
+    assert val_metrics_1["Total Return"] == pytest.approx(-1.0)
+    stats_1 = calculate_round_trip_trade_analytics(val_res_1, initial_capital=10_000.0)
+    assert stats_1["Closed Trades"] == 1.0
+    assert stats_1["Win Rate"] == pytest.approx(0.0)
+    assert stats_1["Average Loss"] == pytest.approx(-1.0)
+
+    # Case 2: Intraday wipeout on omitted bar 4 after profitable prior bar.
+    dates_2 = [datetime.date(2024, 3, d) for d in range(1, 8)]
+    df_2 = pl.DataFrame(
+        {
+            "Date": dates_2,
+            "Open": [100.0, 110.0, 120.0, 112.0, 113.0, 260.0, 270.0],
+            "Close": [100.0, 110.0, 112.0, 113.0, 260.0, 270.0, 280.0],
+        }
+    )
+    val_res_2, val_metrics_2 = evaluate_validation_period(
+        df_2,
+        df_2[[2, 3, 5, 6]],
+        "Mean Reversion",
+        params,
+        "SYN",
+        initial_capital=10_000.0,
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        execution_price="next_open",
+    )
+    assert val_metrics_2["Total Return"] == pytest.approx(-1.0)
+    stats_2 = calculate_round_trip_trade_analytics(val_res_2, initial_capital=10_000.0)
+    assert stats_2["Closed Trades"] == 1.0
+    assert stats_2["Win Rate"] == pytest.approx(0.0)
+    assert stats_2["Profit Factor"] == pytest.approx(0.0)
+    assert stats_2["Average Loss"] == pytest.approx(-1.0)
+
+
+def test_evaluate_validation_period_carried_next_open_includes_bar0_return() -> None:
+    """Verify carried next_open position includes bar-0 intraday return."""
+    dates = [datetime.date(2024, 4, d) for d in range(1, 4)]
+    df = pl.DataFrame(
+        {
+            "Date": dates,
+            "Open": [100.0, 99.0, 100.0],
+            "Close": [99.0, 100.0, 100.0],
+        }
+    )
+    active_prior = PortfolioPosition(signal=1.0, effective_weight=1.0)
+    carried_res, carried_metrics = evaluate_validation_period(
+        df,
+        df,
+        "Buy and Hold",
+        {},
+        "SYN",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        prior_position=active_prior,
+        execution_price="next_open",
+    )
+    assert math.isfinite(carried_metrics["Sharpe Ratio"])
+    assert math.isfinite(carried_metrics["Sortino Ratio"])
+    assert carried_metrics["Sharpe Ratio"] == pytest.approx(0.05318, rel=1e-2)
+    assert carried_metrics["Sortino Ratio"] == pytest.approx(0.09257, rel=1e-2)
+
+    # Confirm exact match with include_initial_period=True on Backtester.
+    bt = Backtester(
+        df,
+        BuyAndHoldStrategy({}),
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        execution_price="next_open",
+    )
+    bt.results = carried_res
+    expected = bt.get_performance_metrics(include_initial_period=True)
+    assert expected is not None
+    assert carried_metrics["Sharpe Ratio"] == pytest.approx(expected["Sharpe Ratio"])
+    assert carried_metrics["Sortino Ratio"] == pytest.approx(expected["Sortino Ratio"])
+
+    # Flat prior_position preserves cold-start include_initial_period=False.
+    flat_prior = PortfolioPosition(signal=0.0, effective_weight=0.0)
+    _, flat_metrics = evaluate_validation_period(
+        df,
+        df,
+        "Buy and Hold",
+        {},
+        "SYN",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        prior_position=flat_prior,
+        execution_price="next_open",
+    )
+    _, cold_metrics = evaluate_validation_period(
+        df,
+        df,
+        "Buy and Hold",
+        {},
+        "SYN",
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        prior_position=None,
+        execution_price="next_open",
+    )
+    assert math.isnan(flat_metrics["Sortino Ratio"])
+    assert math.isnan(cold_metrics["Sortino Ratio"])
+
+
+def test_next_open_boundary_flip_and_carried_hold_analytics_and_ledger() -> None:
+    """Verify bar-0 flip excludes exit cost and bar-0 hold keeps overnight PnL."""
+    params = {"window": 2, "std_dev": 0.5}
+
+    # Case 1: Validation-boundary flip (+1 -> -1) on bar 0 with 100 bps costs.
+    dates_1 = [datetime.date(2024, 5, d) for d in range(1, 7)]
+    df_1 = pl.DataFrame(
+        {
+            "Date": dates_1,
+            "Open": [100.0, 90.0, 100.0, 120.0, 108.0, 105.0],
+            "Close": [100.0, 90.0, 110.0, 108.0, 105.0, 100.0],
+        }
+    )
+    val_res_1, _ = evaluate_validation_period(
+        df_1,
+        df_1[3:],
+        "Mean Reversion",
+        params,
+        "SYN",
+        initial_capital=10_000.0,
+        transaction_cost_bps=100.0,
+        slippage_bps=0.0,
+        execution_price="next_open",
+    )
+    stats_1 = calculate_round_trip_trade_analytics(val_res_1, initial_capital=10_000.0)
+    assert stats_1["Closed Trades"] == 1.0
+    assert stats_1["Average Win"] == pytest.approx(0.07998, rel=1e-3)
+
+    ledger_1 = build_trade_ledger(val_res_1)
+    assert not ledger_1.is_empty()
+    assert ledger_1["Action"][0] == "Flip Long To Short"
+    assert ledger_1["Previous Signal"][0] == pytest.approx(1.0)
+    assert ledger_1["Signal"][0] == pytest.approx(-1.0)
+
+    # Case 2: Carried-in hold on bar 0 retains bar-0 overnight PnL.
+    dates_2 = [datetime.date(2024, 6, d) for d in range(1, 7)]
+    df_2 = pl.DataFrame(
+        {
+            "Date": dates_2,
+            "Open": [100.0, 90.0, 85.0, 95.0, 95.0, 95.0],
+            "Close": [100.0, 90.0, 85.0, 95.0, 95.0, 95.0],
+        }
+    )
+    val_open, _ = evaluate_validation_period(
+        df_2,
+        df_2[3:],
+        "Mean Reversion",
+        params,
+        "SYN",
+        initial_capital=10_000.0,
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        execution_price="next_open",
+    )
+    val_close, _ = evaluate_validation_period(
+        df_2,
+        df_2[3:],
+        "Mean Reversion",
+        params,
+        "SYN",
+        initial_capital=10_000.0,
+        transaction_cost_bps=0.0,
+        slippage_bps=0.0,
+        execution_price="close",
+    )
+    stats_open = calculate_round_trip_trade_analytics(
+        val_open, initial_capital=10_000.0
+    )
+    stats_open_inferred = calculate_round_trip_trade_analytics(val_open)
+    stats_close = calculate_round_trip_trade_analytics(
+        val_close, initial_capital=10_000.0
+    )
+    assert stats_open["Closed Trades"] == 2.0
+    assert stats_open["Win Rate"] == pytest.approx(0.5)
+    assert stats_open["Average Win"] == pytest.approx(0.117647, rel=1e-4)
+    assert stats_open_inferred["Average Win"] == pytest.approx(
+        stats_open["Average Win"]
+    )
+    assert stats_open["Average Win"] == pytest.approx(stats_close["Average Win"])
+
+
+def test_sortino_and_calmar_grid_callback_direct_to_sharpe_heatmap() -> None:
+    """Verify Sortino/Calmar grid callbacks feed Sharpe heatmap cleanly."""
+    frame = _make_parity_single_frame(100)
+    for objective in ("Sortino Ratio", "Calmar Ratio"):
+        captured_1d: list[list[dict[str, Any]]] = []
+        optimise_strategy_params(
+            frame,
+            "Mean Reversion",
+            {"window": [5, 10, 15], "std_dev": [1.0]},
+            "SYN",
+            optimisation_metric=objective,
+            grid_results_callback=captured_1d.append,
+        )
+        assert len(captured_1d) == 1
+        assert (
+            plot_parameter_sensitivity_heatmap(
+                captured_1d[0],
+                strategy_type="Mean Reversion",
+                metric="Sharpe Ratio",
+            )
+            is None
+        )
+
+        captured_2d: list[list[dict[str, Any]]] = []
+        best_params, _ = optimise_strategy_params(
+            frame,
+            "Mean Reversion",
+            {"window": [5, 10, 15], "std_dev": [0.8, 1.5]},
+            "SYN",
+            optimisation_metric=objective,
+            grid_results_callback=captured_2d.append,
+        )
+        assert len(captured_2d) == 1
+        fig = plot_parameter_sensitivity_heatmap(
+            captured_2d[0],
+            strategy_type="Mean Reversion",
+            metric="Sharpe Ratio",
+            best_params=best_params,
+        )
+        assert fig is not None
+        layout = fig.to_dict()["layout"]
+        axes = {
+            layout["xaxis"]["title"]["text"],
+            layout["yaxis"]["title"]["text"],
+        }
+        assert axes == {"Window", "Standard Deviation"}
+
+
+def test_next_open_keyword_only_include_open_custom_loaders(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify custom individual and pair loaders receive include_open=True."""
+    n_rows = 80
+    dates = [
+        datetime.date(2023, 1, 1) + datetime.timedelta(days=i) for i in range(n_rows)
+    ]
+    c1 = [100.0 + 0.3 * i + 5.0 * math.sin(i / 3.0) for i in range(n_rows)]
+    c2 = [90.0 + 0.25 * i + 2.0 * math.cos(i / 4.0) for i in range(n_rows)]
+    o1 = [c1[0]] + [c1[i - 1] * 1.002 for i in range(1, n_rows)]
+    o2 = [c2[0]] + [c2[i - 1] * 0.998 for i in range(1, n_rows)]
+    single_frames = {
+        "AAA": pl.DataFrame({"Date": dates, "Open": o1, "Close": c1}),
+        "BBB": pl.DataFrame({"Date": dates, "Open": o2, "Close": c2}),
+    }
+    pair_frame = pl.DataFrame(
+        {"Date": dates, "Open_1": o1, "Close_1": c1, "Open_2": o2, "Close_2": c2}
+    )
+    companies = [("AAA", 2.0), ("BBB", 1.0)]
+
+    one_calls: list[tuple[str, bool]] = []
+
+    def load_one_kw(
+        ticker: str,
+        start_date: datetime.date,
+        end_date: datetime.date,
+        *,
+        include_open: bool = False,
+    ) -> pl.DataFrame:
+        assert include_open is True
+        one_calls.append((ticker, include_open))
+        return single_frames[ticker]
+
+    bh_ticker, bh_params, bh_metrics = optimise_buy_and_hold_ticker(
+        companies,
+        dates[0],
+        dates[-1],
+        load_one_ticker=load_one_kw,
+        execution_price="next_open",
+    )
+    assert bh_ticker in ("AAA", "BBB")
+    assert bh_params == {}
+    assert math.isfinite(bh_metrics["Total Return"])
+    assert one_calls == [("AAA", True), ("BBB", True)]
+
+    one_calls.clear()
+    mr_winner = optimise_single_ticker_strategy_ticker(
+        companies,
+        dates[0],
+        dates[-1],
+        "Mean Reversion",
+        {"window": 10, "std_dev": 1.0},
+        load_one_ticker=load_one_kw,
+        optimise=False,
+        execution_price="next_open",
+    )
+    assert mr_winner in ("AAA", "BBB")
+    assert one_calls == [("AAA", True), ("BBB", True)]
+
+    pair_calls: list[tuple[str, str, bool]] = []
+
+    def load_two_kw(
+        ticker_1: str,
+        ticker_2: str,
+        start_date: datetime.date,
+        end_date: datetime.date,
+        *,
+        include_open: bool = False,
+    ) -> pl.DataFrame:
+        assert include_open is True
+        pair_calls.append((ticker_1, ticker_2, include_open))
+        return pair_frame
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "quant_trading_strategy_backtester.optimiser.evaluate_cointegration",
+            lambda *_a, **_k: _cointegration_result(True),
+        )
+        best_pair, best_params, best_metrics = optimise_pairs_trading_tickers(
+            companies,
+            dates[0],
+            dates[-1],
+            {"window": 10, "entry_z_score": 1.0, "exit_z_score": 0.2},
+            optimise=False,
+            load_two_tickers=load_two_kw,
+            same_company_check=lambda *_: False,
+            execution_price="next_open",
+        )
+    assert best_pair == ("AAA", "BBB")
+    assert best_params == {"window": 10, "entry_z_score": 1.0, "exit_z_score": 0.2}
+    assert math.isfinite(best_metrics["Total Return"])
+    assert pair_calls == [("AAA", "BBB", True)]
