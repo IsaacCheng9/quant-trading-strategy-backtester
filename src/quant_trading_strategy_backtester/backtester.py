@@ -2699,10 +2699,7 @@ def calculate_round_trip_trade_analytics(
                 if open_idx is not None:
                     trade_returns.append(-1.0)
                     holding_periods.append(max(idx - open_idx, 1))
-                elif idx == 0 and (
-                    (has_known_prev and prev_sign != 0)
-                    or (not has_known_prev and (curr_sign != 0 or open_pre_eq <= 0.0))
-                ):
+                elif idx == 0 and (not has_known_prev or prev_sign != 0):
                     trade_returns.append(-1.0)
                     holding_periods.append(1)
                 break
